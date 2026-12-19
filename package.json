@@ -1,0 +1,23 @@
+{
+  "name": "agent-pm",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server build && npm run -w @agent-pm/web build",
+    "dev:server": "npm run -w @agent-pm/server dev",
+    "dev:web": "npm run -w @agent-pm/web dev",
+    "start": "npm run -w @agent-pm/server start",
+    "test": "npm run -w @agent-pm/server test",
+    "seed:scenevoca": "npm run -w @agent-pm/server seed:scenevoca"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

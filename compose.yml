@@ -1,0 +1,16 @@
+services:
+  agent-pm:
+    build: .
+    container_name: agent-pm
+    restart: unless-stopped
+    ports:
+      - "3200:3200"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "3200"
+      DATA_DIR: "/app/data"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change-me-in-production}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:3200}"
+    volumes:
+      - ./data:/app/data

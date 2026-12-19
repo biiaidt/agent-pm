@@ -1,0 +1,26 @@
+{
+  "name": "@agent-pm/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/*.test.ts",
+    "seed:scenevoca": "node dist/seed-scenevoca.js"
+  },
+  "dependencies": {
+    "@agent-pm/shared": "0.1.0",
+    "@hono/node-server": "^2.1.13",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "hono": "^4.13.27",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}

@@ -1,0 +1,554 @@
+import { z } from 'zod';
+
+// --- Enums ---
+
+export const RoleSchema = z.enum(['admin', 'orchestrator', 'worker']);
+export type Role = z.infer<typeof RoleSchema>;
+
+export const TaskTypeSchema = z.enum(['feature', 'improvement', 'bug', 'chore']);
+export type TaskType = z.infer<typeof TaskTypeSchema>;
+
+export const TaskStatusSchema = z.enum([
+  'draft',
+  'ready',
+  'in_progress',
+  'in_audit',
+  'done',
+  'blocked',
+  'canceled',
+]);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const HumanVerificationSchema = z.enum([
+  'none',
+  'pending',
+  'verified',
+  'issue_reported',
+]);
+export type HumanVerification = z.infer<typeof HumanVerificationSchema>;
+
+export const RunStatusSchema = z.enum([
+  'claimed',
+  'coding',
+  'building',
+  'testing',
+  'submitted',
+  'audit_passed',
+  'audit_retry',
+  'rejected_fabrication',
+  'stale',
+  'aborted',
+]);
+export type RunStatus = z.infer<typeof RunStatusSchema>;
+
+export const RunPhaseSchema = z.enum(['claimed', 'coding', 'building', 'testing']);
+export type RunPhase = z.infer<typeof RunPhaseSchema>;
+
+export const ContextCategorySchema = z.enum([
+  'architecture',
+  'requirements',
+  'repo_map',
+  'testing',
+  'redlines',
+  'other',
+]);
+export type ContextCategory = z.infer<typeof ContextCategorySchema>;
+
+export const ArtifactKindSchema = z.enum([
+  'build_log',
+  'test_log',
+  'screenshot',
+  'diff_stat',
+  'transcript_excerpt',
+  'other',
+]);
+export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
+
+// --- Project & Context ---
+
+export const RepoMappingSchema = z.object({
+  name: z.string().min(1).max(120),
+  role: z.string().min(1).max(200),
+  default_branch: z.string().min(1).max(80).default('main'),
+  paths: z
+    .object({
+      macos: z.string().optional(),
+      windows: z.string().optional(),
+      linux: z.string().optional(),
+    })
+    .default({}),
+  build_cmd: z.string().optional(),
+  test_cmd: z.string().optional(),
+});
+export type RepoMapping = z.infer<typeof RepoMappingSchema>;
+
+export const ProjectIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9-]{1,48}$/, 'project id must match ^[a-z0-9][a-z0-9-]{1,48}$');
+
+export const KeyPrefixSchema = z
+  .string()
+  .regex(/^[A-Z][A-Z0-9]{1,5}$/, 'key_prefix must match ^[A-Z][A-Z0-9]{1,5}$');
+
+export const CreateProjectSchema = z.object({
+  id: ProjectIdSchema,
+  key_prefix: KeyPrefixSchema,
+  name: z.string().min(1).max(120),
+  description: z.string().max(2000).default(''),
+  repos: z.array(RepoMappingSchema).default([]),
+  redlines: z.array(z.string().min(1).max(500)).default([]),
+  max_concurrency: z.number().int().min(1).max(16).default(1),
+  default_lease_minutes: z.number().int().min(5).max(240).default(30),
+  max_retries: z.number().int().min(0).max(10).default(2),
+});
+export type CreateProjectInput = z.infer<typeof CreateProjectSchema>;
+
+export const UpdateProjectSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  description: z.string().max(2000).optional(),
+  repos: z.array(RepoMappingSchema).optional(),
+  redlines: z.array(z.string().min(1).max(500)).optional(),
+  max_concurrency: z.number().int().min(1).max(16).optional(),
+  default_lease_minutes: z.number().int().min(5).max(240).optional(),
+  max_retries: z.number().int().min(0).max(10).optional(),
+});
+export type UpdateProjectInput = z.infer<typeof UpdateProjectSchema>;
+
+export const UpsertContextBlockSchema = z.object({
+  slug: z
+    .string()
+    .regex(/^[a-z0-9][a-z0-9-_]{0,63}$/, 'slug must match ^[a-z0-9][a-z0-9-_]{0,63}$'),
+  title: z.string().min(1).max(160),
+  category: ContextCategorySchema.default('other'),
+  summary: z.string().min(1).max(500),
+  content: z.string().min(1).max(200000),
+  tags: z.array(z.string().min(1).max(40)).default([]),
+});
+export type UpsertContextBlockInput = z.infer<typeof UpsertContextBlockSchema>;
+
+// --- Tasks ---
+
+export const AcceptanceCriterionSchema = z.object({
+  id: z.string().min(1).max(40),
+  text: z.string().min(1).max(1000),
+});
+export type AcceptanceCriterion = z.infer<typeof AcceptanceCriterionSchema>;
+
+export const CreateTaskSchema = z.object({
+  title: z.string().min(1).max(200),
+  description: z.string().max(50000).default(''),
+  type: TaskTypeSchema.default('feature'),
+  priority: z.number().int().min(0).max(3).default(2),
+  status: z.enum(['draft', 'ready', 'blocked']).default('ready'),
+  auto_dispatch: z.boolean().default(true),
+  acceptance_criteria: z.array(AcceptanceCriterionSchema).default([]),
+  required_capabilities: z.array(z.string().min(1).max(60)).default([]),
+  target_repos: z.array(z.string().min(1).max(120)).default([]),
+  blocked_by: z.array(z.string().min(1).max(40)).default([]),
+  related_to: z.array(z.string().min(1).max(40)).default([]),
+  max_retries: z.number().int().min(0).max(10).optional(),
+});
+export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
+
+export const UpdateTaskSchema = z.object({
+  title: z.string().min(1).max(200).optional(),
+  description: z.string().max(50000).optional(),
+  type: TaskTypeSchema.optional(),
+  priority: z.number().int().min(0).max(3).optional(),
+  status: TaskStatusSchema.optional(),
+  auto_dispatch: z.boolean().optional(),
+  acceptance_criteria: z.array(AcceptanceCriterionSchema).optional(),
+  required_capabilities: z.array(z.string().min(1).max(60)).optional(),
+  target_repos: z.array(z.string().min(1).max(120)).optional(),
+  blocked_by: z.array(z.string().min(1).max(40)).optional(),
+  related_to: z.array(z.string().min(1).max(40)).optional(),
+  max_retries: z.number().int().min(0).max(10).nullable().optional(),
+  blocked_reason: z.string().max(2000).nullable().optional(),
+});
+export type UpdateTaskInput = z.infer<typeof UpdateTaskSchema>;
+
+// --- Agent Runs ---
+
+export const ClaimTaskSchema = z.object({
+  host: z.string().min(1).max(120),
+  agent_name: z.string().min(1).max(120),
+  conversation_id: z.string().min(1).max(200),
+  branch: z.string().max(200).optional(),
+  workspace_path: z.string().max(500).optional(),
+  model: z.string().max(120).optional(),
+  lease_minutes: z.number().int().min(1).max(240).optional(),
+});
+export type ClaimTaskInput = z.infer<typeof ClaimTaskSchema>;
+
+export const HeartbeatRunSchema = z.object({
+  phase: RunPhaseSchema,
+  note: z.string().max(1000).optional(),
+  extend_minutes: z.number().int().min(1).max(240).optional(),
+});
+export type HeartbeatRunInput = z.infer<typeof HeartbeatRunSchema>;
+
+export const RecoverStaleRunSchema = z.object({
+  next_task_status: z.enum(['ready', 'blocked']),
+  reason: z.string().min(1).max(1000),
+});
+export type RecoverStaleRunInput = z.infer<typeof RecoverStaleRunSchema>;
+
+// --- Human Real-Device Feedback ---
+
+export const TaskFeedbackSchema = z.discriminatedUnion('action', [
+  z.object({
+    action: z.literal('verified'),
+    note: z.string().max(2000).optional(),
+  }),
+  z.object({
+    action: z.literal('reopen'),
+    feedback: z.string().min(1).max(10000),
+    priority: z.number().int().min(0).max(3).optional(),
+  }),
+  z.object({
+    action: z.literal('file_bug'),
+    title: z.string().min(1).max(200),
+    feedback: z.string().min(1).max(10000),
+    priority: z.number().int().min(0).max(3).optional(),
+    required_capabilities: z.array(z.string().min(1).max(60)).optional(),
+    target_repos: z.array(z.string().min(1).max(120)).optional(),
+  }),
+]);
+export type TaskFeedbackInput = z.infer<typeof TaskFeedbackSchema>;
+
+// --- Strict Worker Run Report ---
+
+export const RequirementMatrixItemSchema = z.object({
+  criterion_id: z.string().min(1).max(60),
+  criterion_text: z.string().min(1).max(1000),
+  status: z.enum(['met', 'partial', 'unmet', 'blocked_manual']),
+  test_case: z.string().min(1).max(1000),
+  result: z.string().min(1).max(2000),
+  evidence_refs: z.array(z.string()).default([]),
+});
+export type RequirementMatrixItem = z.infer<typeof RequirementMatrixItemSchema>;
+
+export const ImplementationDiffSchema = z.object({
+  kind: z.enum(['gap', 'deviation', 'assumption']),
+  summary: z.string().min(1).max(1000),
+  reason: z.string().min(1).max(2000),
+  impact: z.string().min(1).max(1000),
+});
+export type ImplementationDiff = z.infer<typeof ImplementationDiffSchema>;
+
+export const BuildResultSchema = z.object({
+  repo: z.string().min(1).max(120),
+  branch: z.string().max(200).optional(),
+  commit_sha: z.string().max(80).optional(),
+  command: z.string().min(1).max(1000),
+  exit_code: z.number().int(),
+  duration_ms: z.number().int().min(0).optional(),
+  notes: z.string().max(2000).optional(),
+});
+export type BuildResult = z.infer<typeof BuildResultSchema>;
+
+export const TestResultSchema = z.object({
+  level: z.enum(['L1_unit', 'L2_runtime', 'L3_manual_required']),
+  name: z.string().min(1).max(200),
+  command: z.string().max(1000).optional(),
+  exit_code: z.number().int().optional(),
+  passed_count: z.number().int().min(0).optional(),
+  failed_count: z.number().int().min(0).optional(),
+  summary: z.string().min(1).max(3000),
+  evidence_refs: z.array(z.string()).default([]),
+  manual_steps: z.array(z.string()).default([]),
+});
+export type TestResult = z.infer<typeof TestResultSchema>;
+
+export const RepoDiffSummarySchema = z.object({
+  repo: z.string().min(1).max(120),
+  files_changed: z.number().int().min(0),
+  insertions: z.number().int().min(0),
+  deletions: z.number().int().min(0),
+  changed_files: z.array(z.string()),
+  touched_existing_tests: z.boolean(),
+});
+export type RepoDiffSummary = z.infer<typeof RepoDiffSummarySchema>;
+
+export const SubmitRunReportSchema = z
+  .object({
+    summary: z.string().min(10).max(5000),
+    conversation_id: z.string().min(1).max(200),
+    requirement_matrix: z.array(RequirementMatrixItemSchema).min(1),
+    implementation_diffs: z.array(ImplementationDiffSchema),
+    no_diff_confirmed: z.boolean(),
+    build_results: z.array(BuildResultSchema).min(1),
+    test_results: z.array(TestResultSchema).min(1),
+    diff_summary: z.object({
+      repos: z.array(RepoDiffSummarySchema),
+    }),
+    device_test_checklist: z.array(z.string()).default([]),
+  })
+  .superRefine((data, ctx) => {
+    if (data.implementation_diffs.length === 0 && !data.no_diff_confirmed) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['no_diff_confirmed'],
+        message: 'Either provide implementation_diffs entries or set no_diff_confirmed to true',
+      });
+    }
+  });
+export type SubmitRunReportInput = z.infer<typeof SubmitRunReportSchema>;
+
+// --- Orchestrator 3-Axis Audit ---
+
+export const SubmitAuditVerdictSchema = z
+  .object({
+    auditor_conversation_id: z.string().max(200).optional(),
+    rationality: z.object({
+      status: z.enum(['pass', 'warn', 'fail']),
+      notes: z.string().min(1).max(5000),
+    }),
+    completeness: z.object({
+      status: z.enum(['pass', 'warn', 'fail']),
+      missing_items: z.array(z.string()).default([]),
+      notes: z.string().min(1).max(5000),
+    }),
+    authenticity: z.object({
+      status: z.enum(['verified', 'suspicious', 'fabricated']),
+      transcript_checked: z.boolean(),
+      evidence_checked: z.boolean(),
+      notes: z.string().min(1).max(5000),
+    }),
+    decision: z.enum(['pass', 'retry', 'reject_fabrication', 'block']),
+    retry_instructions: z.string().max(5000).optional(),
+    summary: z.string().min(1).max(5000),
+  })
+  .superRefine((data, ctx) => {
+    if (data.decision === 'pass') {
+      if (data.authenticity.status !== 'verified') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['decision'],
+          message: 'decision "pass" requires authenticity.status === "verified"',
+        });
+      }
+      if (data.rationality.status === 'fail') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['decision'],
+          message: 'decision "pass" is forbidden when rationality.status === "fail"',
+        });
+      }
+      if (data.completeness.status === 'fail') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['decision'],
+          message: 'decision "pass" is forbidden when completeness.status === "fail"',
+        });
+      }
+    }
+    if (data.decision === 'reject_fabrication' && data.authenticity.status === 'verified') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['authenticity', 'status'],
+        message: 'decision "reject_fabrication" requires authenticity.status !== "verified"',
+      });
+    }
+    if (data.decision === 'retry' && (!data.retry_instructions || data.retry_instructions.trim().length === 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['retry_instructions'],
+        message: 'retry_instructions is required when decision === "retry"',
+      });
+    }
+  });
+export type SubmitAuditVerdictInput = z.infer<typeof SubmitAuditVerdictSchema>;
+
+// --- Tokens & Auth ---
+
+export const CreateTokenSchema = z.object({
+  name: z.string().min(1).max(100),
+  role: RoleSchema,
+  project_ids: z.array(z.string().min(1).max(60)).min(1).default(['*']),
+});
+export type CreateTokenInput = z.infer<typeof CreateTokenSchema>;
+
+export const LoginSchema = z.object({
+  password: z.string().min(1).max(500),
+});
+export type LoginInput = z.infer<typeof LoginSchema>;
+
+// --- Response Entity Types ---
+
+export interface ProjectDTO {
+  id: string;
+  key_prefix: string;
+  name: string;
+  description: string;
+  repos: RepoMapping[];
+  redlines: string[];
+  max_concurrency: number;
+  default_lease_minutes: number;
+  max_retries: number;
+  next_task_seq: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ContextIndexItemDTO {
+  id: string;
+  project_id: string;
+  slug: string;
+  title: string;
+  category: ContextCategory;
+  summary: string;
+  tags: string[];
+  updated_at: string;
+}
+
+export interface ContextBlockDTO extends ContextIndexItemDTO {
+  content: string;
+  created_at: string;
+}
+
+export interface TaskDTO {
+  id: string;
+  key: string;
+  project_id: string;
+  seq: number;
+  title: string;
+  description: string;
+  type: TaskType;
+  priority: number;
+  status: TaskStatus;
+  auto_dispatch: boolean;
+  human_verification: HumanVerification;
+  human_feedback_note: string | null;
+  acceptance_criteria: AcceptanceCriterion[];
+  required_capabilities: string[];
+  target_repos: string[];
+  blocked_by: string[];
+  related_to: string[];
+  active_run_id: string | null;
+  retry_count: number;
+  max_retries: number | null;
+  blocked_reason: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface AgentRunDTO {
+  id: string;
+  task_id: string;
+  task_key: string;
+  project_id: string;
+  attempt: number;
+  host: string;
+  agent_name: string;
+  conversation_id: string;
+  branch: string | null;
+  workspace_path: string | null;
+  model: string | null;
+  status: RunStatus;
+  phase_note: string | null;
+  lease_expires_at: string;
+  last_heartbeat_at: string;
+  started_at: string;
+  submitted_at: string | null;
+  finished_at: string | null;
+  is_stale?: boolean;
+  lease_remaining_seconds?: number;
+}
+
+export interface RunReportDTO {
+  id: string;
+  run_id: string;
+  task_id: string;
+  report: SubmitRunReportInput;
+  created_at: string;
+}
+
+export interface AuditVerdictDTO {
+  id: string;
+  run_id: string;
+  task_id: string;
+  verdict: SubmitAuditVerdictInput;
+  resulting_task_status: TaskStatus;
+  created_by_role: Role;
+  created_at: string;
+}
+
+export interface ArtifactDTO {
+  id: string;
+  run_id: string;
+  task_id: string;
+  project_id: string;
+  kind: ArtifactKind;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  download_url: string;
+  created_at: string;
+}
+
+export interface EventDTO {
+  id: number;
+  project_id: string;
+  task_id: string | null;
+  task_key: string | null;
+  run_id: string | null;
+  actor_role: string;
+  actor_name: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ApiTokenDTO {
+  id: string;
+  name: string;
+  role: Role;
+  project_ids: string[];
+  token_prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
+export interface ProjectSnapshot {
+  generated_at: string;
+  project: ProjectDTO;
+  capacity: {
+    active_count: number;
+    max_concurrency: number;
+    available_slots: number;
+  };
+  active_runs: AgentRunDTO[];
+  stale_runs: AgentRunDTO[];
+  queues: {
+    dispatchable: TaskDTO[];
+    pending_audit: Array<{ task: TaskDTO; run: AgentRunDTO }>;
+    awaiting_device_test: TaskDTO[];
+    blocked: TaskDTO[];
+    draft: TaskDTO[];
+  };
+  counts: Record<TaskStatus, number> & {
+    awaiting_device_test: number;
+    verified: number;
+  };
+  context_index: ContextIndexItemDTO[];
+}
+
+export interface RunDetailBundle {
+  run: AgentRunDTO;
+  report: RunReportDTO | null;
+  audits: AuditVerdictDTO[];
+  artifacts: ArtifactDTO[];
+}
+
+export interface TaskDetailResponse {
+  task: TaskDTO;
+  blockers_resolved: boolean;
+  blocking_tasks: Array<{ key: string; title: string; status: TaskStatus }>;
+  related_tasks: Array<{ key: string; title: string; status: TaskStatus; type: TaskType }>;
+  runs: RunDetailBundle[];
+  events: EventDTO[];
+}

@@ -1,0 +1,359 @@
+import type {
+  ArtifactKind,
+  ContextCategory,
+  HumanVerification,
+  Role,
+  RunStatus,
+  TaskStatus,
+  TaskType,
+} from '@agent-pm/shared';
+
+export const CAPABILITY_PRESETS = [
+  'web',
+  'macos',
+  'windows',
+  'server',
+  'ios',
+  'android',
+] as const;
+
+export const PRIORITY_META: Record<
+  number,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  0: {
+    label: 'P0',
+    text: 'text-red-300',
+    bg: 'bg-red-500/15',
+    border: 'border-red-500/35',
+  },
+  1: {
+    label: 'P1',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/15',
+    border: 'border-amber-500/35',
+  },
+  2: {
+    label: 'P2',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/15',
+    border: 'border-sky-500/35',
+  },
+  3: {
+    label: 'P3',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-500/30',
+  },
+};
+
+export const TASK_TYPE_META: Record<
+  TaskType,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  feature: {
+    label: '需求',
+    text: 'text-violet-300',
+    bg: 'bg-violet-500/12',
+    border: 'border-violet-500/25',
+  },
+  improvement: {
+    label: '优化',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/25',
+  },
+  bug: {
+    label: '缺陷',
+    text: 'text-rose-300',
+    bg: 'bg-rose-500/12',
+    border: 'border-rose-500/25',
+  },
+  chore: {
+    label: '杂项',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/12',
+    border: 'border-zinc-500/25',
+  },
+};
+
+export const TASK_STATUS_META: Record<
+  TaskStatus,
+  { label: string; text: string; bg: string; border: string; dot: string }
+> = {
+  draft: {
+    label: '草稿',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-500/10',
+    border: 'border-zinc-500/25',
+    dot: 'bg-zinc-500',
+  },
+  ready: {
+    label: '待派发',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/30',
+    dot: 'bg-sky-400',
+  },
+  in_progress: {
+    label: '执行中',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/12',
+    border: 'border-emerald-500/30',
+    dot: 'bg-emerald-400',
+  },
+  in_audit: {
+    label: '审计中',
+    text: 'text-indigo-300',
+    bg: 'bg-indigo-500/15',
+    border: 'border-indigo-500/35',
+    dot: 'bg-indigo-400',
+  },
+  done: {
+    label: '已完成',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/10',
+    border: 'border-emerald-500/25',
+    dot: 'bg-emerald-400',
+  },
+  blocked: {
+    label: '阻塞',
+    text: 'text-red-300',
+    bg: 'bg-red-500/12',
+    border: 'border-red-500/30',
+    dot: 'bg-red-400',
+  },
+  canceled: {
+    label: '已取消',
+    text: 'text-zinc-500',
+    bg: 'bg-zinc-500/10',
+    border: 'border-zinc-700',
+    dot: 'bg-zinc-600',
+  },
+};
+
+export const RUN_STATUS_META: Record<
+  RunStatus,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  claimed: {
+    label: '已认领',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/30',
+  },
+  coding: {
+    label: '编码中',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/12',
+    border: 'border-emerald-500/30',
+  },
+  building: {
+    label: '构建中',
+    text: 'text-cyan-300',
+    bg: 'bg-cyan-500/12',
+    border: 'border-cyan-500/30',
+  },
+  testing: {
+    label: '测试中',
+    text: 'text-teal-300',
+    bg: 'bg-teal-500/12',
+    border: 'border-teal-500/30',
+  },
+  submitted: {
+    label: '已提交待审',
+    text: 'text-indigo-300',
+    bg: 'bg-indigo-500/15',
+    border: 'border-indigo-500/35',
+  },
+  audit_passed: {
+    label: '审计通过',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-500/35',
+  },
+  audit_retry: {
+    label: '打回重试',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/15',
+    border: 'border-amber-500/35',
+  },
+  rejected_fabrication: {
+    label: '疑似造假驳回',
+    text: 'text-red-300',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/45',
+  },
+  stale: {
+    label: '租约超时',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-500/45',
+  },
+  aborted: {
+    label: '已中止',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-600',
+  },
+};
+
+export const HUMAN_VERIFICATION_META: Record<
+  HumanVerification,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  none: {
+    label: '-',
+    text: 'text-zinc-500',
+    bg: 'bg-transparent',
+    border: 'border-transparent',
+  },
+  pending: {
+    label: '待真机试测',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/15',
+    border: 'border-amber-500/35',
+  },
+  verified: {
+    label: '已真机验证',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/12',
+    border: 'border-emerald-500/30',
+  },
+  issue_reported: {
+    label: '已报问题',
+    text: 'text-rose-300',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-500/35',
+  },
+};
+
+export const CONTEXT_CATEGORY_LABELS: Record<ContextCategory, string> = {
+  architecture: '架构设计',
+  requirements: '需求规范',
+  repo_map: '仓库地图',
+  testing: '测试规范',
+  redlines: '红线约束',
+  other: '其他',
+};
+
+export const ARTIFACT_KIND_LABELS: Record<ArtifactKind, string> = {
+  build_log: '构建日志',
+  test_log: '测试日志',
+  screenshot: '截图',
+  diff_stat: '变更统计',
+  transcript_excerpt: '对话摘录',
+  other: '其他',
+};
+
+export const ROLE_LABELS: Record<Role, string> = {
+  admin: '管理员 (admin)',
+  orchestrator: '编排/审计 (orchestrator)',
+  worker: '执行器 (worker)',
+};
+
+export function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const ts = new Date(iso).getTime();
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 10) return '刚刚';
+  if (diffSec < 60) return `${diffSec}s 前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m 前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h 前`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 30) return `${diffDay}d 前`;
+  return new Date(iso).toLocaleDateString('zh-CN');
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('zh-CN', {
+    hour12: false,
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export function formatRemainingSeconds(expiresAtIso: string, nowMs: number): {
+  seconds: number;
+  text: string;
+  isExpired: boolean;
+  isWarning: boolean;
+} {
+  const target = new Date(expiresAtIso).getTime();
+  const rawSec = Math.floor((target - nowMs) / 1000);
+  if (rawSec <= 0) {
+    const overdue = Math.abs(rawSec);
+    const m = Math.floor(overdue / 60);
+    const s = overdue % 60;
+    return {
+      seconds: rawSec,
+      text: `已超时 ${m > 0 ? `${m}m` : ''}${String(s).padStart(2, '0')}s`,
+      isExpired: true,
+      isWarning: true,
+    };
+  }
+  const h = Math.floor(rawSec / 3600);
+  const m = Math.floor((rawSec % 3600) / 60);
+  const s = rawSec % 60;
+  const text =
+    h > 0
+      ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+      : `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return {
+    seconds: rawSec,
+    text,
+    isExpired: false,
+    isWarning: rawSec < 300,
+  };
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function isTypingTarget(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const tag = el.tagName.toLowerCase();
+  return (
+    tag === 'input' ||
+    tag === 'textarea' ||
+    tag === 'select' ||
+    el.isContentEditable
+  );
+}

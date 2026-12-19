@@ -1,0 +1,525 @@
+import { useState, useEffect, useCallback } from 'react';
+import {
+  LayoutDashboard,
+  CheckSquare,
+  BookOpen,
+  KeyRound,
+  Plus,
+  LogOut,
+  Terminal,
+  FolderPlus,
+  Loader2,
+} from 'lucide-react';
+import type { ProjectDTO, ProjectSnapshot, TaskDTO } from '@agent-pm/shared';
+import { api, setUnauthorizedHandler } from './api';
+import { isTypingTarget } from './utils';
+import { LoginView } from './components/LoginView';
+import { CreateProjectModal } from './components/CreateProjectModal';
+import { CreateTaskModal } from './components/CreateTaskModal';
+import { CockpitView, type QueueTab } from './components/CockpitView';
+import { TaskDetailPanel } from './components/TaskDetailPanel';
+import { ProjectContextView } from './components/ProjectContextView';
+import { TokensMcpView } from './components/TokensMcpView';
+
+type NavView = 'cockpit' | 'device_test' | 'context' | 'tokens';
+
+const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
+
+export default function App() {
+  const [authState, setAuthState] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [userName, setUserName] = useState('');
+  const [userRole, setUserRole] = useState('');
+
+  const [projects, setProjects] = useState<ProjectDTO[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(STORAGE_PROJECT_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const [loadingProjects, setLoadingProjects] = useState(false);
+
+  const [nav, setNav] = useState<NavView>('cockpit');
+  const [queueTab, setQueueTab] = useState<QueueTab>('all');
+
+  const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
+  const [tasks, setTasks] = useState<TaskDTO[]>([]);
+  const [loadingData, setLoadingData] = useState(false);
+
+  const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
+  const [showCreateProject, setShowCreateProject] = useState(false);
+  const [showCreateTask, setShowCreateTask] = useState(false);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthState('unauthenticated');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  const checkAuth = useCallback(async () => {
+    try {
+      const me = await api.auth.me();
+      setUserName(me.name);
+      setUserRole(me.role);
+      setAuthState('authenticated');
+    } catch {
+      setAuthState('unauthenticated');
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  const loadProjects = useCallback(async () => {
+    setLoadingProjects(true);
+    try {
+      const res = await api.projects.list();
+      setProjects(res.projects);
+      setActiveProjectId((prev) => {
+        if (prev && res.projects.some((p) => p.id === prev)) return prev;
+        return res.projects[0]?.id ?? null;
+      });
+    } catch {
+      // handled by unauthorized callback or kept empty
+    } finally {
+      setLoadingProjects(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (authState === 'authenticated') {
+      void loadProjects();
+    }
+  }, [authState, loadProjects]);
+
+  useEffect(() => {
+    if (!activeProjectId) return;
+    try {
+      localStorage.setItem(STORAGE_PROJECT_KEY, activeProjectId);
+    } catch {
+      // ignore storage errors
+    }
+  }, [activeProjectId]);
+
+  const loadProjectData = useCallback(
+    async (projectId: string, silent = false) => {
+      if (!silent) setLoadingData(true);
+      try {
+        const [snap, taskRes] = await Promise.all([
+          api.projects.snapshot(projectId),
+          api.tasks.list(projectId),
+        ]);
+        setSnapshot(snap);
+        setTasks(taskRes.tasks);
+      } catch {
+        // preserve last state on transient polling failure
+      } finally {
+        if (!silent) setLoadingData(false);
+      }
+    },
+    [],
+  );
+
+  // Initial load + 5s polling for live agent monitor & counts
+  useEffect(() => {
+    if (authState !== 'authenticated' || !activeProjectId) {
+      setSnapshot(null);
+      setTasks([]);
+      return;
+    }
+    void loadProjectData(activeProjectId, false);
+    const id = window.setInterval(() => {
+      void loadProjectData(activeProjectId, true);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [authState, activeProjectId, loadProjectData]);
+
+  // Global shortcut: N to quick-capture task
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
+
+  useEffect(() => {
+    if (authState !== 'authenticated' || !activeProject) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(e.target)) return;
+      if (e.key === 'n' || e.key === 'N') {
+        e.preventDefault();
+        setShowCreateTask(true);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authState, activeProject]);
+
+  async function handleLogout() {
+    try {
+      await api.auth.logout();
+    } catch {
+      // ignore
+    }
+    setAuthState('unauthenticated');
+    setSelectedTaskKey(null);
+  }
+
+  function handleNavClick(next: NavView) {
+    setNav(next);
+    if (next === 'device_test') {
+      setQueueTab('awaiting_device_test');
+    } else if (next === 'cockpit' && queueTab === 'awaiting_device_test') {
+      setQueueTab('all');
+    }
+  }
+
+  const awaitingDeviceTestCount =
+    snapshot?.counts.awaiting_device_test ??
+    tasks.filter((t) => t.status === 'done' && t.human_verification === 'pending')
+      .length;
+
+  const activeAgentCount =
+    (snapshot?.active_runs.length ?? 0) + (snapshot?.stale_runs.length ?? 0);
+
+  if (authState === 'checking') {
+    return (
+      <div className="min-h-screen bg-[#0b0e14] flex items-center justify-center text-slate-400 gap-2 text-xs">
+        <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+        <span>正在连接指挥舱...</span>
+      </div>
+    );
+  }
+
+  if (authState === 'unauthenticated') {
+    return (
+      <LoginView
+        onSuccess={() => {
+          void checkAuth();
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen h-screen flex bg-[#0b0e14] text-slate-100 overflow-hidden">
+      {/* Compact Left Sidebar */}
+      <aside className="w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col">
+        {/* Brand */}
+        <div className="px-4 py-3.5 border-b border-[#232c3d] flex items-center gap-2.5">
+          <div className="w-7 h-7 rounded-lg bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
+            <Terminal className="w-4 h-4 text-sky-400" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-slate-100 leading-tight truncate">
+              Agent PM
+            </div>
+            <div className="text-[10px] text-slate-500 truncate">开发者指挥舱</div>
+          </div>
+        </div>
+
+        {/* Project Switcher */}
+        <div className="p-3 border-b border-[#232c3d] space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              当前项目
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowCreateProject(true)}
+              className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+              title="新建项目"
+            >
+              <Plus className="w-3 h-3" />
+              新建
+            </button>
+          </div>
+          {projects.length > 0 ? (
+            <select
+              value={activeProjectId ?? ''}
+              onChange={(e) => {
+                setActiveProjectId(e.target.value);
+                setSelectedTaskKey(null);
+              }}
+              className="w-full px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-medium text-slate-100 focus:outline-none focus:border-sky-500/70"
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name} ({p.key_prefix})
+                </option>
+              ))}
+            </select>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowCreateProject(true)}
+              className="w-full px-2.5 py-2 rounded-lg border border-dashed border-[#2d394f] text-xs text-slate-400 hover:text-sky-300 hover:border-sky-500/50 transition cursor-pointer"
+            >
+              + 创建首个项目
+            </button>
+          )}
+        </div>
+
+        {/* Quick Capture */}
+        {activeProject && (
+          <div className="px-3 pt-3">
+            <button
+              type="button"
+              onClick={() => setShowCreateTask(true)}
+              className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5" />
+                快速记单
+              </span>
+              <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/15">
+                N
+              </kbd>
+            </button>
+          </div>
+        )}
+
+        {/* Navigation */}
+        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+          <button
+            type="button"
+            onClick={() => handleNavClick('cockpit')}
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+              nav === 'cockpit'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <LayoutDashboard className="w-4 h-4 text-sky-400" />
+              态势与任务
+            </span>
+            {activeAgentCount > 0 && (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
+                {activeAgentCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('device_test')}
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+              nav === 'device_test'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <CheckSquare className="w-4 h-4 text-amber-400" />
+              待真机试测
+            </span>
+            {awaitingDeviceTestCount > 0 && (
+              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
+                {awaitingDeviceTestCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('context')}
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+              nav === 'context'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <BookOpen className="w-4 h-4 text-indigo-400" />
+            项目上下文
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('tokens')}
+            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+              nav === 'tokens'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <KeyRound className="w-4 h-4 text-cyan-400" />
+            接入与 Token
+          </button>
+        </nav>
+
+        {/* User Footer */}
+        <div className="p-3 border-t border-[#232c3d] flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-slate-200 truncate">
+              {userName || '管理员'}
+            </div>
+            <div className="text-[10px] font-mono text-slate-500 truncate">
+              {userRole || 'admin'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer shrink-0"
+            title="退出登录"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
+        {/* Top Bar */}
+        <header className="h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-4">
+          <div className="min-w-0 flex items-center gap-3">
+            <h1 className="text-sm font-semibold text-slate-100 truncate">
+              {nav === 'tokens'
+                ? '接入与 Token 管理'
+                : nav === 'context'
+                  ? `${activeProject?.name ?? '项目'} · 配置与上下文`
+                  : nav === 'device_test'
+                    ? `${activeProject?.name ?? '项目'} · 待真机试测`
+                    : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
+            </h1>
+            {activeProject && nav !== 'tokens' && (
+              <span className="hidden sm:inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
+                {activeProject.key_prefix}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {activeProject && (
+              <button
+                type="button"
+                onClick={() => setShowCreateTask(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 transition cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 text-sky-400" />
+                快速记单
+              </button>
+            )}
+          </div>
+        </header>
+
+        {/* Scrollable Workspace */}
+        <div className="flex-1 overflow-y-auto p-6">
+          <div className="max-w-[1440px] mx-auto">
+            {nav === 'tokens' ? (
+              <TokensMcpView
+                projects={projects}
+                activeProjectId={activeProjectId}
+              />
+            ) : loadingProjects && projects.length === 0 ? (
+              <div className="py-24 flex items-center justify-center text-slate-400 text-xs gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                加载项目列表...
+              </div>
+            ) : !activeProject ? (
+              <div className="py-24 flex flex-col items-center justify-center text-center">
+                <div className="w-14 h-14 rounded-2xl bg-[#11161f] border border-[#232c3d] flex items-center justify-center mb-4">
+                  <FolderPlus className="w-7 h-7 text-sky-400" />
+                </div>
+                <h2 className="text-base font-semibold text-slate-100">
+                  还没有任何项目
+                </h2>
+                <p className="text-xs text-slate-400 mt-1.5 max-w-sm leading-relaxed">
+                  创建首个项目以配置任务前缀、并发槽位、红线约束及跨平台仓库路径，随后即可通过 MCP 接入多个 Agent。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowCreateProject(true)}
+                  className="mt-5 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  创建首个项目
+                </button>
+              </div>
+            ) : nav === 'context' ? (
+              <ProjectContextView
+                project={activeProject}
+                onProjectUpdated={(updated) => {
+                  setProjects((prev) =>
+                    prev.map((p) => (p.id === updated.id ? updated : p)),
+                  );
+                  void loadProjectData(updated.id, true);
+                }}
+                onProjectDeleted={(deletedId) => {
+                  const remaining = projects.filter((p) => p.id !== deletedId);
+                  setProjects(remaining);
+                  setActiveProjectId(remaining[0]?.id ?? null);
+                  setNav('cockpit');
+                }}
+              />
+            ) : (
+              <CockpitView
+                snapshot={snapshot}
+                tasks={tasks}
+                loading={loadingData}
+                activeTab={queueTab}
+                onTabChange={(tab) => {
+                  setQueueTab(tab);
+                  if (tab === 'awaiting_device_test' && nav === 'cockpit') {
+                    // keep nav synced smoothly
+                  } else if (tab !== 'awaiting_device_test' && nav === 'device_test') {
+                    setNav('cockpit');
+                  }
+                }}
+                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onRefresh={() => {
+                  if (activeProjectId) void loadProjectData(activeProjectId, false);
+                }}
+                onTaskUpdated={(updated) => {
+                  setTasks((prev) =>
+                    prev.map((t) => (t.key === updated.key ? updated : t)),
+                  );
+                  if (activeProjectId) void loadProjectData(activeProjectId, true);
+                }}
+                onOpenCreateTask={() => setShowCreateTask(true)}
+              />
+            )}
+          </div>
+        </div>
+      </main>
+
+      {/* Modals & Drawer */}
+      <CreateProjectModal
+        open={showCreateProject}
+        onClose={() => setShowCreateProject(false)}
+        onCreated={(created) => {
+          setProjects((prev) => [...prev, created]);
+          setActiveProjectId(created.id);
+          setNav('cockpit');
+          setQueueTab('all');
+        }}
+      />
+
+      {activeProject && (
+        <CreateTaskModal
+          open={showCreateTask}
+          project={activeProject}
+          existingTasks={tasks}
+          onClose={() => setShowCreateTask(false)}
+          onCreated={(created) => {
+            setTasks((prev) => [created, ...prev]);
+            void loadProjectData(activeProject.id, true);
+          }}
+        />
+      )}
+
+      {activeProject && selectedTaskKey && (
+        <TaskDetailPanel
+          taskKey={selectedTaskKey}
+          project={activeProject}
+          onClose={() => setSelectedTaskKey(null)}
+          onSelectTask={(key) => setSelectedTaskKey(key)}
+          onTaskChanged={() => {
+            void loadProjectData(activeProject.id, true);
+          }}
+        />
+      )}
+    </div>
+  );
+}

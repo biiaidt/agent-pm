@@ -1,0 +1,1580 @@
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  X,
+  CheckCircle2,
+  RotateCcw,
+  Bug,
+  ShieldCheck,
+  ShieldAlert,
+  AlertTriangle,
+  FileCode2,
+  Terminal,
+  FlaskConical,
+  Paperclip,
+  Download,
+  History,
+  GitBranch,
+  Link2,
+  Zap,
+  Trash2,
+  CheckSquare,
+  AlertCircle,
+  Loader2,
+  Eye,
+  ExternalLink,
+  Copy,
+  Check,
+} from 'lucide-react';
+import type {
+  ArtifactDTO,
+  AuditVerdictDTO,
+  ProjectDTO,
+  RunDetailBundle,
+  TaskDTO,
+  TaskDetailResponse,
+  TaskStatus,
+} from '@agent-pm/shared';
+import { api, ApiError } from '../api';
+import {
+  ARTIFACT_KIND_LABELS,
+  CAPABILITY_PRESETS,
+  copyToClipboard,
+  formatBytes,
+  formatDateTime,
+  formatRelativeTime,
+  PRIORITY_META,
+  TASK_STATUS_META,
+} from '../utils';
+import {
+  HumanVerificationBadge,
+  PriorityBadge,
+  RunStatusBadge,
+  TaskStatusBadge,
+  TaskTypeBadge,
+} from './Badges';
+
+interface TaskDetailPanelProps {
+  taskKey: string | null;
+  project: ProjectDTO;
+  onClose: () => void;
+  onSelectTask: (key: string) => void;
+  onTaskChanged: () => void;
+}
+
+type FeedbackMode = 'none' | 'reopen' | 'file_bug';
+
+export function TaskDetailPanel({
+  taskKey,
+  project,
+  onClose,
+  onSelectTask,
+  onTaskChanged,
+}: TaskDetailPanelProps) {
+  const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+
+  // Feedback state
+  const [feedbackMode, setFeedbackMode] = useState<FeedbackMode>('none');
+  const [feedbackText, setFeedbackText] = useState('');
+  const [feedbackPriority, setFeedbackPriority] = useState<number>(1);
+  const [bugTitle, setBugTitle] = useState('');
+  const [bugCaps, setBugCaps] = useState<string[]>([]);
+  const [bugRepos, setBugRepos] = useState<string[]>([]);
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
+  const [feedbackBanner, setFeedbackBanner] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    bugKey?: string;
+  } | null>(null);
+
+  // Inline edits
+  const [updatingMeta, setUpdatingMeta] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [previewImage, setPreviewImage] = useState<ArtifactDTO | null>(null);
+  const [copiedSha, setCopiedSha] = useState<string | null>(null);
+
+  const loadDetail = useCallback(async (key: string) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.tasks.get(key);
+      setDetail(res);
+      if (res.runs.length > 0) {
+        const sorted = [...res.runs].sort((a, b) => b.run.attempt - a.run.attempt);
+        setSelectedRunId((prev) =>
+          prev && res.runs.some((r) => r.run.id === prev) ? prev : sorted[0].run.id,
+        );
+      } else {
+        setSelectedRunId(null);
+      }
+      setBugCaps(res.task.required_capabilities);
+      setBugRepos(res.task.target_repos);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '加载任务详情失败');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!taskKey) {
+      setDetail(null);
+      return;
+    }
+    setFeedbackMode('none');
+    setFeedbackText('');
+    setBugTitle('');
+    setFeedbackBanner(null);
+    setConfirmDelete(false);
+    setSelectedRunId(null);
+    void loadDetail(taskKey);
+  }, [taskKey, loadDetail]);
+
+  useEffect(() => {
+    if (!taskKey) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        if (previewImage) {
+          setPreviewImage(null);
+        } else {
+          onClose();
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [taskKey, previewImage, onClose]);
+
+  const sortedRuns = useMemo(() => {
+    if (!detail) return [];
+    return [...detail.runs].sort((a, b) => b.run.attempt - a.run.attempt);
+  }, [detail]);
+
+  const selectedBundle: RunDetailBundle | null = useMemo(() => {
+    if (sortedRuns.length === 0) return null;
+    return sortedRuns.find((b) => b.run.id === selectedRunId) ?? sortedRuns[0];
+  }, [sortedRuns, selectedRunId]);
+
+  const latestPassedChecklist = useMemo(() => {
+    const passed = sortedRuns.find(
+      (b) =>
+        b.run.status === 'audit_passed' ||
+        b.audits.some((a) => a.verdict.decision === 'pass'),
+    );
+    return (
+      passed?.report?.report.device_test_checklist ??
+      sortedRuns[0]?.report?.report.device_test_checklist ??
+      []
+    );
+  }, [sortedRuns]);
+
+  if (!taskKey) return null;
+
+  const task: TaskDTO | undefined = detail?.task;
+  const showDeviceTestBanner =
+    task?.status === 'done' && task.human_verification === 'pending';
+
+  async function handleStatusChange(nextStatus: TaskStatus) {
+    if (!task) return;
+    setUpdatingMeta(true);
+    try {
+      await api.tasks.update(task.key, { status: nextStatus });
+      await loadDetail(task.key);
+      onTaskChanged();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '更新状态失败',
+      });
+    } finally {
+      setUpdatingMeta(false);
+    }
+  }
+
+  async function handleToggleAutoDispatch() {
+    if (!task) return;
+    setUpdatingMeta(true);
+    try {
+      await api.tasks.update(task.key, { auto_dispatch: !task.auto_dispatch });
+      await loadDetail(task.key);
+      onTaskChanged();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '更新派发开关失败',
+      });
+    } finally {
+      setUpdatingMeta(false);
+    }
+  }
+
+  async function handleVerifyPass() {
+    if (!task) return;
+    setSubmittingFeedback(true);
+    setFeedbackBanner(null);
+    try {
+      await api.tasks.feedback(task.key, { action: 'verified' });
+      setFeedbackMode('none');
+      setFeedbackBanner({ type: 'success', text: '已标记为真机实测通过' });
+      await loadDetail(task.key);
+      onTaskChanged();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '提交核验失败',
+      });
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  }
+
+  async function handleReopen() {
+    if (!task) return;
+    if (!feedbackText.trim()) {
+      setFeedbackBanner({ type: 'error', text: '请填写问题描述后再回炉重做' });
+      return;
+    }
+    setSubmittingFeedback(true);
+    setFeedbackBanner(null);
+    try {
+      await api.tasks.feedback(task.key, {
+        action: 'reopen',
+        feedback: feedbackText.trim(),
+        priority: feedbackPriority,
+      });
+      setFeedbackMode('none');
+      setFeedbackText('');
+      setFeedbackBanner({ type: 'success', text: '已回炉重做并退回待派发队列' });
+      await loadDetail(task.key);
+      onTaskChanged();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '回炉重做失败',
+      });
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  }
+
+  async function handleFileBug() {
+    if (!task) return;
+    if (!bugTitle.trim() || !feedbackText.trim()) {
+      setFeedbackBanner({ type: 'error', text: '请填写 Bug 标题和复现反馈' });
+      return;
+    }
+    setSubmittingFeedback(true);
+    setFeedbackBanner(null);
+    try {
+      const res = await api.tasks.feedback(task.key, {
+        action: 'file_bug',
+        title: bugTitle.trim(),
+        feedback: feedbackText.trim(),
+        priority: feedbackPriority,
+        required_capabilities: bugCaps,
+        target_repos: bugRepos,
+      });
+      setFeedbackMode('none');
+      setBugTitle('');
+      setFeedbackText('');
+      setFeedbackBanner({
+        type: 'success',
+        text: res.created_bug
+          ? `已提关联 Bug ${res.created_bug.key}`
+          : '已提关联 Bug',
+        bugKey: res.created_bug?.key,
+      });
+      await loadDetail(task.key);
+      onTaskChanged();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '提 Bug 失败',
+      });
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  }
+
+  async function handleDelete() {
+    if (!task) return;
+    setDeleting(true);
+    try {
+      await api.tasks.delete(task.key);
+      onTaskChanged();
+      onClose();
+    } catch (err) {
+      setFeedbackBanner({
+        type: 'error',
+        text: err instanceof ApiError ? err.message : '删除任务失败',
+      });
+      setConfirmDelete(false);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function handleCopySha(sha: string) {
+    const ok = await copyToClipboard(sha);
+    if (ok) {
+      setCopiedSha(sha);
+      window.setTimeout(() => setCopiedSha(null), 1600);
+    }
+  }
+
+  const toggleArr = (
+    arr: string[],
+    setter: (next: string[]) => void,
+    val: string,
+  ) => {
+    setter(arr.includes(val) ? arr.filter((v) => v !== val) : [...arr, val]);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-[2px]"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <aside className="w-full max-w-4xl h-full bg-[#0b0e14] border-l border-[#232c3d] shadow-2xl flex flex-col">
+        {/* Sticky Header */}
+        <header className="px-5 py-3.5 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="font-mono text-sm font-bold text-sky-400 shrink-0">
+              {taskKey}
+            </span>
+            {task && (
+              <>
+                <PriorityBadge priority={task.priority} />
+                <TaskTypeBadge type={task.type} />
+                <TaskStatusBadge status={task.status} />
+                <HumanVerificationBadge status={task.human_verification} />
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {task && !confirmDelete && (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition cursor-pointer"
+                title="删除任务"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+            {confirmDelete && (
+              <div className="flex items-center gap-1.5 bg-red-500/10 border border-red-500/35 rounded-lg px-2 py-1">
+                <span className="text-[11px] text-red-300">确认删除?</span>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  onClick={handleDelete}
+                  className="text-[11px] font-semibold text-red-200 hover:underline cursor-pointer"
+                >
+                  删除
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(false)}
+                  className="text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {loading && !detail && (
+            <div className="py-16 flex flex-col items-center justify-center text-slate-400 gap-2">
+              <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
+              <span className="text-xs">加载任务详情与审计报告...</span>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-xs text-red-300 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {feedbackBanner && (
+            <div
+              className={`px-4 py-2.5 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+                feedbackBanner.type === 'success'
+                  ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
+                  : 'bg-red-500/12 border-red-500/35 text-red-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {feedbackBanner.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{feedbackBanner.text}</span>
+                {feedbackBanner.bugKey && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask(feedbackBanner.bugKey!)}
+                    className="font-mono font-semibold underline text-sky-300 hover:text-sky-200 cursor-pointer"
+                  >
+                    查看 {feedbackBanner.bugKey}
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setFeedbackBanner(null)}
+                className="opacity-70 hover:opacity-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {task && (
+            <>
+              {/* Title & Quick Controls */}
+              <div className="space-y-3">
+                <h2 className="text-lg font-semibold text-slate-100 leading-snug">
+                  {task.title}
+                </h2>
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-slate-500">状态:</span>
+                    <select
+                      disabled={updatingMeta}
+                      value={task.status}
+                      onChange={(e) => handleStatusChange(e.target.value as TaskStatus)}
+                      className="px-2 py-1 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                    >
+                      {(Object.keys(TASK_STATUS_META) as TaskStatus[]).map((s) => (
+                        <option key={s} value={s}>
+                          {TASK_STATUS_META[s].label} ({s})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={updatingMeta}
+                    onClick={handleToggleAutoDispatch}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-xs transition cursor-pointer ${
+                      task.auto_dispatch
+                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                        : 'bg-[#11161f] border-[#232c3d] text-slate-400'
+                    }`}
+                  >
+                    <Zap className="w-3 h-3" />
+                    自动派发: {task.auto_dispatch ? '开启' : '暂停'}
+                  </button>
+
+                  <span className="text-slate-500 font-mono text-[11px]">
+                    重试 {task.retry_count}/{task.max_retries ?? project.max_retries}
+                  </span>
+
+                  <span className="text-slate-500 text-[11px]">
+                    更新 {formatRelativeTime(task.updated_at)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Highlighted Real-Device Test Banner */}
+              {showDeviceTestBanner && (
+                <section className="rounded-2xl border border-amber-500/45 bg-gradient-to-br from-amber-500/12 via-amber-500/6 to-[#11161f] p-4 space-y-3 shadow-lg shadow-amber-950/20">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/40 flex items-center justify-center shrink-0 mt-0.5">
+                      <CheckSquare className="w-4 h-4 text-amber-300" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <h3 className="text-sm font-semibold text-amber-200">
+                        AI 已审计通过并自动放行 — 请部署到真机试测
+                      </h3>
+                      <p className="text-xs text-amber-200/75 mt-0.5">
+                        所有自动化验收与三轴审计已完成。请在真机核验以下清单并给出结论：
+                      </p>
+                    </div>
+                  </div>
+
+                  {latestPassedChecklist.length > 0 && (
+                    <div className="rounded-xl bg-[#0b0e14]/75 border border-amber-500/25 p-3">
+                      <div className="text-[11px] font-medium text-amber-300/90 mb-2">
+                        真机测试检查清单 (device_test_checklist)
+                      </div>
+                      <ul className="space-y-1.5">
+                        {latestPassedChecklist.map((item, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-2 text-xs text-slate-200"
+                          >
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0 mt-0.5">
+                              {idx + 1}
+                            </span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* 3 Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={submittingFeedback}
+                      onClick={handleVerifyPass}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      真机实测通过
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedbackMode(feedbackMode === 'reopen' ? 'none' : 'reopen');
+                        setFeedbackPriority(task.priority);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        feedbackMode === 'reopen'
+                          ? 'bg-amber-500/25 border-amber-400 text-amber-100'
+                          : 'bg-[#11161f] hover:bg-amber-500/15 border-amber-500/40 text-amber-200'
+                      }`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      有问题：回炉重做
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFeedbackMode(
+                          feedbackMode === 'file_bug' ? 'none' : 'file_bug',
+                        );
+                        setFeedbackPriority(Math.min(task.priority, 1));
+                        if (!bugTitle) setBugTitle(`[真机反馈] ${task.title}`);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        feedbackMode === 'file_bug'
+                          ? 'bg-rose-500/25 border-rose-400 text-rose-100'
+                          : 'bg-[#11161f] hover:bg-rose-500/15 border-rose-500/40 text-rose-200'
+                      }`}
+                    >
+                      <Bug className="w-3.5 h-3.5" />
+                      有问题：提关联 Bug
+                    </button>
+                  </div>
+
+                  {/* Expandable Feedback Form */}
+                  {feedbackMode !== 'none' && (
+                    <div className="rounded-xl bg-[#0b0e14] border border-[#232c3d] p-4 space-y-3 mt-2">
+                      {feedbackMode === 'file_bug' && (
+                        <div>
+                          <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                            Bug 标题
+                          </label>
+                          <input
+                            value={bugTitle}
+                            onChange={(e) => setBugTitle(e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-rose-500/70"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                          {feedbackMode === 'reopen'
+                            ? '回炉修改意见 / 复现现象'
+                            : 'Bug 复现步骤与预期行为'}
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={feedbackText}
+                          onChange={(e) => setFeedbackText(e.target.value)}
+                          placeholder="描述真机环境、操作步骤、实际异常..."
+                          className="w-full px-3 py-2 rounded-lg bg-[#11161f] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400">优先级:</span>
+                          <select
+                            value={feedbackPriority}
+                            onChange={(e) => setFeedbackPriority(Number(e.target.value))}
+                            className="px-2 py-1 rounded bg-[#11161f] border border-[#232c3d] text-xs font-mono text-slate-200"
+                          >
+                            {[0, 1, 2, 3].map((p) => (
+                              <option key={p} value={p}>
+                                {PRIORITY_META[p].label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        {feedbackMode === 'file_bug' && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            {CAPABILITY_PRESETS.map((cap) => (
+                              <button
+                                key={cap}
+                                type="button"
+                                onClick={() => toggleArr(bugCaps, setBugCaps, cap)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                                  bugCaps.includes(cap)
+                                    ? 'bg-sky-500/20 border-sky-500/45 text-sky-200'
+                                    : 'bg-[#11161f] border-[#232c3d] text-slate-500'
+                                }`}
+                              >
+                                {cap}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {feedbackMode === 'file_bug' && project.repos.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-slate-400">目标仓库:</span>
+                          {project.repos.map((r) => (
+                            <button
+                              key={r.name}
+                              type="button"
+                              onClick={() => toggleArr(bugRepos, setBugRepos, r.name)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
+                                bugRepos.includes(r.name)
+                                  ? 'bg-indigo-500/20 border-indigo-500/45 text-indigo-200'
+                                  : 'bg-[#11161f] border-[#232c3d] text-slate-500'
+                              }`}
+                            >
+                              {r.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setFeedbackMode('none')}
+                          className="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingFeedback}
+                          onClick={
+                            feedbackMode === 'reopen' ? handleReopen : handleFileBug
+                          }
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer ${
+                            feedbackMode === 'reopen'
+                              ? 'bg-amber-400 hover:bg-amber-300'
+                              : 'bg-rose-400 hover:bg-rose-300'
+                          }`}
+                        >
+                          {submittingFeedback
+                            ? '提交中...'
+                            : feedbackMode === 'reopen'
+                              ? '确认回炉重做'
+                              : '确认创建关联 Bug'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* Previous human feedback note if any */}
+              {task.human_feedback_note && (
+                <div className="rounded-xl bg-[#11161f] border border-[#232c3d] p-3.5 text-xs">
+                  <div className="text-[11px] font-medium text-slate-400 mb-1">
+                    最近人工反馈记录
+                  </div>
+                  <p className="text-slate-200 whitespace-pre-wrap leading-relaxed">
+                    {task.human_feedback_note}
+                  </p>
+                </div>
+              )}
+
+              {/* Description & Acceptance Criteria */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <div className="lg:col-span-2 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
+                  <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
+                    需求说明
+                  </h3>
+                  {task.description ? (
+                    <pre className="text-xs text-slate-200 whitespace-pre-wrap font-sans leading-relaxed">
+                      {task.description}
+                    </pre>
+                  ) : (
+                    <p className="text-xs text-slate-500">暂无详细描述</p>
+                  )}
+
+                  {task.acceptance_criteria.length > 0 && (
+                    <div className="pt-3 border-t border-[#232c3d]">
+                      <h4 className="text-xs font-semibold text-slate-300 mb-2">
+                        验收标准 ({task.acceptance_criteria.length})
+                      </h4>
+                      <ul className="space-y-1.5">
+                        {task.acceptance_criteria.map((ac) => (
+                          <li
+                            key={ac.id}
+                            className="flex items-start gap-2 text-xs text-slate-200"
+                          >
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-sky-300 shrink-0 mt-0.5">
+                              {ac.id}
+                            </span>
+                            <span className="leading-relaxed">{ac.text}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+
+                {/* Side Meta: Capabilities, Repos, Links */}
+                <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3.5 text-xs">
+                  <div>
+                    <div className="text-[11px] text-slate-500 mb-1.5">所需能力</div>
+                    <div className="flex flex-wrap gap-1">
+                      {task.required_capabilities.length > 0 ? (
+                        task.required_capabilities.map((c) => (
+                          <span
+                            key={c}
+                            className="px-2 py-0.5 rounded font-mono text-[11px] bg-[#0b0e14] border border-[#232c3d] text-slate-200"
+                          >
+                            {c}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-slate-600">未限定</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="text-[11px] text-slate-500 mb-1.5">目标仓库</div>
+                    <div className="flex flex-wrap gap-1">
+                      {task.target_repos.length > 0 ? (
+                        task.target_repos.map((r) => (
+                          <span
+                            key={r}
+                            className="px-2 py-0.5 rounded font-mono text-[11px] bg-indigo-500/12 border border-indigo-500/30 text-indigo-300"
+                          >
+                            {r}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-slate-600">未指定</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {detail && detail.blocking_tasks.length > 0 && (
+                    <div>
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500 mb-1.5">
+                        <Link2 className="w-3 h-3" />
+                        前置依赖
+                        {!detail.blockers_resolved && (
+                          <span className="text-amber-300 ml-1">(未解锁)</span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {detail.blocking_tasks.map((bt) => (
+                          <button
+                            key={bt.key}
+                            type="button"
+                            onClick={() => onSelectTask(bt.key)}
+                            className="w-full text-left flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] transition cursor-pointer"
+                          >
+                            <span className="font-mono text-sky-400 shrink-0">
+                              {bt.key}
+                            </span>
+                            <span className="truncate text-slate-300 flex-1">
+                              {bt.title}
+                            </span>
+                            <TaskStatusBadge status={bt.status} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {detail && detail.related_tasks.length > 0 && (
+                    <div>
+                      <div className="flex items-center gap-1 text-[11px] text-slate-500 mb-1.5">
+                        <Link2 className="w-3 h-3" />
+                        关联任务
+                      </div>
+                      <div className="space-y-1">
+                        {detail.related_tasks.map((rt) => (
+                          <button
+                            key={rt.key}
+                            type="button"
+                            onClick={() => onSelectTask(rt.key)}
+                            className="w-full text-left flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] transition cursor-pointer"
+                          >
+                            <span className="font-mono text-sky-400 shrink-0">
+                              {rt.key}
+                            </span>
+                            <span className="truncate text-slate-300 flex-1">
+                              {rt.title}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {task.blocked_reason && (
+                    <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-200">
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-red-300 mb-0.5">
+                        阻塞原因
+                      </div>
+                      <p className="text-[11px] leading-relaxed">
+                        {task.blocked_reason}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Run History & Audit Evidence */}
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
+                    <History className="w-4 h-4 text-sky-400" />
+                    执行与审计记录 ({sortedRuns.length})
+                  </h3>
+
+                  {sortedRuns.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto">
+                      {sortedRuns.map((b) => {
+                        const active = selectedBundle?.run.id === b.run.id;
+                        return (
+                          <button
+                            key={b.run.id}
+                            type="button"
+                            onClick={() => setSelectedRunId(b.run.id)}
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-mono transition cursor-pointer ${
+                              active
+                                ? 'bg-sky-500/20 border-sky-500/50 text-sky-200'
+                                : 'bg-[#11161f] border-[#232c3d] text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            <span>Attempt #{b.run.attempt}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {!selectedBundle ? (
+                  <div className="bg-[#11161f] border border-[#232c3d] rounded-xl py-10 text-center text-xs text-slate-500">
+                    暂无 Agent 执行记录
+                  </div>
+                ) : (
+                  <RunBundleView
+                    bundle={selectedBundle}
+                    copiedSha={copiedSha}
+                    onCopySha={handleCopySha}
+                    onPreviewImage={setPreviewImage}
+                  />
+                )}
+              </section>
+
+              {/* Event Timeline */}
+              {detail && detail.events.length > 0 && (
+                <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4">
+                  <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
+                    事件时间线 ({detail.events.length})
+                  </h3>
+                  <div className="relative pl-4 space-y-3 before:absolute before:left-[5px] before:top-1.5 before:bottom-1.5 before:w-px before:bg-[#232c3d]">
+                    {detail.events.map((ev) => (
+                      <div key={ev.id} className="relative text-xs">
+                        <span className="absolute -left-4 top-1.5 w-2.5 h-2.5 rounded-full bg-[#161c28] border border-sky-500/60" />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] text-slate-200 font-medium">
+                            {ev.event_type}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#161c28] border border-[#232c3d] text-slate-400">
+                            {ev.actor_name} ({ev.actor_role})
+                          </span>
+                          <span className="text-[11px] text-slate-500 font-mono">
+                            {formatDateTime(ev.created_at)}
+                          </span>
+                        </div>
+                        {Object.keys(ev.payload).length > 0 && (
+                          <pre className="mt-1 px-2.5 py-1.5 rounded-md bg-[#0b0e14] border border-[#232c3d]/70 text-[11px] font-mono text-slate-400 overflow-x-auto">
+                            {JSON.stringify(ev.payload, null, 2)}
+                          </pre>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </aside>
+
+      {/* Image Preview Lightbox */}
+      {previewImage && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div
+            className="max-w-4xl max-h-full flex flex-col bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#232c3d] text-xs">
+              <span className="font-mono text-slate-200">{previewImage.filename}</span>
+              <div className="flex items-center gap-2">
+                <a
+                  href={previewImage.download_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  新窗口打开
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setPreviewImage(null)}
+                  className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <img
+              src={previewImage.download_url}
+              alt={previewImage.filename}
+              className="max-h-[80vh] object-contain bg-black"
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RunBundleView({
+  bundle,
+  copiedSha,
+  onCopySha,
+  onPreviewImage,
+}: {
+  bundle: RunDetailBundle;
+  copiedSha: string | null;
+  onCopySha: (sha: string) => void;
+  onPreviewImage: (art: ArtifactDTO) => void;
+}) {
+  const { run, report, audits, artifacts } = bundle;
+  const r = report?.report;
+  const latestAudit: AuditVerdictDTO | undefined =
+    audits.length > 0 ? audits[audits.length - 1] : undefined;
+
+  return (
+    <div className="space-y-4">
+      {/* Run Meta Header */}
+      <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="font-mono font-semibold text-slate-100">
+              Attempt #{run.attempt}
+            </span>
+            <RunStatusBadge status={run.status} />
+            <span className="text-slate-300">{run.agent_name}</span>
+            <span className="text-slate-500 font-mono">@ {run.host}</span>
+            {run.model && (
+              <span className="px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-[10px] font-mono text-slate-400">
+                {run.model}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-400 font-mono">
+            {run.branch && (
+              <span className="inline-flex items-center gap-1">
+                <GitBranch className="w-3 h-3" />
+                {run.branch}
+              </span>
+            )}
+            <span>开始: {formatDateTime(run.started_at)}</span>
+            {run.submitted_at && <span>提交: {formatDateTime(run.submitted_at)}</span>}
+          </div>
+        </div>
+        <div className="text-[11px] font-mono text-slate-500">
+          conv: {run.conversation_id.slice(0, 12)}…
+        </div>
+      </div>
+
+      {/* 3-Axis Audit Verdict Card */}
+      {latestAudit && <AuditVerdictCard audit={latestAudit} />}
+
+      {/* Report Summary */}
+      {r && (
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4">
+          <div className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mb-1.5">
+            执行总结 (Report Summary)
+          </div>
+          <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+            {r.summary}
+          </p>
+        </div>
+      )}
+
+      {/* Implementation Diffs Card */}
+      {r && (
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h4 className="text-xs font-semibold text-slate-200">
+              实现偏差声明 (Implementation Diffs)
+            </h4>
+            {r.implementation_diffs.length === 0 && r.no_diff_confirmed && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 border border-emerald-500/35 text-emerald-300">
+                <CheckCircle2 className="w-3 h-3" />
+                已确认无需求偏差 (no_diff_confirmed)
+              </span>
+            )}
+          </div>
+          {r.implementation_diffs.length > 0 && (
+            <div className="space-y-2">
+              {r.implementation_diffs.map((diff, idx) => {
+                const style =
+                  diff.kind === 'gap'
+                    ? 'bg-red-500/10 border-red-500/35 text-red-200'
+                    : diff.kind === 'deviation'
+                      ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                      : 'bg-sky-500/10 border-sky-500/35 text-sky-200';
+                const badgeLabel =
+                  diff.kind === 'gap'
+                    ? 'GAP 缺口'
+                    : diff.kind === 'deviation'
+                      ? 'DEVIATION 偏差'
+                      : 'ASSUMPTION 假设';
+                return (
+                  <div
+                    key={idx}
+                    className={`rounded-lg border p-3 text-xs space-y-1 ${style}`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-black/25">
+                        {badgeLabel}
+                      </span>
+                      <span className="font-medium">{diff.summary}</span>
+                    </div>
+                    <p className="text-[11px] opacity-85">原因: {diff.reason}</p>
+                    <p className="text-[11px] opacity-85">影响: {diff.impact}</p>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Requirement-to-Test Matrix */}
+      {r && r.requirement_matrix.length > 0 && (
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[#232c3d] text-xs font-semibold text-slate-200">
+            需求-测试对照矩阵 (Requirement Matrix)
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[#232c3d] bg-[#0b0e14]/50 text-[11px] text-slate-400">
+                  <th className="py-2 px-3 w-20">AC</th>
+                  <th className="py-2 px-3 w-24">状态</th>
+                  <th className="py-2 px-3">需求条款 / 测试用例</th>
+                  <th className="py-2 px-3">实测结果</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#232c3d]/70">
+                {r.requirement_matrix.map((item, idx) => {
+                  const stStyle =
+                    item.status === 'met'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : item.status === 'partial'
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        : item.status === 'blocked_manual'
+                          ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                          : 'bg-red-500/15 text-red-300 border-red-500/30';
+                  return (
+                    <tr key={idx}>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-sky-300 align-top">
+                        {item.criterion_id}
+                      </td>
+                      <td className="py-2.5 px-3 align-top">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-mono border ${stStyle}`}
+                        >
+                          {item.status}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 align-top space-y-1">
+                        <div className="text-slate-200">{item.criterion_text}</div>
+                        <div className="text-[11px] text-slate-400">
+                          用例: {item.test_case}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 align-top space-y-1">
+                        <div className="text-slate-300">{item.result}</div>
+                        {item.evidence_refs.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {item.evidence_refs.map((ref, i) => (
+                              <span
+                                key={i}
+                                className="px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[10px] text-slate-400"
+                              >
+                                {ref}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Build & Test Results */}
+      {r && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Build Results */}
+          <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+            <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5 text-cyan-400" />
+              构建结果 (Build Results)
+            </h4>
+            <div className="space-y-2">
+              {r.build_results.map((br, idx) => (
+                <div
+                  key={idx}
+                  className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-slate-200">
+                      {br.repo}
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                        br.exit_code === 0
+                          ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                          : 'bg-red-500/15 border-red-500/35 text-red-300'
+                      }`}
+                    >
+                      exit {br.exit_code}
+                    </span>
+                  </div>
+                  <code className="block text-[11px] font-mono text-slate-400 break-all">
+                    $ {br.command}
+                  </code>
+                  <div className="flex flex-wrap gap-2 text-[10px] font-mono text-slate-500">
+                    {br.branch && <span>branch: {br.branch}</span>}
+                    {br.commit_sha && <span>sha: {br.commit_sha.slice(0, 8)}</span>}
+                    {br.duration_ms !== undefined && (
+                      <span>{(br.duration_ms / 1000).toFixed(1)}s</span>
+                    )}
+                  </div>
+                  {br.notes && (
+                    <p className="text-[11px] text-slate-300 pt-0.5">{br.notes}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Test Results */}
+          <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+            <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+              <FlaskConical className="w-3.5 h-3.5 text-teal-400" />
+              L1 / L2 / L3 测试结果
+            </h4>
+            <div className="space-y-2">
+              {r.test_results.map((tr, idx) => {
+                const lvlColor =
+                  tr.level === 'L1_unit'
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : tr.level === 'L2_runtime'
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30';
+                return (
+                  <div
+                    key={idx}
+                    className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${lvlColor}`}
+                        >
+                          {tr.level}
+                        </span>
+                        <span className="font-medium text-slate-200">{tr.name}</span>
+                      </div>
+                      {tr.exit_code !== undefined && (
+                        <span
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                            tr.exit_code === 0
+                              ? 'text-emerald-300 bg-emerald-500/10'
+                              : 'text-red-300 bg-red-500/10'
+                          }`}
+                        >
+                          exit {tr.exit_code}
+                        </span>
+                      )}
+                    </div>
+                    {tr.command && (
+                      <code className="block text-[11px] font-mono text-slate-500 break-all">
+                        $ {tr.command}
+                      </code>
+                    )}
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      {tr.summary}
+                    </p>
+                    {(tr.passed_count !== undefined || tr.failed_count !== undefined) && (
+                      <div className="text-[10px] font-mono flex gap-2">
+                        <span className="text-emerald-300">
+                          pass: {tr.passed_count ?? 0}
+                        </span>
+                        <span
+                          className={
+                            (tr.failed_count ?? 0) > 0
+                              ? 'text-red-300'
+                              : 'text-slate-500'
+                          }
+                        >
+                          fail: {tr.failed_count ?? 0}
+                        </span>
+                      </div>
+                    )}
+                    {tr.manual_steps.length > 0 && (
+                      <div className="pt-1 border-t border-[#232c3d]/70">
+                        <div className="text-[10px] text-amber-300 font-medium mb-1">
+                          人工步骤 (manual_steps):
+                        </div>
+                        <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-300">
+                          {tr.manual_steps.map((step, i) => (
+                            <li key={i}>{step}</li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Diff File Summary */}
+      {r && r.diff_summary.repos.length > 0 && (
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+          <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+            <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
+            代码变更摘要 (Diff Summary)
+          </h4>
+          <div className="space-y-2.5">
+            {r.diff_summary.repos.map((ds, idx) => (
+              <div
+                key={idx}
+                className={`p-3 rounded-lg border text-xs ${
+                  ds.touched_existing_tests
+                    ? 'bg-amber-500/8 border-amber-500/45'
+                    : 'bg-[#0b0e14] border-[#232c3d]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-semibold text-slate-100">
+                      {ds.repo}
+                    </span>
+                    {ds.touched_existing_tests && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 border border-amber-500/50 text-amber-200">
+                        <AlertTriangle className="w-3 h-3" />
+                        改动了现有测试 (touched_existing_tests)
+                      </span>
+                    )}
+                  </div>
+                  <div className="font-mono text-[11px] flex items-center gap-2 tabular-nums">
+                    <span className="text-slate-400">{ds.files_changed} 文件</span>
+                    <span className="text-emerald-400">+{ds.insertions}</span>
+                    <span className="text-red-400">-{ds.deletions}</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {ds.changed_files.map((file, i) => (
+                    <span
+                      key={i}
+                      className="px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] font-mono text-[10px] text-slate-300"
+                    >
+                      {file}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Artifacts */}
+      {artifacts.length > 0 && (
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
+          <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+            <Paperclip className="w-3.5 h-3.5 text-slate-400" />
+            证据产物 ({artifacts.length})
+          </h4>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {artifacts.map((art) => {
+              const isImg = art.mime_type.startsWith('image/');
+              return (
+                <div
+                  key={art.id}
+                  className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] flex flex-col gap-2"
+                >
+                  {isImg && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewImage(art)}
+                      className="relative group rounded-md overflow-hidden border border-[#232c3d] bg-black h-32 w-full cursor-pointer"
+                    >
+                      <img
+                        src={art.download_url}
+                        alt={art.filename}
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white text-xs gap-1">
+                        <Eye className="w-4 h-4" />
+                        放大预览
+                      </span>
+                    </button>
+                  )}
+                  <div className="flex items-start justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono text-slate-200 truncate">
+                        {art.filename}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500 mt-0.5 font-mono">
+                        <span>{ARTIFACT_KIND_LABELS[art.kind]}</span>
+                        <span>{formatBytes(art.size_bytes)}</span>
+                        <button
+                          type="button"
+                          onClick={() => onCopySha(art.sha256)}
+                          className="inline-flex items-center gap-0.5 hover:text-sky-300 cursor-pointer"
+                          title={`复制完整 SHA-256: ${art.sha256}`}
+                        >
+                          sha:{art.sha256.slice(0, 8)}
+                          {copiedSha === art.sha256 ? (
+                            <Check className="w-2.5 h-2.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-2.5 h-2.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                    <a
+                      href={art.download_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      download={art.filename}
+                      className="p-1.5 rounded-md bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-slate-300 shrink-0 transition"
+                      title="下载产物"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AuditVerdictCard({ audit }: { audit: AuditVerdictDTO }) {
+  const v = audit.verdict;
+  const decisionMeta =
+    v.decision === 'pass'
+      ? {
+          label: '放行 PASS',
+          bg: 'bg-emerald-500/10 border-emerald-500/40',
+          badge: 'bg-emerald-500/20 text-emerald-200 border-emerald-500/45',
+          Icon: ShieldCheck,
+          iconColor: 'text-emerald-400',
+        }
+      : v.decision === 'retry'
+        ? {
+            label: '打回重试 RETRY',
+            bg: 'bg-amber-500/10 border-amber-500/40',
+            badge: 'bg-amber-500/20 text-amber-200 border-amber-500/45',
+            Icon: RotateCcw,
+            iconColor: 'text-amber-400',
+          }
+        : v.decision === 'reject_fabrication'
+          ? {
+              label: '造假驳回 REJECT',
+              bg: 'bg-red-500/12 border-red-500/45',
+              badge: 'bg-red-500/25 text-red-200 border-red-500/50',
+              Icon: ShieldAlert,
+              iconColor: 'text-red-400',
+            }
+          : {
+              label: '阻塞 BLOCK',
+              bg: 'bg-red-500/10 border-red-500/40',
+              badge: 'bg-red-500/20 text-red-200 border-red-500/45',
+              Icon: AlertTriangle,
+              iconColor: 'text-red-400',
+            };
+
+  const axisStyle = (status: string) => {
+    if (status === 'pass' || status === 'verified')
+      return 'text-emerald-300 bg-emerald-500/15 border-emerald-500/35';
+    if (status === 'warn' || status === 'suspicious')
+      return 'text-amber-300 bg-amber-500/15 border-amber-500/35';
+    return 'text-red-300 bg-red-500/15 border-red-500/35';
+  };
+
+  return (
+    <div className={`rounded-xl border p-4 space-y-3 ${decisionMeta.bg}`}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <decisionMeta.Icon className={`w-4 h-4 ${decisionMeta.iconColor}`} />
+          <h4 className="text-xs font-semibold text-slate-100">
+            三轴审计结论 (3-Axis Audit Verdict)
+          </h4>
+        </div>
+        <div className="flex items-center gap-2">
+          <span
+            className={`font-mono text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${decisionMeta.badge}`}
+          >
+            {decisionMeta.label}
+          </span>
+          <span className="text-[11px] font-mono text-slate-400">
+            {formatDateTime(audit.created_at)}
+          </span>
+        </div>
+      </div>
+
+      <p className="text-xs text-slate-200 leading-relaxed">{v.summary}</p>
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+        {/* Rationality */}
+        <div className="p-3 rounded-lg bg-[#0b0e14]/75 border border-[#232c3d] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">
+              合理性 Rationality
+            </span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.5 rounded border uppercase ${axisStyle(v.rationality.status)}`}
+            >
+              {v.rationality.status}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            {v.rationality.notes}
+          </p>
+        </div>
+
+        {/* Completeness */}
+        <div className="p-3 rounded-lg bg-[#0b0e14]/75 border border-[#232c3d] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">
+              完整性 Completeness
+            </span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.5 rounded border uppercase ${axisStyle(v.completeness.status)}`}
+            >
+              {v.completeness.status}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            {v.completeness.notes}
+          </p>
+          {v.completeness.missing_items.length > 0 && (
+            <ul className="list-disc list-inside text-[10px] text-amber-300 space-y-0.5 pt-1">
+              {v.completeness.missing_items.map((mi, i) => (
+                <li key={i}>{mi}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {/* Authenticity */}
+        <div className="p-3 rounded-lg bg-[#0b0e14]/75 border border-[#232c3d] space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold text-slate-300">
+              真实性 Authenticity
+            </span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.5 rounded border uppercase ${axisStyle(v.authenticity.status)}`}
+            >
+              {v.authenticity.status}
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
+                v.authenticity.transcript_checked
+                  ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                  : 'bg-zinc-500/10 border-zinc-600 text-zinc-400'
+              }`}
+            >
+              transcript: {v.authenticity.transcript_checked ? '已核验' : '未核验'}
+            </span>
+            <span
+              className={`text-[10px] px-1.5 py-0.5 rounded border font-mono ${
+                v.authenticity.evidence_checked
+                  ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300'
+                  : 'bg-zinc-500/10 border-zinc-600 text-zinc-400'
+              }`}
+            >
+              evidence: {v.authenticity.evidence_checked ? '已核验' : '未核验'}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            {v.authenticity.notes}
+          </p>
+        </div>
+      </div>
+
+      {v.retry_instructions && (
+        <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs">
+          <div className="text-[11px] font-semibold text-amber-300 mb-1">
+            打回整改指令 (retry_instructions)
+          </div>
+          <p className="text-amber-100 whitespace-pre-wrap leading-relaxed">
+            {v.retry_instructions}
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}

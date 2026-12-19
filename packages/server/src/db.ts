@@ -1,0 +1,303 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { Role } from '@agent-pm/shared';
+
+export type Db = DatabaseSync;
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  key_prefix TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  repos_json TEXT NOT NULL DEFAULT '[]',
+  redlines_json TEXT NOT NULL DEFAULT '[]',
+  max_concurrency INTEGER NOT NULL DEFAULT 1,
+  default_lease_minutes INTEGER NOT NULL DEFAULT 30,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  next_task_seq INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_contexts (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'other',
+  summary TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, slug),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  key TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  type TEXT NOT NULL DEFAULT 'feature',
+  priority INTEGER NOT NULL DEFAULT 2,
+  status TEXT NOT NULL DEFAULT 'ready',
+  auto_dispatch INTEGER NOT NULL DEFAULT 1,
+  human_verification TEXT NOT NULL DEFAULT 'none',
+  human_feedback_note TEXT,
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+  target_repos_json TEXT NOT NULL DEFAULT '[]',
+  blocked_by_json TEXT NOT NULL DEFAULT '[]',
+  related_to_json TEXT NOT NULL DEFAULT '[]',
+  active_run_id TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER,
+  blocked_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  UNIQUE(project_id, seq),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS agent_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  task_key TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  attempt INTEGER NOT NULL,
+  host TEXT NOT NULL,
+  agent_name TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  branch TEXT,
+  workspace_path TEXT,
+  model TEXT,
+  status TEXT NOT NULL,
+  phase_note TEXT,
+  lease_expires_at TEXT NOT NULL,
+  last_heartbeat_at TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  submitted_at TEXT,
+  finished_at TEXT,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS run_reports (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE,
+  task_id TEXT NOT NULL,
+  report_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS audit_verdicts (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  verdict_json TEXT NOT NULL,
+  resulting_task_status TEXT NOT NULL,
+  created_by_role TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  storage_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  project_ids_json TEXT NOT NULL DEFAULT '["*"]',
+  token_prefix TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  task_id TEXT,
+  task_key TEXT,
+  run_id TEXT,
+  actor_role TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_status
+  ON tasks(project_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_task_started
+  ON agent_runs(task_id, started_at);
+
+CREATE INDEX IF NOT EXISTS idx_agent_runs_project_status_lease
+  ON agent_runs(project_id, status, lease_expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_events_project_id
+  ON events(project_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_events_task_id
+  ON events(task_id, id);
+`;
+
+export function openDatabase(dbPath: string): Db {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec(SCHEMA_SQL);
+  return db;
+}
+
+export function withImmediateTransaction<T>(db: Db, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // Ignore rollback failure when SQLite already aborted the transaction.
+    }
+    throw err;
+  }
+}
+
+export function generateRawToken(): string {
+  return `apm_${crypto.randomBytes(24).toString('hex')}`;
+}
+
+export function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
+}
+
+export function tokenPrefix(rawToken: string): string {
+  return rawToken.slice(0, 12);
+}
+
+export function boolToInt(value: boolean): number {
+  return value ? 1 : 0;
+}
+
+export function intToBool(value: unknown): boolean {
+  return value === 1 || value === true;
+}
+
+export function parseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string' || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface BootstrappedTokenRecord {
+  id: string;
+  name: string;
+  role: Role;
+  token: string;
+  token_prefix: string;
+}
+
+export function bootstrapDefaultTokens(
+  db: Db,
+  dataDir: string,
+  options: { silent?: boolean } = {},
+): BootstrappedTokenRecord[] {
+  const row = db.prepare('SELECT COUNT(*) AS cnt FROM api_tokens').get() as
+    | { cnt: number }
+    | undefined;
+  if (row && Number(row.cnt) > 0) {
+    return [];
+  }
+
+  const specs: Array<{ name: string; role: Role }> = [
+    { name: 'bootstrap-admin', role: 'admin' },
+    { name: 'bootstrap-orchestrator', role: 'orchestrator' },
+    { name: 'bootstrap-worker', role: 'worker' },
+  ];
+
+  const now = new Date().toISOString();
+  const created: BootstrappedTokenRecord[] = [];
+
+  withImmediateTransaction(db, () => {
+    const stmt = db.prepare(`
+      INSERT INTO api_tokens (id, name, role, project_ids_json, token_prefix, token_hash, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const spec of specs) {
+      const id = crypto.randomUUID();
+      const raw = generateRawToken();
+      const prefix = tokenPrefix(raw);
+      const hash = hashToken(raw);
+      stmt.run(id, spec.name, spec.role, JSON.stringify(['*']), prefix, hash, now);
+      created.push({
+        id,
+        name: spec.name,
+        role: spec.role,
+        token: raw,
+        token_prefix: prefix,
+      });
+    }
+  });
+
+  fs.mkdirSync(dataDir, { recursive: true });
+  const tokenFile = path.join(dataDir, 'bootstrap-tokens.txt');
+  const lines = [
+    '# agent-pm bootstrap tokens (generated once; store safely and revoke if rotated)',
+    `# generated_at: ${now}`,
+    '',
+    ...created.map((t) => `${t.role.toUpperCase()} (${t.name}): ${t.token}`),
+    '',
+  ];
+  fs.writeFileSync(tokenFile, lines.join('\n'), { encoding: 'utf8', mode: 0o600 });
+  try {
+    fs.chmodSync(tokenFile, 0o600);
+  } catch {
+    // Best-effort on non-POSIX filesystems.
+  }
+
+  if (!options.silent) {
+    console.log(
+      `[agent-pm] Bootstrapped ${created.length} API tokens (${created
+        .map((t) => `${t.name}:${t.token_prefix}…`)
+        .join(', ')}). Plaintext written once to ${tokenFile} (mode 0600).`,
+    );
+  }
+
+  return created;
+}

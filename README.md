@@ -1,0 +1,102 @@
+# agent-pm
+
+面向 AI 主控与子 Agent 协作的轻量项目管理与控制面（单进程 TypeScript Monorepo），支持内网调试、局域网多机协作与一键容器化公网部署。
+
+## 核心能力
+
+- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势与 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
+- **原子领单与租约回收**：`claim_task` 使用 SQLite `BEGIN IMMEDIATE` 原子抢占锁 + 并发上限控制 + `lease_expires_at` 租约 TTL；超时任务进入 `stale_runs` 并支持安全回收。
+- **强制结构化实测报告**：Worker 提交报告须通过 Zod 强校验（需求逐条对照矩阵、强制声明与需求的实现差异或 `no_diff_confirmed`、编译命令与退出码、L1/L2/L3 分层实测、`diff_summary` 与 `conversation_id`），并自动进行敏感信息扫描（发现泄漏返回 `422`）。
+- **三轴防造假审计与完全自动放行**：Orchestrator 提交合理性 / 遗漏 / 真实性（`transcript.jsonl` + 证据）审计结论。审计 `pass` 时任务**自动流转至 `done` 并标为 `human_verification = "pending"`**，进入控制台「待真机试测」队列。
+- **真机反馈闭环**：在 Web 控制台一键执行「真机实测通过」、「有问题：回炉重做」或「有问题：提关联 Bug」。
+- **内置 MCP Streamable HTTP（`/mcp`）**：无状态 HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入。
+
+## 环境要求
+
+- Node.js `>= 24.0.0`（使用 Node 24 原生 `node:sqlite`，无 C++ 编译依赖）
+
+## 快速启动（本机 / 局域网）
+
+```bash
+cd /Users/sunjiangtao/Code/agent-pm
+npm install
+npm run build
+
+# 可选：幂等初始化 SceneVoca 项目及上下文模板（不含任何密钥或个人路径）
+npm run seed:scenevoca
+
+# 启动服务（默认监听 0.0.0.0:3200）
+npm start
+```
+
+首次启动会自动在 `./data/bootstrap-tokens.txt`（权限 `0600`）生成 3 个初始角色 Token：
+- `admin`（管理权限）
+- `orchestrator`（主控 AI 调度与审计权限）
+- `worker`（子 Agent 上报与交卷权限，无权审计或强改 `done`）
+
+Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN_PASSWORD` 覆盖）。
+
+## 环境变量
+
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `PORT` | `3200` | 监听端口 |
+| `DATA_DIR` | `./data` | SQLite 数据库、会话密钥、证据附件目录 |
+| `ADMIN_PASSWORD` | `agent-pm-dev` | Web 控制台管理员登录口令 |
+| `COOKIE_SECURE` | `false` | 公网 HTTPS 部署时设为 `true` |
+| `PUBLIC_BASE_URL` | `http://localhost:3200` | 对外展示的基准 URL |
+
+## Antigravity MCP 接入示例
+
+将 `<HOST>` 替换为本机局域网 IP 或公网域名，`<TOKEN>` 替换为在「接入与 Token」页签发的 `orchestrator` 或 `worker` Token：
+
+```json
+{
+  "mcpServers": {
+    "agent-pm": {
+      "url": "http://<HOST>:3200/mcp",
+      "headers": {
+        "Authorization": "Bearer <TOKEN>"
+      }
+    }
+  }
+}
+```
+
+## 公网部署（Docker Compose + Nginx HTTPS）
+
+```bash
+ADMIN_PASSWORD="your-strong-password" COOKIE_SECURE=true PUBLIC_BASE_URL="https://pm.example.com" docker compose up -d --build
+```
+
+Nginx 反向代理参考：
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name pm.example.com;
+
+    client_max_body_size 30m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3200;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+    }
+}
+```
+
+## 目录结构
+
+```text
+packages/
+  shared/   # Zod Schema、状态机、敏感信息扫描与共享类型
+  server/   # Hono REST API、node:sqlite WAL、MCP Streamable HTTP、静态托管
+  web/      # React 19 + Vite + Tailwind v4 控制台
+```
