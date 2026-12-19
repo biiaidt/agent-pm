@@ -74,15 +74,32 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 
 ## 内置 Skills 与 30 秒长期循环
 
-仓库 `skills/` 目录提供两套可直接跨机复用的 Antigravity 全局技能：
-- `agent-pm`：`agent-pm` 控制面完整协同协议（MCP/REST 连接解析、渐进式上下文、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范）。
+仓库 `skills/` 目录提供三套可直接跨机复用的 Skill：
+- `agent-pm`：`agent-pm` 控制面完整协同协议（双角色 MCP/REST 连接解析、渐进式上下文、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范）。
 - `agent-pm-loop`：基于 `schedule(DurationSeconds=30, TimerCondition="any")` 自续期定时器的 30 秒长期自治巡检与调度循环（子 Agent 完工零延迟唤醒、落盘 `scratch/loop-state.json` 抗 `/compact`、静默心跳保洁）。
+- `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 任意外部 Agent** 的轻量提单与查进度技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，只负责建单、查状态与转达真机反馈，不执行代码、不抢单、不审计）。
 
 在另一台机器（Mac / Windows）安装到全局技能目录：
 
 ```bash
-cp -R skills/agent-pm skills/agent-pm-loop ~/.gemini/config/skills/
+# Antigravity
+cp -R skills/agent-pm skills/agent-pm-loop skills/agent-pm-ticket ~/.gemini/config/skills/
+
+# Hermes（如已部署 Hermes）
+cp -R skills/agent-pm-ticket ~/.hermes/skills/productivity/
 ```
+
+为 Hermes / 外部提单 Agent 配置独立凭据 `~/.agent-pm/ticket.json`（`chmod 600`）：
+
+```json
+{
+  "url": "http://<HOST>:3200",
+  "token": "<ORCHESTRATOR_OR_ADMIN_TOKEN>",
+  "default_project": "scenevoca"
+}
+```
+
+> 仅需「提单 + 查进度」使用 `orchestrator` 角色 Token（可限定 `project_ids`）；若还需通过 `feedback` 子命令转达真机验收结论，使用 `admin` 角色 Token。
 
 在新对话中启动 30 秒长期监控循环示例：
 
