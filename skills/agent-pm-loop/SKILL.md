@@ -20,7 +20,9 @@ description: >-
 
 首次启动循环时，必须按顺序完成以下步骤：
 
-1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md`），遵循其中的连接解析、渐进式上下文、角色隔离与脱敏红线。
+1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md`），遵循其中的双角色 MCP 映射、渐进式上下文、角色隔离与脱敏红线：
+   - **主控循环自身固定调用 `ServerName: "agent-pm-orchestrator"`**（读取态势、录单、领单、审计、回收锁、维护上下文）；
+   - **派发出的所有 Worker 子 Agent 严格限定只能调用 `ServerName: "agent-pm-worker"`**，严禁子 Agent 调用 `agent-pm-orchestrator`。
 2. **解析运行参数**：
    - `project_id`：用户指定；未指定时调用 `list_projects`——若仅 1 个项目直接使用，若有多个则询问用户；
    - `interval_seconds`：默认 **`30`**；
@@ -48,7 +50,7 @@ description: >-
    }
    ```
    `active_workers` 以 `run_id` 为键，记录 `{ task_key, worker_conv_id, branch, dispatched_at, attempts }`。
-4. **先探活一次**：在挂起第一个定时器前，先真实执行一次 `get_project_snapshot(project_id, capabilities, host)`。若服务不可达或 `401`/`403`，立刻汇报错误并中止启动，**严禁在未联通时盲目起循环**。
+4. **先探活一次**：在挂起第一个定时器前，先通过 `agent-pm-orchestrator` 真实执行一次 `get_project_snapshot(project_id, capabilities, host)`。若服务不可达或 `401`/`403`，立刻汇报错误并中止启动，**严禁在未联通时盲目起循环**。
 
 ---
 

@@ -2,22 +2,25 @@
 
 > 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts` 与 `packages/shared/src/schemas.ts`。
 
-## 1. 12 个 MCP 工具速查（端点：`/mcp`，Stateless Streamable HTTP）
+## 1. 12 个 MCP 工具速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
 
-| 工具名 | 权限 | 关键参数 | 用途 |
-| :--- | :--- | :--- | :--- |
-| `list_projects` | 全部角色 | `{}` | 列出当前 Token 可访问的项目 |
-| `get_project_snapshot` | 全部角色 | `project_id`, `capabilities?`, `host?` | 轻量态势快照（容量、活跃/超时 Run、各队列、`context_index`） |
-| `get_project_context` | 全部角色 | `project_id`, `slugs?`, `tags?`, `category?` | 按需读取完整 Markdown 上下文块 |
-| `upsert_project_context` | `admin` / `orchestrator` | `project_id`, `slug`, `title`, `category`, `summary`, `content`, `tags` | 新增或更新上下文块 |
-| `create_task` | `admin` / `orchestrator` | `project_id`, `title`, `description?`, `type?`, `priority?` (`0..3`), `status?` (`draft\|ready\|blocked`), `auto_dispatch?`, `acceptance_criteria?`, `required_capabilities?`, `target_repos?`, `blocked_by?`, `related_to?`, `max_retries?` | 创建任务并原子分配 Key（如 `SV-1`） |
-| `get_task_detail` | 全部角色 | `task_key`（如 `SV-1` 或 id） | 读取任务全量详情、阻塞链、Run/报告/审计/附件/事件 |
-| `update_task` | `admin` / `orchestrator` | `task_key` + 可更新字段（含 `status`, `auto_dispatch`, `blocked_reason`） | 更新任务属性或状态（遵循状态机） |
-| `claim_task` | `admin` / `orchestrator` | `task_key`, `host`, `agent_name`, `conversation_id`, `branch?`, `workspace_path?`, `model?`, `lease_minutes?` | 原子 CAS 领单加锁并创建 Run 租约 |
-| `heartbeat_run` | 全部角色 | `run_id`, `phase` (`claimed\|coding\|building\|testing`), `note?`, `extend_minutes?` | 上报进度并延长租约过期时间 |
-| `submit_run_report` | 全部角色 | 见第 3 节完整结构 | Worker 提交严格结构化实测报告，任务进入 `in_audit` |
-| `submit_audit_verdict` | `admin` / `orchestrator` | 见第 4 节完整结构 | 主控提交三轴审计结论；`pass` 自动置 `done` + `pending` |
-| `recover_stale_run` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 回收僵死/异常 Run 并释放任务锁 |
+> 服务端 `/mcp` 为**无状态仅 POST 端点**（`GET` / `DELETE` 会返回 `405 Method Not Allowed` 与 `Allow: POST`）。
+> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 12 个工具 schema，但由各自的 Bearer Token 在服务端强制执行 RBAC 鉴权；调用时务必传对 `ServerName`。
+
+| 工具名 | 推荐调用 `ServerName` | 服务端角色 | 关键参数 | 用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| `list_projects` | `agent-pm-orchestrator`（或 `worker` 只读） | 全部角色 | `{}` | 列出当前 Token 可访问的项目 |
+| `get_project_snapshot` | `agent-pm-orchestrator` | 全部角色 | `project_id`, `capabilities?`, `host?` | 轻量态势快照（容量、活跃/超时 Run、各队列、`context_index`） |
+| `get_project_context` | `agent-pm-orchestrator` / `agent-pm-worker` | 全部角色 | `project_id`, `slugs?`, `tags?`, `category?` | 按需读取完整 Markdown 上下文块 |
+| `upsert_project_context` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `slug`, `title`, `category`, `summary`, `content`, `tags` | 新增或更新上下文块 |
+| `create_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `title`, `description?`, `type?`, `priority?` (`0..3`), `status?` (`draft\|ready\|blocked`), `auto_dispatch?`, `acceptance_criteria?`, `required_capabilities?`, `target_repos?`, `blocked_by?`, `related_to?`, `max_retries?` | 创建任务并原子分配 Key（如 `SV-1`） |
+| `get_task_detail` | `agent-pm-orchestrator` / `agent-pm-worker` | 全部角色 | `task_key`（如 `SV-1` 或 id） | 读取任务全量详情、阻塞链、Run/报告/审计/附件/事件 |
+| `update_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `task_key` + 可更新字段（含 `status`, `auto_dispatch`, `blocked_reason`） | 更新任务属性或状态（遵循状态机） |
+| `claim_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `task_key`, `host`, `agent_name`, `conversation_id`, `branch?`, `workspace_path?`, `model?`, `lease_minutes?` | 原子 CAS 领单加锁并创建 Run 租约 |
+| `heartbeat_run` | `agent-pm-worker`（主控代续租用 `orchestrator`） | 全部角色 | `run_id`, `phase` (`claimed\|coding\|building\|testing`), `note?`, `extend_minutes?` | 上报进度并延长租约过期时间 |
+| `submit_run_report` | `agent-pm-worker` | 全部角色 | 见第 3 节完整结构 | Worker 提交严格结构化实测报告，任务进入 `in_audit` |
+| `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 4 节完整结构 | 主控提交三轴审计结论；`pass` 自动置 `done` + `pending` |
+| `recover_stale_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 回收僵死/异常 Run 并释放任务锁 |
 
 ---
 

@@ -1034,6 +1034,32 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(unauthMcp.status, 401);
 
+    // Stateless POST-only /mcp returns 405 Allow: POST for GET (SSE probe) and DELETE
+    const getMcp = await env.instance.app.request('/mcp', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${env.orchestratorToken}`,
+        Accept: 'text/event-stream',
+      },
+    });
+    assert.equal(getMcp.status, 405);
+    assert.equal(getMcp.headers.get('allow'), 'POST');
+    const getMcpBody = (await getMcp.json()) as Record<string, any>;
+    assert.equal(getMcpBody.jsonrpc, '2.0');
+    assert.equal(getMcpBody.error?.code, -32000);
+
+    const deleteMcp = await env.instance.app.request('/mcp', {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${env.orchestratorToken}`,
+      },
+    });
+    assert.equal(deleteMcp.status, 405);
+    assert.equal(deleteMcp.headers.get('allow'), 'POST');
+    const deleteMcpBody = (await deleteMcp.json()) as Record<string, any>;
+    assert.equal(deleteMcpBody.jsonrpc, '2.0');
+    assert.equal(deleteMcpBody.error?.code, -32000);
+
     const mcpCall = async (token: string, payload: Record<string, unknown>) => {
       const res = await env.instance.app.request('/mcp', {
         method: 'POST',

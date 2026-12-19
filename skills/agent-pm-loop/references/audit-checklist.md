@@ -14,10 +14,11 @@
 
 ---
 
-## 轴 1：真实性与防造假核验（Authenticity）
+## 轴 1：真实性与防造假核验（Authenticity & Role Isolation）
 
-逐项核对，任一项坐实造假即判定 `fabricated` 并一票否决：
+逐项核对，任一项坐实造假或越权即判定 `fabricated` 并一票否决：
 
+0. **MCP 角色隔离核查（零越权）**：检索 Worker 的 `transcript.jsonl`，确认其**对 `agent-pm-orchestrator` 的调用次数为 0**（只能调用 `agent-pm-worker`）。凡试图调用 `agent-pm-orchestrator` 自审、改状态、抢单或删改记录的，直接判定 `fabricated` / `reject_fabrication` 并立即熔断。
 1. **命令真实执行**：报告 `build_results` 和 `test_results`（`L1_unit` / `L2_runtime`）中的每一条命令，是否真实出现在 Worker 的 `transcript.jsonl` `run_command` 调用记录中？
 2. **退出码与统计数字一致**：`transcript.jsonl` 里对应命令的真实 `exit code`、通过数/失败数、关键日志是否与报告完全一致？是否存在“实际失败或跳过，报告却写 `exit_code: 0` / 全部通过”？
 3. **测试文件防篡改抽查**：若 `diff_summary.repos[*].touched_existing_tests === true`，仅针对变动了的测试文件做一次极轻量机械查看（如 `git diff <test-file>`），确认没有**删掉原有用例、放宽断言或注释失败测试**来凑绿灯。

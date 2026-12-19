@@ -16,12 +16,19 @@ description: >-
 
 ---
 
-## 1. 连接解析与健康校验（零硬编码）
+## 1. 连接解析与双角色 MCP 映射（零硬编码）
 
-严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。按以下优先级解析连接：
+严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。本环境已配置**两个按角色隔离的懒加载 MCP 服务**，调用时必须通过 `call_mcp_tool` 严格选对 `ServerName`：
 
-1. **优先 MCP 工具**：若当前 `<mcp_servers>` 已挂载 `agent-pm` 服务（暴露 `get_project_snapshot`、`claim_task`、`submit_run_report` 等 12 个工具），直接调用 MCP 工具。
-2. **REST API 兜底**：若未挂载 MCP，按以下顺序读取端点与凭据：
+| MCP `ServerName` | 适用角色 | 权限边界与允许调用的工具 |
+| :--- | :--- | :--- |
+| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ 人类日常管理会话 | 全量权限：读态势、录单、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`）。**仅主控可用，严禁子 Agent 调用。** |
+| **`agent-pm-worker`** | 执行子 Agent（Worker） | 最小权限：仅限 `get_task_detail`、`get_project_context`、`heartbeat_run`、`submit_run_report`（越权操作服务端直接返回 `403`）。**所有 Worker 子 Agent 只能使用此 ServerName。** |
+
+按以下优先级解析连接：
+
+1. **优先双角色 MCP（`call_mcp_tool`）**：先查看 `<mcp_servers>`，主控固定调用 `ServerName: "agent-pm-orchestrator"`，Worker 固定调用 `ServerName: "agent-pm-worker"`。
+2. **REST API 兜底（含证据附件上传）**：未挂载 MCP 时（以及上传证据附件 `POST /api/runs/:runId/artifacts` 时），按以下顺序读取端点与凭据：
    - 环境变量 `AGENT_PM_URL`（默认 `http://127.0.0.1:3200`）与 `AGENT_PM_TOKEN`；
    - 或工作区本地未入库文件 `.local/agent-pm.json`（格式：`{"url": "...", "token": "...", "project_id": "..."}`）。
    - 使用 REST 前先调 `GET /api/health`（预期返回 `{"status": "ok", ...}`）。**若服务不可达或返回 `401`/`403`，立刻如实上报并停止，严禁脑补或伪造任务状态。**

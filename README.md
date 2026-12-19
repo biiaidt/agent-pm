@@ -47,22 +47,30 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 | `COOKIE_SECURE` | `false` | 公网 HTTPS 部署时设为 `true` |
 | `PUBLIC_BASE_URL` | `http://localhost:3200` | 对外展示的基准 URL |
 
-## Antigravity MCP 接入示例
+## Antigravity MCP 接入示例（双角色隔离推荐）
 
-将 `<HOST>` 替换为本机局域网 IP 或公网域名，`<TOKEN>` 替换为在「接入与 Token」页签发的 `orchestrator` 或 `worker` Token：
+将 `<HOST>` 替换为本机局域网 IP 或公网域名，分别为 `agent-pm-orchestrator`（主控专用）和 `agent-pm-worker`（子 Agent 专用）填入在「接入与 Token」页签发的对应角色 Token：
 
 ```json
 {
   "mcpServers": {
-    "agent-pm": {
+    "agent-pm-orchestrator": {
       "url": "http://<HOST>:3200/mcp",
       "headers": {
-        "Authorization": "Bearer <TOKEN>"
+        "Authorization": "Bearer <ORCHESTRATOR_TOKEN>"
+      }
+    },
+    "agent-pm-worker": {
+      "url": "http://<HOST>:3200/mcp",
+      "headers": {
+        "Authorization": "Bearer <WORKER_TOKEN>"
       }
     }
   }
 }
 ```
+
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`）。
 
 ## 内置 Skills 与 30 秒长期循环
 

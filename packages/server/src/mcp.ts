@@ -286,6 +286,26 @@ export async function handleMcpRequest(
   service: AgentPmService,
   actor: AuthActor,
 ): Promise<Response> {
+  if (request.method !== 'POST') {
+    return new Response(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        error: {
+          code: -32000,
+          message: 'Method not allowed: stateless POST-only MCP endpoint',
+        },
+        id: null,
+      }),
+      {
+        status: 405,
+        headers: {
+          'Content-Type': 'application/json',
+          Allow: 'POST',
+        },
+      },
+    );
+  }
+
   const server = createMcpServer(service, actor);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
