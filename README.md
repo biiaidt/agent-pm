@@ -64,6 +64,22 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 }
 ```
 
+## 内置 Skills 与 30 秒长期循环
+
+仓库 `skills/` 目录提供两套可直接跨机复用的 Antigravity 全局技能：
+- `agent-pm`：`agent-pm` 控制面完整协同协议（MCP/REST 连接解析、渐进式上下文、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范）。
+- `agent-pm-loop`：基于 `schedule(DurationSeconds=30, TimerCondition="any")` 自续期定时器的 30 秒长期自治巡检与调度循环（子 Agent 完工零延迟唤醒、落盘 `scratch/loop-state.json` 抗 `/compact`、静默心跳保洁）。
+
+在另一台机器（Mac / Windows）安装到全局技能目录：
+
+```bash
+cp -R skills/agent-pm skills/agent-pm-loop ~/.gemini/config/skills/
+```
+
+在新对话中启动 30 秒长期监控循环示例：
+
+> 请加载 `agent-pm` 和 `agent-pm-loop` 两个技能，针对项目 `scenevoca` 启动 30 秒巡检循环：自动读取态势、派发新子 Agent 自编译自测、核对 `transcript.jsonl` 做三轴证据审计（不审业务代码），审计通过自动放行至待真机试测队列；空闲轮次仅输出一行心跳。
+
 ## 公网部署（Docker Compose + Nginx HTTPS）
 
 ```bash
