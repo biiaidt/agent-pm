@@ -86,10 +86,49 @@ CREATE TABLE IF NOT EXISTS tasks (
   blocked_reason TEXT,
   created_by_user_id TEXT,
   created_by_name TEXT,
+  source_submission_id TEXT,
+  reporter_user_id TEXT,
+  reporter_name TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   completed_at TEXT,
   UNIQUE(project_id, seq),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS submissions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'bug',
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending_review',
+  submitted_by_user_id TEXT,
+  submitted_by_name TEXT NOT NULL,
+  reviewed_by_role TEXT,
+  reviewed_by_name TEXT,
+  reviewed_by_user_id TEXT,
+  reviewed_at TEXT,
+  review_note TEXT,
+  linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  duplicate_of_task_key TEXT,
+  duplicate_of_submission_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS submission_attachments (
+  id TEXT PRIMARY KEY,
+  submission_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  storage_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (submission_id) REFERENCES submissions(id) ON DELETE CASCADE,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
@@ -205,6 +244,15 @@ CREATE INDEX IF NOT EXISTS idx_events_project_id
 
 CREATE INDEX IF NOT EXISTS idx_events_task_id
   ON events(task_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_submissions_project_status_created
+  ON submissions(project_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_submissions_submitted_by
+  ON submissions(submitted_by_user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_submission_attachments_submission_id
+  ON submission_attachments(submission_id);
 `;
 
 function ensureColumn(db: Db, table: string, column: string, columnSql: string): void {
@@ -217,6 +265,9 @@ function ensureColumn(db: Db, table: string, column: string, columnSql: string):
 function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'tasks', 'created_by_user_id', 'created_by_user_id TEXT');
   ensureColumn(db, 'tasks', 'created_by_name', 'created_by_name TEXT');
+  ensureColumn(db, 'tasks', 'source_submission_id', 'source_submission_id TEXT');
+  ensureColumn(db, 'tasks', 'reporter_user_id', 'reporter_user_id TEXT');
+  ensureColumn(db, 'tasks', 'reporter_name', 'reporter_name TEXT');
   ensureColumn(db, 'events', 'actor_user_id', 'actor_user_id TEXT');
 }
 

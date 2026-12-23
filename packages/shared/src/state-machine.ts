@@ -37,3 +37,71 @@ export const PRIORITY_LABELS: Record<number, string> = {
   2: 'P2',
   3: 'P3',
 };
+
+export const SUBMISSION_STATUSES = [
+  'pending_review',
+  'in_review',
+  'approved',
+  'rejected',
+  'already_resolved',
+  'duplicate',
+  'withdrawn',
+] as const;
+
+export const ALLOWED_SUBMISSION_TRANSITIONS: Record<string, readonly string[]> = {
+  pending_review: [
+    'pending_review',
+    'in_review',
+    'approved',
+    'rejected',
+    'already_resolved',
+    'duplicate',
+    'withdrawn',
+  ],
+  in_review: [
+    'pending_review',
+    'approved',
+    'rejected',
+    'already_resolved',
+    'duplicate',
+  ],
+  approved: [
+    'approved',
+    'pending_review',
+    'in_review',
+    'rejected',
+    'already_resolved',
+    'duplicate',
+  ],
+  rejected: [
+    'rejected',
+    'pending_review',
+    'in_review',
+    'approved',
+    'already_resolved',
+    'duplicate',
+  ],
+  already_resolved: [
+    'already_resolved',
+    'pending_review',
+    'in_review',
+    'approved',
+    'rejected',
+    'duplicate',
+  ],
+  duplicate: [
+    'duplicate',
+    'pending_review',
+    'in_review',
+    'approved',
+    'rejected',
+    'already_resolved',
+  ],
+  withdrawn: ['withdrawn'],
+};
+
+export function canTransitionSubmission(from: string, to: string): boolean {
+  const allowed = ALLOWED_SUBMISSION_TRANSITIONS[from];
+  if (!allowed) return false;
+  return allowed.includes(to);
+}

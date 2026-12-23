@@ -4,6 +4,8 @@ import type {
   HumanVerification,
   Role,
   RunStatus,
+  SubmissionCategory,
+  SubmissionStatus,
   TaskStatus,
   TaskType,
   UserRole,
@@ -256,6 +258,91 @@ export const ROLE_LABELS: Record<Role, string> = {
 export const USER_ROLE_LABELS: Record<UserRole, string> = {
   admin: '管理员 (admin)',
   member: '普通成员 (member)',
+};
+
+export const SUBMISSION_CATEGORY_META: Record<
+  SubmissionCategory,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  bug: {
+    label: 'Bug',
+    text: 'text-rose-300',
+    bg: 'bg-rose-500/12',
+    border: 'border-rose-500/30',
+  },
+  feature: {
+    label: '需求',
+    text: 'text-violet-300',
+    bg: 'bg-violet-500/12',
+    border: 'border-violet-500/30',
+  },
+  improvement: {
+    label: '优化',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/30',
+  },
+  question: {
+    label: '咨询',
+    text: 'text-teal-300',
+    bg: 'bg-teal-500/12',
+    border: 'border-teal-500/30',
+  },
+};
+
+export const SUBMISSION_STATUS_META: Record<
+  SubmissionStatus,
+  { label: string; text: string; bg: string; border: string; dot: string }
+> = {
+  pending_review: {
+    label: '等待审核',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/15',
+    border: 'border-amber-500/35',
+    dot: 'bg-amber-400',
+  },
+  in_review: {
+    label: '审核中',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/15',
+    border: 'border-sky-500/35',
+    dot: 'bg-sky-400',
+  },
+  approved: {
+    label: '审核通过',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-500/35',
+    dot: 'bg-emerald-400',
+  },
+  rejected: {
+    label: '审核失败',
+    text: 'text-red-300',
+    bg: 'bg-red-500/15',
+    border: 'border-red-500/35',
+    dot: 'bg-red-400',
+  },
+  already_resolved: {
+    label: '该问题已解决',
+    text: 'text-cyan-300',
+    bg: 'bg-cyan-500/15',
+    border: 'border-cyan-500/35',
+    dot: 'bg-cyan-400',
+  },
+  duplicate: {
+    label: '重复问题',
+    text: 'text-indigo-300',
+    bg: 'bg-indigo-500/15',
+    border: 'border-indigo-500/35',
+    dot: 'bg-indigo-400',
+  },
+  withdrawn: {
+    label: '已撤回',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-600/40',
+    dot: 'bg-zinc-500',
+  },
 };
 
 export function generateClientRandomPassword(length = 16): string {

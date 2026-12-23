@@ -5,16 +5,22 @@ import type {
   ChangePasswordInput,
   ContextBlockDTO,
   CreateProjectInput,
+  CreateSubmissionInput,
   CreateTaskInput,
   CreateTokenInput,
   CreateUserInput,
   ProjectDTO,
   ProjectSnapshot,
   ResetUserPasswordInput,
+  ReviewSubmissionInput,
+  SubmissionAttachmentDTO,
+  SubmissionDTO,
+  SubmissionListResponse,
   TaskDTO,
   TaskDetailResponse,
   TaskFeedbackInput,
   UpdateProjectInput,
+  UpdateSubmissionInput,
   UpdateTaskInput,
   UpdateUserInput,
   UpsertContextBlockInput,
@@ -84,10 +90,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     ...(headers as Record<string, string> | undefined),
   };
 
-  let serializedBody: string | undefined;
+  let serializedBody: BodyInit | undefined;
   if (body !== undefined) {
-    finalHeaders['Content-Type'] = 'application/json';
-    serializedBody = JSON.stringify(body);
+    if (body instanceof FormData) {
+      serializedBody = body;
+    } else {
+      finalHeaders['Content-Type'] = 'application/json';
+      serializedBody = JSON.stringify(body);
+    }
   }
 
   const res = await fetch(path, {
@@ -262,6 +272,7 @@ export const api = {
         human_verification?: string;
         type?: string;
         search?: string;
+        reporter?: string;
       },
     ) =>
       request<{ tasks: TaskDTO[] }>(
@@ -270,6 +281,7 @@ export const api = {
           human_verification: filters?.human_verification,
           type: filters?.type,
           search: filters?.search,
+          reporter: filters?.reporter,
         })}`,
       ),
     create: (projectId: string, input: CreateTaskInput) =>
@@ -323,5 +335,72 @@ export const api = {
       request<{ record: ApiTokenDTO }>(`/api/tokens/${encodeURIComponent(id)}/revoke`, {
         method: 'POST',
       }),
+  },
+
+  submissions: {
+    list: (filters?: {
+      project_id?: string;
+      status?: string;
+      submitted_by?: string;
+      mine?: boolean;
+      search?: string;
+      sort?: 'asc' | 'desc';
+      limit?: number;
+      offset?: number;
+    }) =>
+      request<SubmissionListResponse>(
+        `/api/submissions${buildQuery({
+          project_id: filters?.project_id,
+          status: filters?.status,
+          submitted_by: filters?.submitted_by,
+          mine: filters?.mine ? 'true' : undefined,
+          search: filters?.search,
+          sort: filters?.sort,
+          limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
+          offset: filters?.offset !== undefined ? String(filters.offset) : undefined,
+        })}`,
+      ),
+    create: (projectId: string, input: Omit<CreateSubmissionInput, 'project_id'>) =>
+      request<SubmissionDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/submissions`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    get: (id: string) =>
+      request<SubmissionDTO>(`/api/submissions/${encodeURIComponent(id)}`),
+    update: (id: string, input: UpdateSubmissionInput) =>
+      request<SubmissionDTO>(`/api/submissions/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: input,
+      }),
+    withdraw: (id: string) =>
+      request<SubmissionDTO>(`/api/submissions/${encodeURIComponent(id)}/withdraw`, {
+        method: 'POST',
+      }),
+    review: (id: string, input: ReviewSubmissionInput) =>
+      request<SubmissionDTO>(`/api/submissions/${encodeURIComponent(id)}/review`, {
+        method: 'POST',
+        body: input,
+      }),
+    uploadAttachment: (id: string, file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return request<{ attachment: SubmissionAttachmentDTO }>(
+        `/api/submissions/${encodeURIComponent(id)}/attachments`,
+        {
+          method: 'POST',
+          body: fd,
+        },
+      );
+    },
+    deleteAttachment: (submissionId: string, attachmentId: string) =>
+      request<{ deleted: true; id: string }>(
+        `/api/submissions/${encodeURIComponent(submissionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        {
+          method: 'DELETE',
+        },
+      ),
   },
 };

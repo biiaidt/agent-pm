@@ -11,13 +11,21 @@ import {
   FolderPlus,
   Loader2,
   Lock,
+  Inbox,
 } from 'lucide-react';
-import type { ActorRole, ProjectDTO, ProjectSnapshot, TaskDTO } from '@agent-pm/shared';
+import type {
+  ActorRole,
+  ProjectDTO,
+  ProjectSnapshot,
+  SubmissionDTO,
+  TaskDTO,
+} from '@agent-pm/shared';
 import { api, setUnauthorizedHandler } from './api';
 import { isTypingTarget } from './utils';
 import { LoginView } from './components/LoginView';
 import { CreateProjectModal } from './components/CreateProjectModal';
-import { CreateTaskModal } from './components/CreateTaskModal';
+import { SubmitIssueModal } from './components/SubmitIssueModal';
+import { SubmissionsView } from './components/SubmissionsView';
 import { CockpitView, type QueueTab } from './components/CockpitView';
 import { TaskDetailPanel } from './components/TaskDetailPanel';
 import { ProjectContextView } from './components/ProjectContextView';
@@ -25,7 +33,7 @@ import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 
-type NavView = 'cockpit' | 'device_test' | 'context' | 'users' | 'tokens';
+type NavView = 'cockpit' | 'submissions' | 'device_test' | 'context' | 'users' | 'tokens';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
@@ -55,7 +63,10 @@ export default function App() {
 
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
-  const [showCreateTask, setShowCreateTask] = useState(false);
+  const [showSubmitIssue, setShowSubmitIssue] = useState(false);
+  const [editingSubmission, setEditingSubmission] = useState<SubmissionDTO | null>(null);
+  const [submissionsRefreshSignal, setSubmissionsRefreshSignal] = useState(0);
+  const [focusSubmissionId, setFocusSubmissionId] = useState<string | null>(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
 
   const isAdmin = userRole === 'admin';
@@ -155,22 +166,23 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [authState, activeProjectId, loadProjectData]);
 
-  // Global shortcut: N to quick-capture task (admin only)
+  // Global shortcut: N to open Submit Issue modal (all logged-in users with a project)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   useEffect(() => {
-    if (authState !== 'authenticated' || !activeProject || !isAdmin) return;
+    if (authState !== 'authenticated' || !activeProject) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
       if (e.key === 'n' || e.key === 'N') {
         e.preventDefault();
-        setShowCreateTask(true);
+        setEditingSubmission(null);
+        setShowSubmitIssue(true);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authState, activeProject, isAdmin]);
+  }, [authState, activeProject]);
 
   async function handleLogout() {
     try {
@@ -206,6 +218,8 @@ export default function App() {
 
   const activeAgentCount =
     (snapshot?.active_runs.length ?? 0) + (snapshot?.stale_runs.length ?? 0);
+
+  const pendingSubmissionsCount = snapshot?.pending_submissions_count ?? 0;
 
   if (authState === 'checking') {
     return (
@@ -292,17 +306,21 @@ export default function App() {
           )}
         </div>
 
-        {/* Quick Capture (admin only) */}
-        {activeProject && isAdmin && (
+        {/* Submit Issue Entry (Problem Inbox — replaces direct Ticket creation) */}
+        {activeProject && (
           <div className="px-3 pt-3">
             <button
               type="button"
-              onClick={() => setShowCreateTask(true)}
+              data-testid="sidebar-submit-issue-btn"
+              onClick={() => {
+                setEditingSubmission(null);
+                setShowSubmitIssue(true);
+              }}
               className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5">
                 <Plus className="w-3.5 h-3.5" />
-                快速记单
+                提交问题
               </span>
               <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/15">
                 N
@@ -330,6 +348,27 @@ export default function App() {
               <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
                 {activeAgentCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleNavClick('submissions')}
+            data-testid="nav-submissions-btn"
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+              nav === 'submissions'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <Inbox className="w-4 h-4 text-amber-400" />
+              问题反馈
+            </span>
+            {pendingSubmissionsCount > 0 && (
+              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
+                {pendingSubmissionsCount}
               </span>
             )}
           </button>
@@ -447,11 +486,13 @@ export default function App() {
                 ? '用户与权限管理'
                 : nav === 'tokens'
                   ? '接入与 Token 管理'
-                  : nav === 'context'
-                    ? `${activeProject?.name ?? '项目'} · 配置与上下文`
-                    : nav === 'device_test'
-                      ? `${activeProject?.name ?? '项目'} · 待真机试测`
-                      : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
+                  : nav === 'submissions'
+                    ? `${activeProject?.name ?? '项目'} · 问题反馈与我的提交`
+                    : nav === 'context'
+                      ? `${activeProject?.name ?? '项目'} · 配置与上下文`
+                      : nav === 'device_test'
+                        ? `${activeProject?.name ?? '项目'} · 待真机试测`
+                        : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
             </h1>
             {activeProject && nav !== 'tokens' && nav !== 'users' && (
               <span className="hidden sm:inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
@@ -461,14 +502,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {activeProject && isAdmin && nav !== 'users' && nav !== 'tokens' && (
+            {activeProject && nav !== 'users' && nav !== 'tokens' && (
               <button
                 type="button"
-                onClick={() => setShowCreateTask(true)}
+                data-testid="header-submit-issue-btn"
+                onClick={() => {
+                  setEditingSubmission(null);
+                  setShowSubmitIssue(true);
+                }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 transition cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 text-sky-400" />
-                快速记单
+                提交问题
               </button>
             )}
           </div>
@@ -513,6 +558,28 @@ export default function App() {
                   </button>
                 )}
               </div>
+            ) : nav === 'submissions' ? (
+              <SubmissionsView
+                project={activeProject}
+                tasks={tasks}
+                currentUserId={currentUserId}
+                isAdmin={isAdmin}
+                initialSubmissionId={focusSubmissionId}
+                refreshSignal={submissionsRefreshSignal}
+                onOpenSubmitModal={() => {
+                  setEditingSubmission(null);
+                  setShowSubmitIssue(true);
+                }}
+                onEditSubmission={(sub) => {
+                  setEditingSubmission(sub);
+                  setShowSubmitIssue(true);
+                }}
+                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onSubmissionsChanged={() => {
+                  if (activeProjectId) void loadProjectData(activeProjectId, true);
+                }}
+                onClearInitialSubmission={() => setFocusSubmissionId(null)}
+              />
             ) : nav === 'context' ? (
               <ProjectContextView
                 project={activeProject}
@@ -536,6 +603,7 @@ export default function App() {
                 tasks={tasks}
                 loading={loadingData}
                 isAdmin={isAdmin}
+                currentUserId={currentUserId}
                 activeTab={queueTab}
                 onTabChange={(tab) => {
                   setQueueTab(tab);
@@ -555,7 +623,11 @@ export default function App() {
                   );
                   if (activeProjectId) void loadProjectData(activeProjectId, true);
                 }}
-                onOpenCreateTask={() => setShowCreateTask(true)}
+                onOpenSubmitIssue={() => {
+                  setEditingSubmission(null);
+                  setShowSubmitIssue(true);
+                }}
+                onOpenSubmissions={() => setNav('submissions')}
               />
             )}
           </div>
@@ -576,15 +648,26 @@ export default function App() {
         />
       )}
 
-      {activeProject && isAdmin && (
-        <CreateTaskModal
-          open={showCreateTask}
-          project={activeProject}
-          existingTasks={tasks}
-          onClose={() => setShowCreateTask(false)}
-          onCreated={(created) => {
-            setTasks((prev) => [created, ...prev]);
-            void loadProjectData(activeProject.id, true);
+      {activeProject && (
+        <SubmitIssueModal
+          open={showSubmitIssue}
+          projects={projects}
+          defaultProjectId={activeProject.id}
+          currentUserName={userName || currentUsername || '当前用户'}
+          editingSubmission={editingSubmission}
+          onClose={() => {
+            setShowSubmitIssue(false);
+            setEditingSubmission(null);
+          }}
+          onSaved={(saved) => {
+            setSubmissionsRefreshSignal((n) => n + 1);
+            if (saved.project_id === activeProject.id) {
+              void loadProjectData(activeProject.id, true);
+            } else {
+              setActiveProjectId(saved.project_id);
+            }
+            setNav('submissions');
+            setFocusSubmissionId(saved.id);
           }}
         />
       )}
@@ -596,6 +679,11 @@ export default function App() {
           isAdmin={isAdmin}
           onClose={() => setSelectedTaskKey(null)}
           onSelectTask={(key) => setSelectedTaskKey(key)}
+          onSelectSubmission={(subId) => {
+            setSelectedTaskKey(null);
+            setNav('submissions');
+            setFocusSubmissionId(subId);
+          }}
           onTaskChanged={() => {
             void loadProjectData(activeProject.id, true);
           }}

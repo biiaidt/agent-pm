@@ -59,6 +59,7 @@ interface TaskDetailPanelProps {
   isAdmin: boolean;
   onClose: () => void;
   onSelectTask: (key: string) => void;
+  onSelectSubmission?: (submissionId: string) => void;
   onTaskChanged: () => void;
 }
 
@@ -70,6 +71,7 @@ export function TaskDetailPanel({
   isAdmin,
   onClose,
   onSelectTask,
+  onSelectSubmission,
   onTaskChanged,
 }: TaskDetailPanelProps) {
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
@@ -496,18 +498,31 @@ export function TaskDetailPanel({
                     </span>
                   )}
 
-                  {task.created_by_name && (
-                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                  {(task.reporter_name ?? task.created_by_name) && (
+                    <span
+                      data-testid="task-detail-reporter"
+                      className="inline-flex items-center gap-1 text-[11px] text-slate-400"
+                    >
                       <span>提交人:</span>
                       <span className="text-slate-200 font-medium">
-                        {task.created_by_name}
+                        {task.reporter_name ?? task.created_by_name}
                       </span>
-                      {task.created_by_deleted && (
+                      {(task.reporter_deleted || task.created_by_deleted) && (
                         <span className="px-1.5 py-0.2 rounded bg-zinc-500/20 border border-zinc-600/40 text-[10px] text-zinc-400">
                           已删除
                         </span>
                       )}
                     </span>
+                  )}
+
+                  {task.source_submission_id && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectSubmission?.(task.source_submission_id!)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/35 text-[11px] font-mono text-amber-300 cursor-pointer"
+                    >
+                      来源问题 #{task.source_submission_id.slice(0, 8)}
+                    </button>
                   )}
 
                   <span className="text-slate-500 font-mono text-[11px]">

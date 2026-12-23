@@ -70,6 +70,35 @@ export const ArtifactKindSchema = z.enum([
 ]);
 export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 
+export const SubmissionCategorySchema = z.enum([
+  'bug',
+  'feature',
+  'improvement',
+  'question',
+]);
+export type SubmissionCategory = z.infer<typeof SubmissionCategorySchema>;
+
+export const SubmissionStatusSchema = z.enum([
+  'pending_review',
+  'in_review',
+  'approved',
+  'rejected',
+  'already_resolved',
+  'duplicate',
+  'withdrawn',
+]);
+export type SubmissionStatus = z.infer<typeof SubmissionStatusSchema>;
+
+export const ReviewableSubmissionStatusSchema = z.enum([
+  'pending_review',
+  'in_review',
+  'approved',
+  'rejected',
+  'already_resolved',
+  'duplicate',
+]);
+export type ReviewableSubmissionStatus = z.infer<typeof ReviewableSubmissionStatusSchema>;
+
 // --- Project & Context ---
 
 export const RepoMappingSchema = z.object({
@@ -153,6 +182,8 @@ export const CreateTaskSchema = z.object({
   blocked_by: z.array(z.string().min(1).max(40)).default([]),
   related_to: z.array(z.string().min(1).max(40)).default([]),
   max_retries: z.number().int().min(0).max(10).optional(),
+  source_submission_id: z.string().trim().min(1).max(80).optional(),
+  reporter_name: z.string().trim().min(1).max(120).optional(),
 });
 export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
 
@@ -419,6 +450,46 @@ export const ChangePasswordSchema = z.object({
 });
 export type ChangePasswordInput = z.infer<typeof ChangePasswordSchema>;
 
+// --- Submissions (Problem Inbox) ---
+
+export const CreateSubmissionSchema = z.object({
+  project_id: z.string().trim().min(1).max(60).optional(),
+  title: z.string().trim().min(1).max(200),
+  category: SubmissionCategorySchema.default('bug'),
+  description: z.string().max(50000).default(''),
+});
+export type CreateSubmissionInput = z.infer<typeof CreateSubmissionSchema>;
+
+export const UpdateSubmissionSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  category: SubmissionCategorySchema.optional(),
+  description: z.string().max(50000).optional(),
+});
+export type UpdateSubmissionInput = z.infer<typeof UpdateSubmissionSchema>;
+
+export const ReviewSubmissionSchema = z
+  .object({
+    status: ReviewableSubmissionStatusSchema,
+    review_note: z.string().max(10000).nullable().optional(),
+    linked_task_keys: z.array(z.string().trim().min(1).max(40)).optional(),
+    duplicate_of_task_key: z.string().trim().min(1).max(40).nullable().optional(),
+    duplicate_of_submission_id: z.string().trim().min(1).max(80).nullable().optional(),
+    reviewer_name: z.string().trim().min(1).max(120).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.status === 'rejected' &&
+      (!data.review_note || data.review_note.trim().length === 0)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['review_note'],
+        message: 'review_note is required when status is "rejected"',
+      });
+    }
+  });
+export type ReviewSubmissionInput = z.infer<typeof ReviewSubmissionSchema>;
+
 // --- Response Entity Types ---
 
 export interface ProjectDTO {
@@ -477,9 +548,56 @@ export interface TaskDTO {
   created_by_user_id: string | null;
   created_by_name: string | null;
   created_by_deleted: boolean;
+  source_submission_id: string | null;
+  reporter_user_id: string | null;
+  reporter_name: string | null;
+  reporter_deleted: boolean;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+}
+
+export interface SubmissionAttachmentDTO {
+  id: string;
+  submission_id: string;
+  project_id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  download_url: string;
+  created_at: string;
+}
+
+export interface SubmissionDTO {
+  id: string;
+  project_id: string;
+  title: string;
+  category: SubmissionCategory;
+  description: string;
+  status: SubmissionStatus;
+  submitted_by_user_id: string | null;
+  submitted_by_name: string;
+  submitted_by_deleted: boolean;
+  reviewed_by_role: string | null;
+  reviewed_by_name: string | null;
+  reviewed_by_user_id: string | null;
+  reviewed_by_deleted: boolean;
+  reviewed_at: string | null;
+  review_note: string | null;
+  linked_task_keys: string[];
+  duplicate_of_task_key: string | null;
+  duplicate_of_submission_id: string | null;
+  attachments: SubmissionAttachmentDTO[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SubmissionListResponse {
+  submissions: SubmissionDTO[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface AgentRunDTO {
@@ -596,6 +714,7 @@ export interface ProjectSnapshot {
     awaiting_device_test: number;
     verified: number;
   };
+  pending_submissions_count: number;
   context_index: ContextIndexItemDTO[];
 }
 

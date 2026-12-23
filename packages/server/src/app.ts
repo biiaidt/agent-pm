@@ -25,7 +25,11 @@ import { loadConfig, type ServerConfig } from './config.js';
 import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
 import { HttpError, isHttpError } from './errors.js';
 import { handleMcpRequest } from './mcp.js';
-import { AgentPmService, MAX_ARTIFACT_BYTES } from './service.js';
+import {
+  AgentPmService,
+  MAX_ARTIFACT_BYTES,
+  MAX_SUBMISSION_ATTACHMENT_BYTES,
+} from './service.js';
 
 type Variables = {
   actor: AuthActor;
@@ -445,6 +449,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         human_verification: c.req.query('human_verification') || undefined,
         type: c.req.query('type') || undefined,
         search: c.req.query('search') || undefined,
+        reporter: c.req.query('reporter') || undefined,
       },
       c.get('actor'),
     );
@@ -480,6 +485,180 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.post('/api/tasks/:key/feedback', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(service.submitHumanFeedback(requireParam(c, 'key'), body, c.get('actor')));
+  });
+
+  // --- Submissions (Problem Inbox) ---
+  const parseSubmissionListFilters = (c: Context, forcedProjectId?: string) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const sortRaw = c.req.query('sort');
+    const mineRaw = c.req.query('mine');
+    return {
+      project_id: forcedProjectId ?? (c.req.query('project_id') || undefined),
+      status: c.req.query('status') || undefined,
+      submitted_by: c.req.query('submitted_by') || undefined,
+      mine: mineRaw === 'true' || mineRaw === '1',
+      search: c.req.query('search') || undefined,
+      sort: (sortRaw === 'asc' || sortRaw === 'desc' ? sortRaw : undefined) as
+        | 'asc'
+        | 'desc'
+        | undefined,
+      limit: limitRaw ? Number.parseInt(limitRaw, 10) || undefined : undefined,
+      offset: offsetRaw ? Number.parseInt(offsetRaw, 10) || 0 : undefined,
+    };
+  };
+
+  app.get('/api/projects/:id/submissions', requireAuth, (c) => {
+    return c.json(
+      service.listSubmissions(
+        parseSubmissionListFilters(c, requireParam(c, 'id')),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/submissions', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const created = service.createSubmission(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(created, 201);
+  });
+
+  app.get('/api/submissions', requireAuth, (c) => {
+    return c.json(service.listSubmissions(parseSubmissionListFilters(c), c.get('actor')));
+  });
+
+  app.post('/api/submissions', requireAuth, async (c) => {
+    const body = (await readJsonBody(c)) as Record<string, unknown>;
+    const projectId = typeof body?.project_id === 'string' ? body.project_id.trim() : '';
+    if (!projectId) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '"project_id" is required');
+    }
+    const created = service.createSubmission(projectId, body, c.get('actor'));
+    return c.json(created, 201);
+  });
+
+  app.get('/api/submissions/:id', requireAuth, (c) => {
+    return c.json(service.getSubmission(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.patch('/api/submissions/:id', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.updateSubmission(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/withdraw', requireAuth, (c) => {
+    return c.json(service.withdrawSubmission(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/review', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.reviewSubmission(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/attachments', requireAuth, async (c) => {
+    const submissionId = requireParam(c, 'id');
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    const contentLengthHeader = c.req.header('content-length');
+    if (contentLengthHeader) {
+      const len = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(len) && len > MAX_SUBMISSION_ATTACHMENT_BYTES + 1024 * 1024) {
+        throw new HttpError(
+          413,
+          'ATTACHMENT_TOO_LARGE',
+          'Request exceeds 10MB submission attachment limit',
+        );
+      }
+    }
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await c.req.formData();
+      const fileEntry = formData.get('file');
+      if (!fileEntry || typeof fileEntry === 'string') {
+        throw new HttpError(400, 'MISSING_FILE', 'multipart form field "file" is required');
+      }
+      const filenameOverride = formData.get('filename');
+      const filename =
+        typeof filenameOverride === 'string' && filenameOverride.trim()
+          ? filenameOverride.trim()
+          : fileEntry.name || 'attachment.bin';
+      const arrayBuf = await fileEntry.arrayBuffer();
+      const buffer = Buffer.from(arrayBuf);
+      const attachment = service.saveSubmissionAttachment(
+        submissionId,
+        {
+          filename,
+          mime_type: fileEntry.type || 'application/octet-stream',
+          buffer,
+        },
+        c.get('actor'),
+      );
+      return c.json({ attachment }, 201);
+    }
+
+    if (contentType.includes('application/json')) {
+      const body = (await readJsonBody(c)) as {
+        filename?: unknown;
+        mime_type?: unknown;
+        content_base64?: unknown;
+      };
+      if (typeof body.filename !== 'string' || !body.filename.trim()) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"filename" string is required');
+      }
+      if (typeof body.content_base64 !== 'string') {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"content_base64" string is required');
+      }
+      const buffer = Buffer.from(body.content_base64, 'base64');
+      const mimeType =
+        typeof body.mime_type === 'string' && body.mime_type.trim()
+          ? body.mime_type.trim()
+          : 'application/octet-stream';
+      const attachment = service.saveSubmissionAttachment(
+        submissionId,
+        {
+          filename: body.filename.trim(),
+          mime_type: mimeType,
+          buffer,
+        },
+        c.get('actor'),
+      );
+      return c.json({ attachment }, 201);
+    }
+
+    throw new HttpError(
+      415,
+      'UNSUPPORTED_MEDIA_TYPE',
+      'Upload attachment using multipart/form-data or application/json (content_base64)',
+    );
+  });
+
+  app.delete('/api/submissions/:id/attachments/:attachmentId', requireAuth, (c) => {
+    return c.json(
+      service.deleteSubmissionAttachment(
+        requireParam(c, 'id'),
+        requireParam(c, 'attachmentId'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/submission-attachments/:id', requireAuth, (c) => {
+    const { meta, buffer } = service.readSubmissionAttachmentBuffer(
+      requireParam(c, 'id'),
+      c.get('actor'),
+    );
+    const isImage = meta.mime_type.startsWith('image/');
+    const disposition = isImage ? 'inline' : 'attachment';
+    return new Response(new Uint8Array(buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': meta.mime_type,
+        'Content-Length': String(buffer.byteLength),
+        'Content-Disposition': `${disposition}; filename="${meta.filename.replace(/"/g, '_')}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'X-Content-SHA256': meta.sha256,
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
   });
 
   // --- Runs ---

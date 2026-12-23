@@ -48,12 +48,14 @@ interface CockpitViewProps {
   tasks: TaskDTO[];
   loading: boolean;
   isAdmin: boolean;
+  currentUserId: string | null;
   activeTab: QueueTab;
   onTabChange: (tab: QueueTab) => void;
   onSelectTask: (key: string) => void;
   onRefresh: () => void;
   onTaskUpdated: (task: TaskDTO) => void;
-  onOpenCreateTask: () => void;
+  onOpenSubmitIssue: () => void;
+  onOpenSubmissions: () => void;
 }
 
 export function CockpitView({
@@ -61,15 +63,18 @@ export function CockpitView({
   tasks,
   loading,
   isAdmin,
+  currentUserId,
   activeTab,
   onTabChange,
   onSelectTask,
   onRefresh,
   onTaskUpdated,
-  onOpenCreateTask,
+  onOpenSubmitIssue,
+  onOpenSubmissions,
 }: CockpitViewProps) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [reporterFilter, setReporterFilter] = useState<string>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
   const [recoverTarget, setRecoverTarget] = useState<AgentRunDTO | null>(null);
@@ -119,6 +124,15 @@ export function CockpitView({
     };
   }, [tasks]);
 
+  const distinctReporters = useMemo(() => {
+    const names = new Set<string>();
+    for (const t of tasks) {
+      const name = t.reporter_name ?? t.created_by_name;
+      if (name && name.trim()) names.add(name.trim());
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [tasks]);
+
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
     return tasks
@@ -144,8 +158,20 @@ export function CockpitView({
         if (activeTab === 'draft' && t.status !== 'draft') return false;
 
         if (typeFilter !== 'all' && t.type !== typeFilter) return false;
+        if (reporterFilter === 'mine') {
+          if (
+            !currentUserId ||
+            (t.reporter_user_id !== currentUserId && t.created_by_user_id !== currentUserId)
+          ) {
+            return false;
+          }
+        } else if (reporterFilter !== 'all') {
+          const repName = t.reporter_name ?? t.created_by_name ?? '';
+          if (repName !== reporterFilter) return false;
+        }
         if (q) {
-          const hay = `${t.key} ${t.title} ${t.description} ${t.required_capabilities.join(' ')} ${t.target_repos.join(' ')}`.toLowerCase();
+          const repName = t.reporter_name ?? t.created_by_name ?? '';
+          const hay = `${t.key} ${t.title} ${t.description} ${repName} ${t.required_capabilities.join(' ')} ${t.target_repos.join(' ')}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -154,7 +180,7 @@ export function CockpitView({
         if (a.priority !== b.priority) return a.priority - b.priority;
         return b.seq - a.seq;
       });
-  }, [tasks, activeTab, typeFilter, search]);
+  }, [tasks, activeTab, typeFilter, reporterFilter, currentUserId, search]);
 
   async function handleToggleAutoDispatch(
     e: React.MouseEvent,
@@ -397,8 +423,19 @@ export function CockpitView({
               <p className="text-[11px] text-slate-500 mt-1">
                 {tabCounts.ready > 0
                   ? `待派发队列中有 ${tabCounts.ready} 项任务，等待 Worker 通过 MCP 认领`
-                  : '点击右上角「快速记单」添加任务，或等待编排器派发'}
+                  : (snapshot?.pending_submissions_count ?? 0) > 0
+                    ? `问题收件箱中有 ${snapshot?.pending_submissions_count} 条待审核反馈，等待 AI 分拣入库`
+                    : '点击右上角「提交问题」反馈需求或缺陷，由 AI 审核分拣后正式入库'}
               </p>
+              {(snapshot?.pending_submissions_count ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenSubmissions}
+                  className="mt-2.5 text-[11px] text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                >
+                  前往问题收件箱查看 ({snapshot?.pending_submissions_count} 待审)
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -529,17 +566,18 @@ export function CockpitView({
             })}
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-52">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-48">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="搜索 Key / 标题 / 平台..."
+                placeholder="搜索 Key / 标题 / 提交人..."
                 className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
               />
             </div>
             <select
+              aria-label="按类型筛选"
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value)}
               className="px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
@@ -548,6 +586,21 @@ export function CockpitView({
               {(Object.keys(TASK_TYPE_META) as TaskType[]).map((t) => (
                 <option key={t} value={t}>
                   {TASK_TYPE_META[t].label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="按提交人筛选"
+              data-testid="task-reporter-filter"
+              value={reporterFilter}
+              onChange={(e) => setReporterFilter(e.target.value)}
+              className="px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
+            >
+              <option value="all">全部提交人</option>
+              {currentUserId && <option value="mine">我提交的</option>}
+              {distinctReporters.map((name) => (
+                <option key={name} value={name}>
+                  {name}
                 </option>
               ))}
             </select>
@@ -563,8 +616,9 @@ export function CockpitView({
                 <th className="py-2.5 px-3 w-24">Key</th>
                 <th className="py-2.5 px-3 w-16">类型</th>
                 <th className="py-2.5 px-3 w-24">状态</th>
-                <th className="py-2.5 px-3 min-w-[260px]">标题</th>
-                <th className="py-2.5 px-3 w-44">能力 / 仓库</th>
+                <th className="py-2.5 px-3 min-w-[240px]">标题</th>
+                <th className="py-2.5 px-3 w-32">提交人</th>
+                <th className="py-2.5 px-3 w-40">能力 / 仓库</th>
                 <th className="py-2.5 px-3 w-20 text-center">自动派发</th>
                 <th className="py-2.5 px-3 w-16 text-center">重试</th>
                 <th className="py-2.5 px-4 w-28">真机核验</th>
@@ -573,15 +627,15 @@ export function CockpitView({
             <tbody className="divide-y divide-[#232c3d]/70">
               {filteredTasks.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center">
+                  <td colSpan={10} className="py-12 text-center">
                     <p className="text-xs text-slate-400">当前筛选条件下暂无任务</p>
-                    {tasks.length === 0 && isAdmin && (
+                    {tasks.length === 0 && (
                       <button
                         type="button"
-                        onClick={onOpenCreateTask}
+                        onClick={onOpenSubmitIssue}
                         className="mt-3 px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold transition cursor-pointer"
                       >
-                        创建第一条任务
+                        提交首个问题反馈
                       </button>
                     )}
                   </td>
@@ -590,9 +644,12 @@ export function CockpitView({
                 filteredTasks.map((task) => {
                   const needsTest =
                     task.status === 'done' && task.human_verification === 'pending';
+                  const reporterName = task.reporter_name ?? task.created_by_name;
+                  const reporterDeleted = task.reporter_deleted || task.created_by_deleted;
                   return (
                     <tr
                       key={task.key}
+                      data-testid={`task-row-${task.key}`}
                       onClick={() => onSelectTask(task.key)}
                       className={`group transition cursor-pointer ${
                         needsTest
@@ -620,6 +677,22 @@ export function CockpitView({
                           <div className="text-[11px] text-red-300/80 truncate mt-0.5">
                             阻塞: {task.blocked_reason}
                           </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        {reporterName ? (
+                          <div className="flex items-center gap-1 text-xs text-slate-300 whitespace-nowrap">
+                            <span className="truncate max-w-[96px]" title={reporterName}>
+                              {reporterName}
+                            </span>
+                            {reporterDeleted && (
+                              <span className="px-1 py-0.2 rounded bg-zinc-500/20 border border-zinc-600/40 text-[9px] text-zinc-400 shrink-0">
+                                已删除
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-600">—</span>
                         )}
                       </td>
                       <td className="py-2.5 px-3">

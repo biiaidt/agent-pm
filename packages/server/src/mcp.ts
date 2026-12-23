@@ -10,6 +10,7 @@ import {
   RecoverStaleRunSchema,
   RepoDiffSummarySchema,
   RequirementMatrixItemSchema,
+  ReviewableSubmissionStatusSchema,
   TaskStatusSchema,
   TaskTypeSchema,
   TestResultSchema,
@@ -73,7 +74,7 @@ export function createMcpServer(service: AgentPmService, actor: AuthActor): McpS
     'get_project_snapshot',
     {
       description:
-        'Return compact orchestrator snapshot: capacity, active/stale runs, dispatchable/pending_audit/awaiting_device_test/blocked/draft queues, counts, and context_index.',
+        'Return compact orchestrator snapshot: capacity, active/stale runs, dispatchable/pending_audit/awaiting_device_test/blocked/draft queues, counts, pending_submissions_count, and context_index.',
       inputSchema: {
         project_id: z.string().min(1),
         capabilities: z.array(z.string()).optional(),
@@ -136,6 +137,8 @@ export function createMcpServer(service: AgentPmService, actor: AuthActor): McpS
         blocked_by: z.array(z.string().min(1).max(40)).optional(),
         related_to: z.array(z.string().min(1).max(40)).optional(),
         max_retries: z.number().int().min(0).max(10).optional(),
+        source_submission_id: z.string().trim().min(1).max(80).optional(),
+        reporter_name: z.string().trim().min(1).max(120).optional(),
       },
     },
     async ({ project_id, ...taskInput }) =>
@@ -276,6 +279,58 @@ export function createMcpServer(service: AgentPmService, actor: AuthActor): McpS
     },
     async ({ run_id, ...input }) =>
       runTool(() => service.recoverStaleRun(run_id, input, actor)),
+  );
+
+  // 13. list_submissions
+  server.registerTool(
+    'list_submissions',
+    {
+      description:
+        'List problem inbox submissions with attachments metadata (defaults to status="pending_review"; pass status="all" for all statuses). Admin/orchestrator only; enforces token project_ids scope.',
+      inputSchema: {
+        project_id: z.string().min(1).optional(),
+        status: z.string().optional(),
+        submitted_by: z.string().optional(),
+        search: z.string().optional(),
+        sort: z.enum(['asc', 'desc']).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async (filters) => runTool(() => service.listSubmissions(filters, actor)),
+  );
+
+  // 14. get_submission_detail
+  server.registerTool(
+    'get_submission_detail',
+    {
+      description:
+        'Fetch full detail of a single submission by id, including attachment metadata and download URLs. Admin/orchestrator only; enforces token project_ids scope.',
+      inputSchema: {
+        submission_id: z.string().min(1),
+      },
+    },
+    async ({ submission_id }) => runTool(() => service.getSubmission(submission_id, actor)),
+  );
+
+  // 15. review_submission
+  server.registerTool(
+    'review_submission',
+    {
+      description:
+        'Write back AI/admin review status and conclusions for a submission (in_review, approved, rejected, already_resolved, duplicate, pending_review). Admin/orchestrator only; enforces project_ids scope and secret scanning.',
+      inputSchema: {
+        submission_id: z.string().min(1),
+        status: ReviewableSubmissionStatusSchema,
+        review_note: z.string().max(10000).nullable().optional(),
+        linked_task_keys: z.array(z.string().trim().min(1).max(40)).optional(),
+        duplicate_of_task_key: z.string().trim().min(1).max(40).nullable().optional(),
+        duplicate_of_submission_id: z.string().trim().min(1).max(80).nullable().optional(),
+        reviewer_name: z.string().trim().min(1).max(120).optional(),
+      },
+    },
+    async ({ submission_id, ...reviewInput }) =>
+      runTool(() => service.reviewSubmission(submission_id, reviewInput, actor)),
   );
 
   return server;

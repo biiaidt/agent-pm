@@ -5,20 +5,24 @@ import {
   ACTIVE_RUN_STATUSES,
   ChangePasswordSchema,
   CreateProjectSchema,
+  CreateSubmissionSchema,
   CreateTaskSchema,
   CreateTokenSchema,
   CreateUserSchema,
   HeartbeatRunSchema,
   RecoverStaleRunSchema,
   ResetUserPasswordSchema,
+  ReviewSubmissionSchema,
   SubmitAuditVerdictSchema,
   SubmitRunReportSchema,
   TaskFeedbackSchema,
   UpdateProjectSchema,
+  UpdateSubmissionSchema,
   UpdateTaskSchema,
   UpdateUserSchema,
   UpsertContextBlockSchema,
   ClaimTaskSchema,
+  canTransitionSubmission,
   canTransitionTask,
   isActiveRunStatus,
   scanForSecrets,
@@ -38,6 +42,11 @@ import {
   type RunDetailBundle,
   type RunReportDTO,
   type RunStatus,
+  type SubmissionAttachmentDTO,
+  type SubmissionCategory,
+  type SubmissionDTO,
+  type SubmissionListResponse,
+  type SubmissionStatus,
   type SubmitAuditVerdictInput,
   type SubmitRunReportInput,
   type TaskDTO,
@@ -72,6 +81,40 @@ import {
 import { HttpError } from './errors.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
+export const MAX_SUBMISSION_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
+const ALLOWED_SUBMISSION_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const ALLOWED_SUBMISSION_TEXT_EXTS = new Set([
+  '.log',
+  '.txt',
+  '.md',
+  '.json',
+  '.csv',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.har',
+  '.crash',
+  '.ips',
+  '.trace',
+]);
+const ALLOWED_SUBMISSION_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+]);
+const ALLOWED_SUBMISSION_TEXT_MIMES = new Set([
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'text/xml',
+  'text/yaml',
+  'application/json',
+  'application/xml',
+  'application/x-yaml',
+]);
 
 type Row = Record<string, unknown>;
 
@@ -152,6 +195,18 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     row.created_by_name === null || row.created_by_name === undefined
       ? null
       : String(row.created_by_name);
+  const sourceSubmissionId =
+    row.source_submission_id === null || row.source_submission_id === undefined
+      ? null
+      : String(row.source_submission_id);
+  const reporterUserId =
+    row.reporter_user_id === null || row.reporter_user_id === undefined
+      ? createdByUserId
+      : String(row.reporter_user_id);
+  const reporterName =
+    row.reporter_name === null || row.reporter_name === undefined
+      ? createdByName
+      : String(row.reporter_name);
 
   return {
     id: String(row.id),
@@ -178,9 +233,81 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     created_by_user_id: createdByUserId,
     created_by_name: createdByName,
     created_by_deleted: Boolean(createdByUserId && deletedUserIds?.has(createdByUserId)),
+    source_submission_id: sourceSubmissionId,
+    reporter_user_id: reporterUserId,
+    reporter_name: reporterName,
+    reporter_deleted: Boolean(reporterUserId && deletedUserIds?.has(reporterUserId)),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at === null ? null : String(row.completed_at),
+  };
+}
+
+function toSubmissionAttachmentDTO(row: Row): SubmissionAttachmentDTO {
+  const id = String(row.id);
+  return {
+    id,
+    submission_id: String(row.submission_id),
+    project_id: String(row.project_id),
+    filename: String(row.filename),
+    mime_type: String(row.mime_type),
+    size_bytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    download_url: `/api/submission-attachments/${id}`,
+    created_at: String(row.created_at),
+  };
+}
+
+function toSubmissionDTO(
+  row: Row,
+  attachments: SubmissionAttachmentDTO[],
+  deletedUserIds?: Set<string>,
+): SubmissionDTO {
+  const submittedByUserId =
+    row.submitted_by_user_id === null || row.submitted_by_user_id === undefined
+      ? null
+      : String(row.submitted_by_user_id);
+  const reviewedByUserId =
+    row.reviewed_by_user_id === null || row.reviewed_by_user_id === undefined
+      ? null
+      : String(row.reviewed_by_user_id);
+
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    title: String(row.title),
+    category: String(row.category) as SubmissionCategory,
+    description: String(row.description ?? ''),
+    status: String(row.status) as SubmissionStatus,
+    submitted_by_user_id: submittedByUserId,
+    submitted_by_name: String(row.submitted_by_name),
+    submitted_by_deleted: Boolean(submittedByUserId && deletedUserIds?.has(submittedByUserId)),
+    reviewed_by_role:
+      row.reviewed_by_role === null || row.reviewed_by_role === undefined
+        ? null
+        : String(row.reviewed_by_role),
+    reviewed_by_name:
+      row.reviewed_by_name === null || row.reviewed_by_name === undefined
+        ? null
+        : String(row.reviewed_by_name),
+    reviewed_by_user_id: reviewedByUserId,
+    reviewed_by_deleted: Boolean(reviewedByUserId && deletedUserIds?.has(reviewedByUserId)),
+    reviewed_at:
+      row.reviewed_at === null || row.reviewed_at === undefined ? null : String(row.reviewed_at),
+    review_note:
+      row.review_note === null || row.review_note === undefined ? null : String(row.review_note),
+    linked_task_keys: parseJson<string[]>(row.linked_task_keys_json, []),
+    duplicate_of_task_key:
+      row.duplicate_of_task_key === null || row.duplicate_of_task_key === undefined
+        ? null
+        : String(row.duplicate_of_task_key),
+    duplicate_of_submission_id:
+      row.duplicate_of_submission_id === null || row.duplicate_of_submission_id === undefined
+        ? null
+        : String(row.duplicate_of_submission_id),
+    attachments,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
   };
 }
 
@@ -771,7 +898,10 @@ export class AgentPmService {
       .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY priority ASC, created_at ASC')
       .all(projectId) as Row[];
     const deletedUserIds = this.getDeletedUserIdSet(
-      taskRows.map((r) => (r.created_by_user_id ? String(r.created_by_user_id) : null)),
+      taskRows.flatMap((r) => [
+        r.created_by_user_id ? String(r.created_by_user_id) : null,
+        r.reporter_user_id ? String(r.reporter_user_id) : null,
+      ]),
     );
     const tasks = taskRows.map((r) => toTaskDTO(r, deletedUserIds));
 
@@ -866,6 +996,12 @@ export class AgentPmService {
     }
 
     const contextIndex = this.listContextIndex(projectId, actor);
+    const pendingSubRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM submissions WHERE project_id = ? AND status = 'pending_review'",
+      )
+      .get(projectId) as { cnt: number } | undefined;
+    const pendingSubmissionsCount = pendingSubRow ? Number(pendingSubRow.cnt) : 0;
 
     return {
       generated_at: now,
@@ -885,6 +1021,7 @@ export class AgentPmService {
         draft,
       },
       counts,
+      pending_submissions_count: pendingSubmissionsCount,
       context_index: contextIndex,
     };
   }
@@ -898,6 +1035,7 @@ export class AgentPmService {
       human_verification?: string;
       type?: string;
       search?: string;
+      reporter?: string;
     },
     actor: AuthActor,
   ): TaskDTO[] {
@@ -908,7 +1046,10 @@ export class AgentPmService {
       .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY priority ASC, seq ASC')
       .all(projectId) as Row[];
     const deletedUserIds = this.getDeletedUserIdSet(
-      rows.map((r) => (r.created_by_user_id ? String(r.created_by_user_id) : null)),
+      rows.flatMap((r) => [
+        r.created_by_user_id ? String(r.created_by_user_id) : null,
+        r.reporter_user_id ? String(r.reporter_user_id) : null,
+      ]),
     );
 
     let tasks = rows.map((r) => toTaskDTO(r, deletedUserIds));
@@ -926,13 +1067,32 @@ export class AgentPmService {
       const wanted = new Set(filters.type.split(',').map((s) => s.trim()).filter(Boolean));
       tasks = tasks.filter((t) => wanted.has(t.type));
     }
+    if (filters.reporter && filters.reporter.trim()) {
+      const rawRep = filters.reporter.trim();
+      if (rawRep === 'me') {
+        tasks = tasks.filter((t) =>
+          actor.user_id
+            ? t.reporter_user_id === actor.user_id || t.created_by_user_id === actor.user_id
+            : t.reporter_name === actor.name || t.created_by_name === actor.name,
+        );
+      } else {
+        const repLower = rawRep.toLowerCase();
+        tasks = tasks.filter(
+          (t) =>
+            (t.reporter_user_id && t.reporter_user_id === rawRep) ||
+            (t.reporter_name && t.reporter_name.toLowerCase().includes(repLower)) ||
+            (t.created_by_name && t.created_by_name.toLowerCase().includes(repLower)),
+        );
+      }
+    }
     if (filters.search && filters.search.trim()) {
       const q = filters.search.trim().toLowerCase();
       tasks = tasks.filter(
         (t) =>
           t.key.toLowerCase().includes(q) ||
           t.title.toLowerCase().includes(q) ||
-          t.description.toLowerCase().includes(q),
+          t.description.toLowerCase().includes(q) ||
+          (t.reporter_name?.toLowerCase().includes(q) ?? false),
       );
     }
     return tasks;
@@ -992,6 +1152,7 @@ export class AgentPmService {
 
     const deletedUserIds = this.getDeletedUserIdSet([
       baseTask.created_by_user_id,
+      baseTask.reporter_user_id,
       ...eventRows.map((e) => (e.actor_user_id ? String(e.actor_user_id) : null)),
     ]);
     const task = toTaskDTO(row, deletedUserIds);
@@ -1021,6 +1182,39 @@ export class AgentPmService {
       const key = `${String(proj.key_prefix)}-${seq}`;
       createdId = crypto.randomUUID();
 
+      let sourceSubmissionId: string | null = null;
+      let reporterUserId: string | null = actor.user_id;
+      let reporterName: string | null = actor.display_name ?? actor.name;
+
+      if (data.source_submission_id) {
+        const subRow = this.db
+          .prepare('SELECT id, project_id, submitted_by_user_id, submitted_by_name FROM submissions WHERE id = ?')
+          .get(data.source_submission_id) as Row | undefined;
+        if (!subRow) {
+          throw new HttpError(
+            404,
+            'SUBMISSION_NOT_FOUND',
+            `Source submission "${data.source_submission_id}" not found`,
+          );
+        }
+        if (String(subRow.project_id) !== projectId) {
+          throw new HttpError(
+            400,
+            'SUBMISSION_PROJECT_MISMATCH',
+            `Source submission "${data.source_submission_id}" belongs to project "${String(subRow.project_id)}", not "${projectId}"`,
+          );
+        }
+        sourceSubmissionId = String(subRow.id);
+        reporterUserId =
+          subRow.submitted_by_user_id === null || subRow.submitted_by_user_id === undefined
+            ? null
+            : String(subRow.submitted_by_user_id);
+        reporterName = data.reporter_name ?? String(subRow.submitted_by_name);
+      } else if (data.reporter_name) {
+        reporterUserId = null;
+        reporterName = data.reporter_name;
+      }
+
       this.db
         .prepare('UPDATE projects SET next_task_seq = ?, updated_at = ? WHERE id = ?')
         .run(seq + 1, now, projectId);
@@ -1030,8 +1224,9 @@ export class AgentPmService {
           `INSERT INTO tasks
             (id, key, project_id, seq, title, description, type, priority, status, auto_dispatch,
              human_verification, acceptance_criteria_json, required_capabilities_json, target_repos_json,
-             blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name,
+             source_submission_id, reporter_user_id, reporter_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           createdId,
@@ -1052,6 +1247,9 @@ export class AgentPmService {
           data.max_retries ?? null,
           actor.user_id,
           actor.display_name ?? actor.name,
+          sourceSubmissionId,
+          reporterUserId,
+          reporterName,
           now,
           now,
         );
@@ -1064,12 +1262,24 @@ export class AgentPmService {
         actor_name: actor.name,
         actor_user_id: actor.user_id,
         event_type: 'task_created',
-        payload: { title: data.title, type: data.type, status: data.status, priority: data.priority },
+        payload: {
+          title: data.title,
+          type: data.type,
+          status: data.status,
+          priority: data.priority,
+          ...(sourceSubmissionId ? { source_submission_id: sourceSubmissionId } : {}),
+          ...(reporterName ? { reporter_name: reporterName } : {}),
+        },
         created_at: now,
       });
     });
 
-    return toTaskDTO(this.requireTaskRow(createdId));
+    const createdRow = this.requireTaskRow(createdId);
+    const deletedSet = this.getDeletedUserIdSet([
+      createdRow.created_by_user_id ? String(createdRow.created_by_user_id) : null,
+      createdRow.reporter_user_id ? String(createdRow.reporter_user_id) : null,
+    ]);
+    return toTaskDTO(createdRow, deletedSet);
   }
 
   updateTask(taskKeyOrId: string, input: unknown, actor: AuthActor): TaskDTO {
@@ -1173,6 +1383,7 @@ export class AgentPmService {
     const updatedRow = this.requireTaskRow(current.id);
     const deletedSet = this.getDeletedUserIdSet([
       updatedRow.created_by_user_id ? String(updatedRow.created_by_user_id) : null,
+      updatedRow.reporter_user_id ? String(updatedRow.reporter_user_id) : null,
     ]);
     return toTaskDTO(updatedRow, deletedSet);
   }
@@ -2257,6 +2468,681 @@ export class AgentPmService {
       revoked_sessions: revokedSessions,
       new_session_token: newSessionToken,
     };
+  }
+
+  // --- Submissions (Problem Inbox & Review State Machine) ---
+
+  private requireSubmissionRow(submissionId: string): Row {
+    const row = this.db
+      .prepare('SELECT * FROM submissions WHERE id = ?')
+      .get(submissionId) as Row | undefined;
+    if (!row) {
+      throw new HttpError(404, 'SUBMISSION_NOT_FOUND', `Submission "${submissionId}" not found`);
+    }
+    return row;
+  }
+
+  private isSubmissionOwner(row: Row, actor: AuthActor): boolean {
+    const submittedUserId =
+      row.submitted_by_user_id === null || row.submitted_by_user_id === undefined
+        ? null
+        : String(row.submitted_by_user_id);
+    if (actor.user_id && submittedUserId) {
+      return actor.user_id === submittedUserId;
+    }
+    if (!actor.user_id && !submittedUserId) {
+      return actor.name === String(row.submitted_by_name);
+    }
+    return false;
+  }
+
+  private hydrateSubmissions(rows: Row[]): SubmissionDTO[] {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => String(r.id));
+    const placeholders = ids.map(() => '?').join(',');
+    const attRows = this.db
+      .prepare(
+        `SELECT * FROM submission_attachments
+         WHERE submission_id IN (${placeholders})
+         ORDER BY created_at ASC`,
+      )
+      .all(...ids) as Row[];
+
+    const attBySub = new Map<string, SubmissionAttachmentDTO[]>();
+    for (const ar of attRows) {
+      const dto = toSubmissionAttachmentDTO(ar);
+      const list = attBySub.get(dto.submission_id) ?? [];
+      list.push(dto);
+      attBySub.set(dto.submission_id, list);
+    }
+
+    const deletedUserIds = this.getDeletedUserIdSet(
+      rows.flatMap((r) => [
+        r.submitted_by_user_id ? String(r.submitted_by_user_id) : null,
+        r.reviewed_by_user_id ? String(r.reviewed_by_user_id) : null,
+      ]),
+    );
+
+    return rows.map((r) =>
+      toSubmissionDTO(r, attBySub.get(String(r.id)) ?? [], deletedUserIds),
+    );
+  }
+
+  createSubmission(projectId: string, input: unknown, actor: AuthActor): SubmissionDTO {
+    assertRole(actor, ['admin', 'member', 'orchestrator'], 'Worker role cannot submit issues');
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+
+    const data = parseOrThrow(CreateSubmissionSchema, input);
+    assertNoSecrets(
+      { title: data.title, category: data.category, description: data.description },
+      'submission',
+    );
+
+    const id = crypto.randomUUID();
+    const now = nowIso();
+    const submittedByName = actor.display_name ?? actor.name;
+
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO submissions
+            (id, project_id, title, category, description, status,
+             submitted_by_user_id, submitted_by_name, linked_task_keys_json,
+             created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending_review', ?, ?, '[]', ?, ?)`,
+        )
+        .run(
+          id,
+          projectId,
+          data.title,
+          data.category,
+          data.description,
+          actor.user_id,
+          submittedByName,
+          now,
+          now,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: submittedByName,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_created',
+        payload: {
+          submission_id: id,
+          title: data.title,
+          category: data.category,
+        },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(id)])[0];
+  }
+
+  listSubmissions(
+    filters: {
+      project_id?: string;
+      status?: string;
+      submitted_by?: string;
+      mine?: boolean;
+      search?: string;
+      sort?: 'asc' | 'desc';
+      limit?: number;
+      offset?: number;
+    },
+    actor: AuthActor,
+  ): SubmissionListResponse {
+    assertRole(
+      actor,
+      ['admin', 'member', 'orchestrator'],
+      'Worker role is not permitted to query submissions',
+    );
+
+    if (filters.project_id) {
+      assertProjectAccess(actor, filters.project_id);
+      this.requireProjectRow(filters.project_id);
+    }
+
+    const orderDir = filters.sort === 'asc' ? 'ASC' : 'DESC';
+    const rawRows = filters.project_id
+      ? (this.db
+          .prepare(
+            `SELECT * FROM submissions WHERE project_id = ? ORDER BY created_at ${orderDir}, id ${orderDir}`,
+          )
+          .all(filters.project_id) as Row[])
+      : (this.db
+          .prepare(`SELECT * FROM submissions ORDER BY created_at ${orderDir}, id ${orderDir}`)
+          .all() as Row[]);
+
+    // Enforce project scope isolation across multi-project queries
+    const scopedRows = rawRows.filter((r) => hasProjectAccess(actor, String(r.project_id)));
+    let items = this.hydrateSubmissions(scopedRows);
+
+    // Status filter: defaults to 'pending_review' unless 'all'/'*' or explicit statuses passed
+    const statusRaw =
+      filters.status === undefined || filters.status.trim() === ''
+        ? 'pending_review'
+        : filters.status.trim();
+    if (statusRaw !== 'all' && statusRaw !== '*') {
+      const wanted = new Set(
+        statusRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      items = items.filter((s) => wanted.has(s.status));
+    }
+
+    // Submitter filter
+    if (filters.mine || filters.submitted_by?.trim() === 'me') {
+      items = items.filter((s) =>
+        actor.user_id
+          ? s.submitted_by_user_id === actor.user_id
+          : s.submitted_by_name === (actor.display_name ?? actor.name),
+      );
+    } else if (filters.submitted_by && filters.submitted_by.trim()) {
+      const q = filters.submitted_by.trim();
+      const qLower = q.toLowerCase();
+      items = items.filter(
+        (s) =>
+          (s.submitted_by_user_id && s.submitted_by_user_id === q) ||
+          s.submitted_by_name.toLowerCase().includes(qLower),
+      );
+    }
+
+    // Keyword filter
+    if (filters.search && filters.search.trim()) {
+      const q = filters.search.trim().toLowerCase();
+      items = items.filter(
+        (s) =>
+          s.id.toLowerCase().includes(q) ||
+          s.title.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          s.submitted_by_name.toLowerCase().includes(q) ||
+          (s.review_note?.toLowerCase().includes(q) ?? false) ||
+          s.linked_task_keys.some((k) => k.toLowerCase().includes(q)) ||
+          (s.duplicate_of_task_key?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    const total = items.length;
+    const limit = Math.max(1, Math.min(200, Math.floor(filters.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(filters.offset ?? 0));
+    const paged = items.slice(offset, offset + limit);
+
+    return {
+      submissions: paged,
+      total,
+      limit,
+      offset,
+    };
+  }
+
+  getSubmission(submissionId: string, actor: AuthActor): SubmissionDTO {
+    assertRole(
+      actor,
+      ['admin', 'member', 'orchestrator'],
+      'Worker role is not permitted to view submissions',
+    );
+    const row = this.requireSubmissionRow(submissionId);
+    assertProjectAccess(actor, String(row.project_id));
+    return this.hydrateSubmissions([row])[0];
+  }
+
+  updateSubmission(submissionId: string, input: unknown, actor: AuthActor): SubmissionDTO {
+    assertRole(actor, ['admin', 'member', 'orchestrator']);
+    const data = parseOrThrow(UpdateSubmissionSchema, input);
+    assertNoSecrets(data, 'submission update');
+
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      const row = this.requireSubmissionRow(submissionId);
+      const projectId = String(row.project_id);
+      assertProjectAccess(actor, projectId);
+
+      if (!this.isSubmissionOwner(row, actor)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Only the original submitter can edit this submission',
+        );
+      }
+
+      const currentStatus = String(row.status);
+      if (currentStatus !== 'pending_review') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_NOT_EDITABLE',
+          `Cannot edit submission in status "${currentStatus}"; editing is only allowed while pending_review`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `UPDATE submissions
+           SET title = ?, category = ?, description = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          data.title ?? String(row.title),
+          data.category ?? String(row.category),
+          data.description ?? String(row.description),
+          now,
+          submissionId,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actor.display_name ?? actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_updated',
+        payload: {
+          submission_id: submissionId,
+          fields: Object.keys(data),
+        },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  withdrawSubmission(submissionId: string, actor: AuthActor): SubmissionDTO {
+    assertRole(actor, ['admin', 'member', 'orchestrator']);
+    const now = nowIso();
+
+    withImmediateTransaction(this.db, () => {
+      const row = this.requireSubmissionRow(submissionId);
+      const projectId = String(row.project_id);
+      assertProjectAccess(actor, projectId);
+
+      if (!this.isSubmissionOwner(row, actor)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Only the original submitter can withdraw this submission',
+        );
+      }
+
+      const currentStatus = String(row.status);
+      if (currentStatus !== 'pending_review') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_NOT_WITHDRAWABLE',
+          `Cannot withdraw submission in status "${currentStatus}"; withdrawal is only allowed while pending_review`,
+        );
+      }
+
+      this.db
+        .prepare("UPDATE submissions SET status = 'withdrawn', updated_at = ? WHERE id = ?")
+        .run(now, submissionId);
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actor.display_name ?? actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_withdrawn',
+        payload: { submission_id: submissionId },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  reviewSubmission(submissionId: string, input: unknown, actor: AuthActor): SubmissionDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can review submissions',
+    );
+    const data = parseOrThrow(ReviewSubmissionSchema, input);
+    assertNoSecrets(data, 'submission review');
+
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      const row = this.requireSubmissionRow(submissionId);
+      const projectId = String(row.project_id);
+      assertProjectAccess(actor, projectId);
+
+      const currentStatus = String(row.status);
+      if (currentStatus === 'withdrawn') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_WITHDRAWN',
+          'Cannot review a submission that was withdrawn by the submitter',
+        );
+      }
+      if (currentStatus === 'in_review' && data.status === 'in_review') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_ALREADY_IN_REVIEW',
+          `Submission "${submissionId}" is already in_review`,
+        );
+      }
+      if (!canTransitionSubmission(currentStatus, data.status)) {
+        throw new HttpError(
+          409,
+          'INVALID_SUBMISSION_TRANSITION',
+          `Cannot transition submission from "${currentStatus}" to "${data.status}"`,
+        );
+      }
+
+      const existingLinked = parseJson<string[]>(row.linked_task_keys_json, []);
+      const nextLinkedKeys =
+        data.linked_task_keys !== undefined
+          ? Array.from(
+              new Set(
+                data.linked_task_keys
+                  .map((k) => k.trim().toUpperCase())
+                  .filter(Boolean),
+              ),
+            )
+          : existingLinked;
+
+      const nextReviewNote =
+        data.review_note === undefined
+          ? row.review_note === null
+            ? null
+            : String(row.review_note)
+          : data.review_note === null || data.review_note.trim() === ''
+            ? null
+            : data.review_note.trim();
+
+      const nextDupTaskKey =
+        data.duplicate_of_task_key === undefined
+          ? row.duplicate_of_task_key === null
+            ? null
+            : String(row.duplicate_of_task_key)
+          : data.duplicate_of_task_key === null || data.duplicate_of_task_key.trim() === ''
+            ? null
+            : data.duplicate_of_task_key.trim().toUpperCase();
+
+      const nextDupSubId =
+        data.duplicate_of_submission_id === undefined
+          ? row.duplicate_of_submission_id === null
+            ? null
+            : String(row.duplicate_of_submission_id)
+          : data.duplicate_of_submission_id === null ||
+              data.duplicate_of_submission_id.trim() === ''
+            ? null
+            : data.duplicate_of_submission_id.trim();
+
+      const reviewerName = data.reviewer_name ?? (actor.display_name ?? actor.name);
+
+      this.db
+        .prepare(
+          `UPDATE submissions SET
+            status = ?,
+            review_note = ?,
+            linked_task_keys_json = ?,
+            duplicate_of_task_key = ?,
+            duplicate_of_submission_id = ?,
+            reviewed_by_role = ?,
+            reviewed_by_name = ?,
+            reviewed_by_user_id = ?,
+            reviewed_at = ?,
+            updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          data.status,
+          nextReviewNote,
+          JSON.stringify(nextLinkedKeys),
+          nextDupTaskKey,
+          nextDupSubId,
+          actor.role,
+          reviewerName,
+          actor.user_id,
+          now,
+          now,
+          submissionId,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: reviewerName,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_reviewed',
+        payload: {
+          submission_id: submissionId,
+          from_status: currentStatus,
+          to_status: data.status,
+          linked_task_keys: nextLinkedKeys,
+          duplicate_of_task_key: nextDupTaskKey,
+          duplicate_of_submission_id: nextDupSubId,
+        },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  saveSubmissionAttachment(
+    submissionId: string,
+    payload: {
+      filename: string;
+      mime_type: string;
+      buffer: Buffer;
+    },
+    actor: AuthActor,
+  ): SubmissionAttachmentDTO {
+    assertRole(actor, ['admin', 'member', 'orchestrator'], 'Worker role cannot upload submission attachments');
+
+    if (payload.buffer.byteLength === 0) {
+      throw new HttpError(400, 'EMPTY_ATTACHMENT', 'Attachment file cannot be empty');
+    }
+    if (payload.buffer.byteLength > MAX_SUBMISSION_ATTACHMENT_BYTES) {
+      throw new HttpError(
+        413,
+        'ATTACHMENT_TOO_LARGE',
+        `Attachment exceeds maximum size of ${MAX_SUBMISSION_ATTACHMENT_BYTES} bytes (10MB)`,
+      );
+    }
+
+    const row = this.requireSubmissionRow(submissionId);
+    const projectId = String(row.project_id);
+    assertProjectAccess(actor, projectId);
+
+    if (actor.role !== 'admin' && !this.isSubmissionOwner(row, actor)) {
+      throw new HttpError(
+        403,
+        'FORBIDDEN',
+        'Only the submission owner or admin can upload attachments to this submission',
+      );
+    }
+    if (String(row.status) !== 'pending_review') {
+      throw new HttpError(
+        409,
+        'SUBMISSION_NOT_EDITABLE',
+        `Cannot attach files to submission in status "${String(row.status)}"`,
+      );
+    }
+
+    const safeName = sanitizeFilename(payload.filename);
+    assertNoSecrets(safeName, 'attachment filename');
+
+    const ext = path.extname(safeName).toLowerCase();
+    const rawMime = (payload.mime_type || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const isAllowedImage =
+      ALLOWED_SUBMISSION_IMAGE_EXTS.has(ext) &&
+      (ALLOWED_SUBMISSION_IMAGE_MIMES.has(rawMime) || rawMime === 'application/octet-stream');
+    const isAllowedText =
+      ALLOWED_SUBMISSION_TEXT_EXTS.has(ext) &&
+      (ALLOWED_SUBMISSION_TEXT_MIMES.has(rawMime) ||
+        rawMime.startsWith('text/') ||
+        rawMime === 'application/octet-stream');
+
+    if (!isAllowedImage && !isAllowedText) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ATTACHMENT_TYPE',
+        `Unsupported attachment type (${ext || 'no extension'} / ${rawMime}). Allowed: images (.png/.jpg/.jpeg/.webp/.gif/.bmp) and logs/text (.log/.txt/.md/.json/.csv/.xml/.yaml/.har/.crash/.ips/.trace).`,
+      );
+    }
+
+    // Secret scanning for text/log attachments
+    if (isAllowedText) {
+      const textContent = payload.buffer.toString('utf8');
+      assertNoSecrets(textContent, 'submission attachment');
+    }
+
+    const resolvedMime =
+      rawMime !== 'application/octet-stream'
+        ? rawMime
+        : ext === '.png'
+          ? 'image/png'
+          : ext === '.jpg' || ext === '.jpeg'
+            ? 'image/jpeg'
+            : ext === '.webp'
+              ? 'image/webp'
+              : ext === '.gif'
+                ? 'image/gif'
+                : ext === '.bmp'
+                  ? 'image/bmp'
+                  : ext === '.json'
+                    ? 'application/json'
+                    : ext === '.md'
+                      ? 'text/markdown'
+                      : 'text/plain';
+
+    const id = crypto.randomUUID();
+    const sha256 = crypto.createHash('sha256').update(payload.buffer).digest('hex');
+    const rootDir = path.resolve(this.artifactsDir);
+    const targetDir = path.resolve(rootDir, 'submissions', projectId, submissionId);
+    const targetPath = path.resolve(targetDir, `${id}-${safeName}`);
+    if (!targetPath.startsWith(`${rootDir}${path.sep}`)) {
+      throw new HttpError(400, 'INVALID_PATH', 'Resolved attachment path escapes storage root');
+    }
+
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetPath, payload.buffer);
+
+    const now = nowIso();
+    const relativePath = path.relative(rootDir, targetPath);
+
+    this.db
+      .prepare(
+        `INSERT INTO submission_attachments
+          (id, submission_id, project_id, filename, storage_path, mime_type, size_bytes, sha256, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        submissionId,
+        projectId,
+        safeName,
+        relativePath,
+        resolvedMime,
+        payload.buffer.byteLength,
+        sha256,
+        now,
+      );
+
+    this.db
+      .prepare('UPDATE submissions SET updated_at = ? WHERE id = ?')
+      .run(now, submissionId);
+
+    recordEvent(this.db, {
+      project_id: projectId,
+      actor_role: actor.role,
+      actor_name: actor.display_name ?? actor.name,
+      actor_user_id: actor.user_id,
+      event_type: 'submission_attachment_uploaded',
+      payload: {
+        submission_id: submissionId,
+        attachment_id: id,
+        filename: safeName,
+        size_bytes: payload.buffer.byteLength,
+        sha256,
+      },
+      created_at: now,
+    });
+
+    const attRow = this.db
+      .prepare('SELECT * FROM submission_attachments WHERE id = ?')
+      .get(id) as Row;
+    return toSubmissionAttachmentDTO(attRow);
+  }
+
+  deleteSubmissionAttachment(
+    submissionId: string,
+    attachmentId: string,
+    actor: AuthActor,
+  ): { deleted: true; id: string } {
+    assertRole(actor, ['admin', 'member', 'orchestrator']);
+    const subRow = this.requireSubmissionRow(submissionId);
+    const projectId = String(subRow.project_id);
+    assertProjectAccess(actor, projectId);
+
+    if (actor.role !== 'admin' && !this.isSubmissionOwner(subRow, actor)) {
+      throw new HttpError(403, 'FORBIDDEN', 'Only the submission owner or admin can remove attachments');
+    }
+    if (String(subRow.status) !== 'pending_review') {
+      throw new HttpError(
+        409,
+        'SUBMISSION_NOT_EDITABLE',
+        `Cannot remove attachments in status "${String(subRow.status)}"`,
+      );
+    }
+
+    const attRow = this.db
+      .prepare('SELECT * FROM submission_attachments WHERE id = ? AND submission_id = ?')
+      .get(attachmentId, submissionId) as Row | undefined;
+    if (!attRow) {
+      throw new HttpError(404, 'ATTACHMENT_NOT_FOUND', `Attachment "${attachmentId}" not found`);
+    }
+
+    this.db.prepare('DELETE FROM submission_attachments WHERE id = ?').run(attachmentId);
+
+    const rootDir = path.resolve(this.artifactsDir);
+    const absPath = path.resolve(rootDir, String(attRow.storage_path));
+    if (absPath.startsWith(`${rootDir}${path.sep}`)) {
+      try {
+        fs.unlinkSync(absPath);
+      } catch {
+        // best-effort file cleanup
+      }
+    }
+
+    return { deleted: true, id: attachmentId };
+  }
+
+  readSubmissionAttachmentBuffer(
+    attachmentId: string,
+    actor: AuthActor,
+  ): { meta: SubmissionAttachmentDTO; buffer: Buffer } {
+    assertRole(
+      actor,
+      ['admin', 'member', 'orchestrator'],
+      'Worker role is not permitted to download submission attachments',
+    );
+    const row = this.db
+      .prepare('SELECT * FROM submission_attachments WHERE id = ?')
+      .get(attachmentId) as Row | undefined;
+    if (!row) {
+      throw new HttpError(404, 'ATTACHMENT_NOT_FOUND', `Attachment "${attachmentId}" not found`);
+    }
+    const meta = toSubmissionAttachmentDTO(row);
+    assertProjectAccess(actor, meta.project_id);
+
+    const rootDir = path.resolve(this.artifactsDir);
+    const absPath = path.resolve(rootDir, String(row.storage_path));
+    if (!absPath.startsWith(`${rootDir}${path.sep}`)) {
+      throw new HttpError(400, 'INVALID_PATH', 'Stored attachment path is invalid');
+    }
+    if (!fs.existsSync(absPath)) {
+      throw new HttpError(404, 'ATTACHMENT_FILE_MISSING', 'Attachment file missing on disk');
+    }
+    const buffer = fs.readFileSync(absPath);
+    return { meta, buffer };
   }
 }
 
