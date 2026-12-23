@@ -7,10 +7,19 @@ import type {
   CreateProjectInput,
   CreateSubmissionInput,
   CreateTaskInput,
+  CreateTestCaseInput,
+  CreateTestRunInput,
+  CreateTestStageInput,
+  CreateTestSuiteInput,
   CreateTokenInput,
   CreateUserInput,
+  ImportTestSuiteInput,
+  ImportTestSuitesInput,
+  LinkTestExecutionTaskInput,
   ProjectDTO,
   ProjectSnapshot,
+  RecoverStaleTestExecutionInput,
+  RerunTestRunInput,
   ResetUserPasswordInput,
   ReviewSubmissionInput,
   SubmissionAttachmentDTO,
@@ -19,9 +28,19 @@ import type {
   TaskDTO,
   TaskDetailResponse,
   TaskFeedbackInput,
+  TestCaseDTO,
+  TestExecutionDTO,
+  TestRunDTO,
+  TestRunLineageResponse,
+  TestRunStatusResponse,
+  TestStageDTO,
+  TestSuiteDTO,
   UpdateProjectInput,
   UpdateSubmissionInput,
   UpdateTaskInput,
+  UpdateTestCaseInput,
+  UpdateTestStageInput,
+  UpdateTestSuiteInput,
   UpdateUserInput,
   UpsertContextBlockInput,
   UserDTO,
@@ -402,5 +421,178 @@ export const api = {
           method: 'DELETE',
         },
       ),
+  },
+
+  testHub: {
+    suites: {
+      list: (projectId: string) =>
+        request<{ suites: TestSuiteDTO[] }>(
+          `/api/projects/${encodeURIComponent(projectId)}/test-suites`,
+        ),
+      get: (suiteId: string) =>
+        request<TestSuiteDTO>(`/api/test-suites/${encodeURIComponent(suiteId)}`),
+      create: (projectId: string, input: CreateTestSuiteInput) =>
+        request<TestSuiteDTO>(`/api/projects/${encodeURIComponent(projectId)}/test-suites`, {
+          method: 'POST',
+          body: input,
+        }),
+      update: (suiteId: string, input: UpdateTestSuiteInput) =>
+        request<TestSuiteDTO>(`/api/test-suites/${encodeURIComponent(suiteId)}`, {
+          method: 'PATCH',
+          body: input,
+        }),
+      delete: (suiteId: string) =>
+        request<{ deleted: true; id: string }>(
+          `/api/test-suites/${encodeURIComponent(suiteId)}`,
+          { method: 'DELETE' },
+        ),
+      import: (projectId: string, input: ImportTestSuitesInput) =>
+        request<{
+          project_id: string;
+          prune: boolean;
+          suites: Array<{
+            suite_id: string;
+            suite_key: string;
+            created: boolean;
+            stages: { created: number; updated: number; pruned: number };
+            cases: { created: number; updated: number; pruned: number };
+          }>;
+        }>(`/api/projects/${encodeURIComponent(projectId)}/test-suites/import`, {
+          method: 'POST',
+          body: input,
+        }),
+      exportProject: (projectId: string, suiteId?: string) =>
+        request<{
+          format: string;
+          exported_at: string;
+          project_id: string;
+          suites: ImportTestSuiteInput[];
+        }>(
+          `/api/projects/${encodeURIComponent(projectId)}/test-suites/export${buildQuery({
+            suite_id: suiteId,
+          })}`,
+        ),
+      exportOne: (suiteId: string) =>
+        request<{
+          format: string;
+          exported_at: string;
+          project_id: string;
+          suites: ImportTestSuiteInput[];
+        }>(`/api/test-suites/${encodeURIComponent(suiteId)}/export`),
+    },
+
+    stages: {
+      create: (suiteId: string, input: CreateTestStageInput) =>
+        request<TestStageDTO>(`/api/test-suites/${encodeURIComponent(suiteId)}/stages`, {
+          method: 'POST',
+          body: input,
+        }),
+      update: (stageId: string, input: UpdateTestStageInput) =>
+        request<TestStageDTO>(`/api/test-stages/${encodeURIComponent(stageId)}`, {
+          method: 'PATCH',
+          body: input,
+        }),
+      delete: (stageId: string) =>
+        request<{ deleted: true; id: string }>(
+          `/api/test-stages/${encodeURIComponent(stageId)}`,
+          { method: 'DELETE' },
+        ),
+    },
+
+    cases: {
+      create: (stageId: string, input: CreateTestCaseInput) =>
+        request<TestCaseDTO>(`/api/test-stages/${encodeURIComponent(stageId)}/cases`, {
+          method: 'POST',
+          body: input,
+        }),
+      update: (caseId: string, input: UpdateTestCaseInput) =>
+        request<TestCaseDTO>(`/api/test-cases/${encodeURIComponent(caseId)}`, {
+          method: 'PATCH',
+          body: input,
+        }),
+      delete: (caseId: string) =>
+        request<{ deleted: true; id: string }>(
+          `/api/test-cases/${encodeURIComponent(caseId)}`,
+          { method: 'DELETE' },
+        ),
+    },
+
+    runs: {
+      list: (
+        projectId: string,
+        filters?: { suite_id?: string; status?: string; limit?: number },
+      ) =>
+        request<{ runs: TestRunDTO[] }>(
+          `/api/projects/${encodeURIComponent(projectId)}/test-runs${buildQuery({
+            suite_id: filters?.suite_id,
+            status: filters?.status,
+            limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
+          })}`,
+        ),
+      create: (projectId: string, input: CreateTestRunInput) =>
+        request<TestRunStatusResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/test-runs`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+      status: (testTaskId: string) =>
+        request<TestRunStatusResponse>(
+          `/api/test-runs/${encodeURIComponent(testTaskId)}`,
+        ),
+      lineageByRun: (testTaskId: string) =>
+        request<TestRunLineageResponse>(
+          `/api/test-runs/${encodeURIComponent(testTaskId)}/lineage`,
+        ),
+      lineage: (
+        projectId: string,
+        query: { root_run_id?: string; version?: string; suite_id?: string },
+      ) =>
+        request<TestRunLineageResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/test-runs/lineage${buildQuery({
+            root_run_id: query.root_run_id,
+            version: query.version,
+            suite_id: query.suite_id,
+          })}`,
+        ),
+      rerun: (testTaskId: string, input: RerunTestRunInput) =>
+        request<TestRunStatusResponse>(
+          `/api/test-runs/${encodeURIComponent(testTaskId)}/rerun`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+      recoverStale: (testTaskId: string, input: RecoverStaleTestExecutionInput) =>
+        request<{ recovered: TestExecutionDTO[]; run: TestRunDTO | null }>(
+          `/api/test-runs/${encodeURIComponent(testTaskId)}/recover-stale`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+    },
+
+    executions: {
+      linkTask: (executionId: string, input: LinkTestExecutionTaskInput) =>
+        request<{
+          execution: TestExecutionDTO;
+          task_key: string;
+          linked_task_keys: string[];
+          already_linked: boolean;
+        }>(`/api/test-executions/${encodeURIComponent(executionId)}/link-task`, {
+          method: 'POST',
+          body: input,
+        }),
+      recover: (executionId: string, input: RecoverStaleTestExecutionInput) =>
+        request<{ recovered: TestExecutionDTO[]; run: TestRunDTO | null }>(
+          `/api/test-executions/${encodeURIComponent(executionId)}/recover`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+    },
   },
 };

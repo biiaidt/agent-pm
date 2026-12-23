@@ -61,6 +61,7 @@ interface TaskDetailPanelProps {
   onClose: () => void;
   onSelectTask: (key: string) => void;
   onSelectSubmission?: (submissionId: string) => void;
+  onSelectTestExecution?: (testTaskId: string, executionId: string) => void;
   onTaskChanged: () => void;
 }
 
@@ -73,6 +74,7 @@ export function TaskDetailPanel({
   onClose,
   onSelectTask,
   onSelectSubmission,
+  onSelectTestExecution,
   onTaskChanged,
 }: TaskDetailPanelProps) {
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
@@ -531,6 +533,25 @@ export function TaskDetailPanel({
                       来源问题 #{task.source_submission_id.slice(0, 8)}
                     </button>
                   )}
+
+                  {detail?.linked_test_executions &&
+                    detail.linked_test_executions.map((lte) => (
+                      <button
+                        key={lte.execution_id}
+                        type="button"
+                        data-testid={`task-linked-test-exec-${lte.test_task_id}-${lte.case_key}`}
+                        onClick={() =>
+                          onSelectTestExecution?.(lte.test_task_id, lte.execution_id)
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/14 hover:bg-violet-500/25 border border-violet-500/35 text-[11px] font-mono text-violet-200 cursor-pointer"
+                        title={`跳转至发版测试 ${lte.test_task_id} (Round ${lte.round}) · ${lte.case_key}`}
+                      >
+                        <FlaskConical className="w-3 h-3 text-violet-300 shrink-0" />
+                        <span>
+                          来源测试 {lte.test_task_id} · R{lte.round} · {lte.case_key}
+                        </span>
+                      </button>
+                    ))}
 
                   <span className="text-slate-500 font-mono text-[11px]">
                     重试 {task.retry_count}/{task.max_retries ?? project.max_retries}
