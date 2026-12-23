@@ -119,15 +119,15 @@ const ALLOWED_SUBMISSION_TEXT_MIMES = new Set([
 
 type Row = Record<string, unknown>;
 
-function nowIso(): string {
+export function nowIso(): string {
   return new Date().toISOString();
 }
 
-function addMinutes(baseIso: string, minutes: number): string {
+export function addMinutes(baseIso: string, minutes: number): string {
   return new Date(Date.parse(baseIso) + minutes * 60_000).toISOString();
 }
 
-function parseOrThrow<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
+export function parseOrThrow<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infer<T> {
   const result = schema.safeParse(input);
   if (!result.success) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid request payload', {
@@ -137,7 +137,7 @@ function parseOrThrow<T extends z.ZodTypeAny>(schema: T, input: unknown): z.infe
   return result.data;
 }
 
-function assertNoSecrets(payload: unknown, label = 'payload'): void {
+export function assertNoSecrets(payload: unknown, label = 'payload'): void {
   const hits = scanForSecrets(payload);
   if (hits.length > 0) {
     throw new HttpError(
@@ -449,14 +449,14 @@ function toTokenDTO(row: Row): ApiTokenDTO {
   };
 }
 
-function sanitizeFilename(raw: string): string {
+export function sanitizeFilename(raw: string): string {
   const base = path.posix.basename(raw.replace(/\\/g, '/'));
   const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '');
   if (!cleaned) return 'artifact.bin';
   return cleaned.slice(0, 120);
 }
 
-function recordEvent(
+export function recordEvent(
   db: Db,
   params: {
     project_id: string;
@@ -2629,11 +2629,11 @@ export class AgentPmService {
     const rawRows = filters.project_id
       ? (this.db
           .prepare(
-            `SELECT * FROM submissions WHERE project_id = ? ORDER BY created_at ${orderDir}, id ${orderDir}`,
+            `SELECT * FROM submissions WHERE project_id = ? ORDER BY created_at ${orderDir}, rowid ${orderDir}`,
           )
           .all(filters.project_id) as Row[])
       : (this.db
-          .prepare(`SELECT * FROM submissions ORDER BY created_at ${orderDir}, id ${orderDir}`)
+          .prepare(`SELECT * FROM submissions ORDER BY created_at ${orderDir}, rowid ${orderDir}`)
           .all() as Row[]);
 
     // Enforce project scope isolation across multi-project queries

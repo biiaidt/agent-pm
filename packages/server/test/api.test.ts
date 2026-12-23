@@ -1087,7 +1087,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 15 tools (12 core + 3 APM-2 submission tools)
+    // tools/list -> verify all 28 tools (12 core + 3 APM-2 submission tools + 13 APM-6 Test Hub tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1096,20 +1096,33 @@ describe('agent-pm server API & MCP', () => {
     });
     const names = (toolsList.result.tools as Array<{ name: string }>).map((t) => t.name).sort();
     assert.deepEqual(names, [
+      'claim_next_test_case',
       'claim_task',
       'create_task',
+      'create_test_run',
+      'delete_test_suite',
+      'export_test_suites',
       'get_project_context',
       'get_project_snapshot',
       'get_submission_detail',
       'get_task_detail',
+      'get_test_run_status',
+      'get_test_suite',
       'heartbeat_run',
+      'heartbeat_test_execution',
+      'import_test_suites',
       'list_projects',
       'list_submissions',
+      'list_test_runs',
+      'list_test_suites',
       'recover_stale_run',
+      'recover_stale_test_execution',
+      'report_test_result',
       'review_submission',
       'submit_audit_verdict',
       'submit_run_report',
       'update_task',
+      'upload_test_artifact',
       'upsert_project_context',
     ]);
 

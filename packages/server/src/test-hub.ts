@@ -1,0 +1,2274 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  ClaimTestCaseSchema,
+  CreateTestCaseSchema,
+  CreateTestRunSchema,
+  CreateTestStageSchema,
+  CreateTestSuiteSchema,
+  HeartbeatTestExecutionSchema,
+  ImportTestSuitesSchema,
+  RecoverStaleTestExecutionSchema,
+  ReportTestResultSchema,
+  UpdateTestCaseSchema,
+  UpdateTestStageSchema,
+  UpdateTestSuiteSchema,
+  type ActorRole,
+  type ClaimTestCaseResponse,
+  type ImportTestSuiteInput,
+  type TestArtifactDTO,
+  type TestArtifactKind,
+  type TestBuildArtifact,
+  type TestCaseDTO,
+  type TestCaseOutcome,
+  type TestCaseSnapshot,
+  type TestExecutionDTO,
+  type TestExecutionStatus,
+  type TestFailurePolicy,
+  type TestRerunMode,
+  type TestRunBlockedDetail,
+  type TestRunDTO,
+  type TestRunStatus,
+  type TestRunStatusResponse,
+  type TestStageDTO,
+  type TestStageMode,
+  type TestStageProgress,
+  type TestStageStatus,
+  type TestSuiteDTO,
+} from '@agent-pm/shared';
+import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
+import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
+import { HttpError } from './errors.js';
+import {
+  MAX_ARTIFACT_BYTES,
+  addMinutes,
+  assertNoSecrets,
+  nowIso,
+  parseOrThrow,
+  recordEvent,
+  sanitizeFilename,
+} from './service.js';
+
+type Row = Record<string, unknown>;
+
+// --- Role matrix (least privilege) ---
+/** Template (suite/stage/case) mutation + import. */
+const TEMPLATE_WRITE_ROLES: readonly ActorRole[] = ['admin', 'orchestrator'];
+/** Template read + export (workers are intentionally excluded). */
+const TEMPLATE_READ_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'member'];
+/** Create test runs. */
+const RUN_CREATE_ROLES: readonly ActorRole[] = ['admin', 'orchestrator'];
+/** List runs of a project. */
+const RUN_LIST_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'member'];
+/** Read the status of a single run (workers may observe the runs they test). */
+const RUN_STATUS_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'member', 'worker'];
+/** Claim / heartbeat / report / upload evidence. */
+const AGENT_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'worker'];
+/** Explicit stale-lease recovery. */
+const RECOVER_ROLES: readonly ActorRole[] = ['admin', 'orchestrator'];
+
+/** After this many lease expiries an execution is recorded as failed instead of requeued. */
+export const MAX_TEST_EXECUTION_ATTEMPTS = 3;
+
+const TERMINAL_RUN_STATUSES: ReadonlySet<TestRunStatus> = new Set([
+  'blocked',
+  'passed',
+  'passed_with_warnings',
+]);
+
+const ALLOWED_TEST_ARTIFACT_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+const ALLOWED_TEST_ARTIFACT_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv']);
+const ALLOWED_TEST_ARTIFACT_TEXT_EXTS = new Set([
+  '.log',
+  '.txt',
+  '.md',
+  '.json',
+  '.csv',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.har',
+  '.crash',
+  '.ips',
+  '.trace',
+  '.html',
+]);
+const EXT_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.json': 'application/json',
+  '.md': 'text/markdown',
+  '.csv': 'text/csv',
+  '.xml': 'application/xml',
+  '.yaml': 'application/x-yaml',
+  '.yml': 'application/x-yaml',
+  '.html': 'text/plain',
+};
+
+// --- Small helpers ---
+
+function emptyCounts(): Record<TestExecutionStatus, number> {
+  return { pending: 0, running: 0, passed: 0, warning: 0, failed: 0, skipped: 0 };
+}
+
+function isNonTerminalExec(status: string): boolean {
+  return status === 'pending' || status === 'running';
+}
+
+function isSuccessExec(status: string): boolean {
+  return status === 'passed' || status === 'warning';
+}
+
+function defaultFailurePolicy(mode: TestStageMode): TestFailurePolicy {
+  return mode === 'serial' ? 'block_immediately' : 'finish_stage_then_block';
+}
+
+function resolveFailurePolicy(
+  mode: TestStageMode,
+  policy: TestFailurePolicy | undefined,
+  stageKey: string,
+): TestFailurePolicy {
+  const resolved = policy ?? defaultFailurePolicy(mode);
+  if (mode === 'serial' && resolved !== 'block_immediately') {
+    throw new HttpError(
+      400,
+      'INVALID_FAILURE_POLICY',
+      `Serial stage "${stageKey}" only supports failure_policy "block_immediately" (got "${resolved}")`,
+    );
+  }
+  if (mode === 'parallel' && resolved === 'block_immediately') {
+    throw new HttpError(
+      400,
+      'INVALID_FAILURE_POLICY',
+      `Parallel stage "${stageKey}" supports failure_policy "finish_stage_then_block" (default) or "fail_fast"`,
+    );
+  }
+  return resolved;
+}
+
+function sortStages<T extends { stage_order: number; stage_key: string }>(stages: T[]): T[] {
+  return [...stages].sort(
+    (a, b) => a.stage_order - b.stage_order || a.stage_key.localeCompare(b.stage_key),
+  );
+}
+
+function sortCases<T extends { case_order: number; case_key: string }>(cases: T[]): T[] {
+  return [...cases].sort(
+    (a, b) => a.case_order - b.case_order || a.case_key.localeCompare(b.case_key),
+  );
+}
+
+// --- DTO mappers ---
+
+function toSuiteDTO(row: Row): TestSuiteDTO {
+  return {
+    id: String(row.id),
+    project_id: String(row.project_id),
+    suite_key: String(row.suite_key),
+    name: String(row.name),
+    description: String(row.description ?? ''),
+    default_rerun_mode: String(row.default_rerun_mode) as TestRerunMode,
+    enabled: intToBool(row.enabled),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    ...(row.stage_count !== undefined ? { stage_count: Number(row.stage_count) } : {}),
+    ...(row.case_count !== undefined ? { case_count: Number(row.case_count) } : {}),
+  };
+}
+
+function toStageDTO(row: Row): TestStageDTO {
+  return {
+    id: String(row.id),
+    suite_id: String(row.suite_id),
+    project_id: String(row.project_id),
+    stage_key: String(row.stage_key),
+    name: String(row.name),
+    stage_order: Number(row.stage_order),
+    mode: String(row.mode) as TestStageMode,
+    failure_policy: String(row.failure_policy) as TestFailurePolicy,
+    enabled: intToBool(row.enabled),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function toCaseDTO(row: Row): TestCaseDTO {
+  return {
+    id: String(row.id),
+    stage_id: String(row.stage_id),
+    suite_id: String(row.suite_id),
+    project_id: String(row.project_id),
+    case_key: String(row.case_key),
+    title: String(row.title),
+    feature_tags: parseJson<string[]>(row.feature_tags_json, []),
+    priority: Number(row.priority),
+    enabled: intToBool(row.enabled),
+    case_order: Number(row.case_order),
+    depends_on: parseJson<string[]>(row.depends_on_json, []),
+    required_capabilities: parseJson<string[]>(row.required_capabilities_json, []),
+    instructions: String(row.instructions ?? ''),
+    expected_criteria: parseJson(row.expected_criteria_json, {}),
+    lease_minutes: row.lease_minutes === null || row.lease_minutes === undefined ? null : Number(row.lease_minutes),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+  };
+}
+
+function toTestRunDTO(row: Row): TestRunDTO {
+  return {
+    id: String(row.id),
+    test_task_id: String(row.test_task_id),
+    project_id: String(row.project_id),
+    suite_id: String(row.suite_id),
+    suite_key: String(row.suite_key),
+    suite_name: String(row.suite_name),
+    seq: Number(row.seq),
+    round: Number(row.round),
+    parent_run_id: row.parent_run_id === null ? null : String(row.parent_run_id),
+    parent_test_task_id:
+      row.parent_test_task_id === null || row.parent_test_task_id === undefined
+        ? null
+        : String(row.parent_test_task_id),
+    rerun_mode: String(row.rerun_mode) as TestRerunMode,
+    status: String(row.status) as TestRunStatus,
+    artifact: parseJson<TestBuildArtifact>(row.artifact_json, { version: '', commits: [] }),
+    note: row.note === null ? null : String(row.note),
+    blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
+    blocked_detail: parseJson<TestRunBlockedDetail | null>(row.blocked_detail_json, null),
+    created_by_role: String(row.created_by_role),
+    created_by_name: String(row.created_by_name),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    started_at: row.started_at === null ? null : String(row.started_at),
+    completed_at: row.completed_at === null ? null : String(row.completed_at),
+  };
+}
+
+function toExecutionDTO(row: Row, testTaskId: string, nowMs: number): TestExecutionDTO {
+  const status = String(row.status) as TestExecutionStatus;
+  const lease = row.lease_expires_at === null || row.lease_expires_at === undefined
+    ? null
+    : String(row.lease_expires_at);
+  const leaseMs = lease ? Date.parse(lease) : Number.NaN;
+  const running = status === 'running';
+  return {
+    id: String(row.id),
+    run_id: String(row.run_id),
+    test_task_id: testTaskId,
+    project_id: String(row.project_id),
+    stage_key: String(row.stage_key),
+    stage_order: Number(row.stage_order),
+    case_key: String(row.case_key),
+    case_order: Number(row.case_order),
+    title: String(row.title),
+    snapshot: parseJson<TestCaseSnapshot>(row.snapshot_json, {
+      case_key: String(row.case_key),
+      title: String(row.title),
+      feature_tags: [],
+      priority: 2,
+      depends_on: [],
+      required_capabilities: [],
+      instructions: '',
+      expected_criteria: {},
+      lease_minutes: null,
+    }),
+    status,
+    inherited: intToBool(row.inherited),
+    inherited_from_execution_id:
+      row.inherited_from_execution_id === null ? null : String(row.inherited_from_execution_id),
+    attempt: Number(row.attempt),
+    agent_name: row.agent_name === null ? null : String(row.agent_name),
+    host: row.host === null ? null : String(row.host),
+    phase_note: row.phase_note === null ? null : String(row.phase_note),
+    lease_minutes: Number(row.lease_minutes),
+    lease_expires_at: lease,
+    last_heartbeat_at: row.last_heartbeat_at === null ? null : String(row.last_heartbeat_at),
+    claimed_at: row.claimed_at === null ? null : String(row.claimed_at),
+    finished_at: row.finished_at === null ? null : String(row.finished_at),
+    result: row.result === null ? null : (String(row.result) as TestCaseOutcome),
+    summary: row.summary === null ? null : String(row.summary),
+    error_detail: row.error_detail === null ? null : String(row.error_detail),
+    metrics: parseJson<Record<string, unknown> | null>(row.metrics_json, null),
+    artifact_ids: parseJson<string[]>(row.artifact_ids_json, []),
+    skip_reason: row.skip_reason === null ? null : String(row.skip_reason),
+    is_stale: running && lease !== null && leaseMs < nowMs,
+    lease_remaining_seconds:
+      running && lease !== null ? Math.max(0, Math.floor((leaseMs - nowMs) / 1000)) : null,
+  };
+}
+
+function toTestArtifactDTO(row: Row): TestArtifactDTO {
+  return {
+    id: String(row.id),
+    run_id: String(row.run_id),
+    execution_id: row.execution_id === null ? null : String(row.execution_id),
+    project_id: String(row.project_id),
+    kind: String(row.kind) as TestArtifactKind,
+    filename: String(row.filename),
+    mime_type: String(row.mime_type),
+    size_bytes: Number(row.size_bytes),
+    sha256: String(row.sha256),
+    download_url: `/api/test-artifacts/${String(row.id)}`,
+    created_at: String(row.created_at),
+  };
+}
+
+// --- Dependency graph validation (shared by CRUD, import and snapshot freeze) ---
+
+interface GraphCase {
+  case_key: string;
+  case_order: number;
+  depends_on: string[];
+}
+interface GraphStage {
+  stage_key: string;
+  stage_order: number;
+  mode: TestStageMode;
+  cases: GraphCase[];
+}
+
+/**
+ * Validates `depends_on` across a suite:
+ * - dependencies must point to the same or an earlier stage (never forward);
+ * - inside a serial stage a dependency must point to an earlier case (serial order);
+ * - no self-dependency and no cycles inside a parallel stage.
+ *
+ * `knownKeys`: keys that exist in the template. Dependencies to keys outside the
+ * graph but inside `knownKeys` (e.g. disabled cases) are dropped (reported in
+ * `dropped`); dependencies to unknown keys are errors when `strictMissing`.
+ */
+function validateGraph(
+  stagesIn: GraphStage[],
+  options: { strictMissing: boolean; knownKeys?: Set<string> },
+): {
+  errors: string[];
+  dropped: Array<{ case_key: string; depends_on: string }>;
+  resolved: Map<string, string[]>;
+} {
+  const stages = sortStages(stagesIn).map((s) => ({ ...s, cases: sortCases(s.cases) }));
+  const pos = new Map<string, { stageIdx: number; caseIdx: number; mode: TestStageMode }>();
+  stages.forEach((s, stageIdx) =>
+    s.cases.forEach((c, caseIdx) => pos.set(c.case_key, { stageIdx, caseIdx, mode: s.mode })),
+  );
+  const errors: string[] = [];
+  const dropped: Array<{ case_key: string; depends_on: string }> = [];
+  const resolved = new Map<string, string[]>();
+
+  for (const [stageIdx, s] of stages.entries()) {
+    for (const [caseIdx, c] of s.cases.entries()) {
+      const deps: string[] = [];
+      for (const dep of Array.from(new Set(c.depends_on))) {
+        if (dep === c.case_key) {
+          errors.push(`case "${c.case_key}" cannot depend on itself`);
+          continue;
+        }
+        const target = pos.get(dep);
+        if (!target) {
+          if (options.strictMissing && !(options.knownKeys?.has(dep) ?? false)) {
+            errors.push(`case "${c.case_key}" depends on unknown case "${dep}"`);
+          } else {
+            dropped.push({ case_key: c.case_key, depends_on: dep });
+          }
+          continue;
+        }
+        if (target.stageIdx > stageIdx) {
+          errors.push(
+            `case "${c.case_key}" (stage "${s.stage_key}") cannot depend on "${dep}" from a later stage`,
+          );
+          continue;
+        }
+        if (target.stageIdx === stageIdx && s.mode === 'serial' && target.caseIdx >= caseIdx) {
+          errors.push(
+            `serial case "${c.case_key}" can only depend on earlier cases of its stage (not "${dep}")`,
+          );
+          continue;
+        }
+        deps.push(dep);
+      }
+      resolved.set(c.case_key, deps);
+    }
+
+    // Cycle detection among same-stage dependencies of parallel stages.
+    if (s.mode === 'parallel') {
+      const inStage = new Set(s.cases.map((c) => c.case_key));
+      const color = new Map<string, number>();
+      const visit = (key: string, trail: string[]): void => {
+        color.set(key, 1);
+        for (const dep of resolved.get(key) ?? []) {
+          if (!inStage.has(dep)) continue;
+          const st = color.get(dep) ?? 0;
+          if (st === 1) {
+            errors.push(`dependency cycle detected: ${[...trail, key, dep].join(' -> ')}`);
+          } else if (st === 0) {
+            visit(dep, [...trail, key]);
+          }
+        }
+        color.set(key, 2);
+      };
+      for (const c of s.cases) {
+        if ((color.get(c.case_key) ?? 0) === 0) visit(c.case_key, []);
+      }
+    }
+  }
+  return { errors: Array.from(new Set(errors)), dropped, resolved };
+}
+
+interface StageBundle {
+  stage: Row;
+  stage_key: string;
+  stage_order: number;
+  mode: TestStageMode;
+  failure_policy: TestFailurePolicy;
+  inherited: boolean;
+  execs: Row[];
+}
+
+export class TestHubService {
+  constructor(
+    public readonly db: Db,
+    public readonly artifactsDir: string,
+  ) {}
+
+  // =================================================================
+  // Lookups
+  // =================================================================
+
+  private requireProjectRow(projectId: string): Row {
+    const row = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId) as Row | undefined;
+    if (!row) throw new HttpError(404, 'PROJECT_NOT_FOUND', `Project "${projectId}" not found`);
+    return row;
+  }
+
+  private requireSuiteRow(suiteIdOrKey: string, projectId?: string): Row {
+    let row = this.db.prepare('SELECT * FROM test_suites WHERE id = ?').get(suiteIdOrKey) as Row | undefined;
+    if (!row && projectId) {
+      row = this.db
+        .prepare('SELECT * FROM test_suites WHERE project_id = ? AND suite_key = ?')
+        .get(projectId, suiteIdOrKey) as Row | undefined;
+    }
+    if (!row || (projectId && String(row.project_id) !== projectId)) {
+      throw new HttpError(404, 'TEST_SUITE_NOT_FOUND', `Test suite "${suiteIdOrKey}" not found`);
+    }
+    return row;
+  }
+
+  private requireStageRow(stageId: string): Row {
+    const row = this.db.prepare('SELECT * FROM test_stages WHERE id = ?').get(stageId) as Row | undefined;
+    if (!row) throw new HttpError(404, 'TEST_STAGE_NOT_FOUND', `Test stage "${stageId}" not found`);
+    return row;
+  }
+
+  private requireCaseRow(caseId: string): Row {
+    const row = this.db.prepare('SELECT * FROM test_cases WHERE id = ?').get(caseId) as Row | undefined;
+    if (!row) throw new HttpError(404, 'TEST_CASE_NOT_FOUND', `Test case "${caseId}" not found`);
+    return row;
+  }
+
+  private findRunRow(idOrTestTaskId: string): Row | undefined {
+    return this.db
+      .prepare(
+        `SELECT r.*, p.test_task_id AS parent_test_task_id
+         FROM test_runs r LEFT JOIN test_runs p ON p.id = r.parent_run_id
+         WHERE r.id = ? OR UPPER(r.test_task_id) = UPPER(?)`,
+      )
+      .get(idOrTestTaskId, idOrTestTaskId) as Row | undefined;
+  }
+
+  private requireRunRow(idOrTestTaskId: string): Row {
+    const row = this.findRunRow(idOrTestTaskId);
+    if (!row) throw new HttpError(404, 'TEST_RUN_NOT_FOUND', `Test run "${idOrTestTaskId}" not found`);
+    return row;
+  }
+
+  private requireExecutionRow(executionId: string): Row {
+    const row = this.db.prepare('SELECT * FROM test_executions WHERE id = ?').get(executionId) as
+      | Row
+      | undefined;
+    if (!row) {
+      throw new HttpError(404, 'TEST_EXECUTION_NOT_FOUND', `Test execution "${executionId}" not found`);
+    }
+    return row;
+  }
+
+  private loadStageBundles(runId: string): StageBundle[] {
+    const stageRows = this.db
+      .prepare('SELECT * FROM test_run_stages WHERE run_id = ? ORDER BY stage_order ASC, stage_key ASC')
+      .all(runId) as Row[];
+    const execRows = this.db
+      .prepare(
+        'SELECT * FROM test_executions WHERE run_id = ? ORDER BY stage_order ASC, case_order ASC, case_key ASC',
+      )
+      .all(runId) as Row[];
+    return stageRows.map((s) => ({
+      stage: s,
+      stage_key: String(s.stage_key),
+      stage_order: Number(s.stage_order),
+      mode: String(s.mode) as TestStageMode,
+      failure_policy: String(s.failure_policy) as TestFailurePolicy,
+      inherited: intToBool(s.inherited),
+      execs: execRows.filter((e) => String(e.stage_key) === String(s.stage_key)),
+    }));
+  }
+
+  private actorEvent(actor: AuthActor | null): { actor_role: string; actor_name: string; actor_user_id: string | null } {
+    if (!actor) return { actor_role: 'system', actor_name: 'test-lease-sweeper', actor_user_id: null };
+    return {
+      actor_role: actor.role,
+      actor_name: actor.display_name ?? actor.name,
+      actor_user_id: actor.user_id,
+    };
+  }
+
+  // =================================================================
+  // Templates: suites / stages / cases
+  // =================================================================
+
+  private loadSuiteGraph(suiteId: string): { stages: GraphStage[]; allKeys: Set<string> } {
+    const stages = this.db.prepare('SELECT * FROM test_stages WHERE suite_id = ?').all(suiteId) as Row[];
+    const cases = this.db.prepare('SELECT * FROM test_cases WHERE suite_id = ?').all(suiteId) as Row[];
+    return {
+      stages: stages.map((s) => ({
+        stage_key: String(s.stage_key),
+        stage_order: Number(s.stage_order),
+        mode: String(s.mode) as TestStageMode,
+        cases: cases
+          .filter((c) => String(c.stage_id) === String(s.id))
+          .map((c) => ({
+            case_key: String(c.case_key),
+            case_order: Number(c.case_order),
+            depends_on: parseJson<string[]>(c.depends_on_json, []),
+          })),
+      })),
+      allKeys: new Set(cases.map((c) => String(c.case_key))),
+    };
+  }
+
+  private assertSuiteGraphValid(suiteId: string, strictMissing: boolean): void {
+    const { stages, allKeys } = this.loadSuiteGraph(suiteId);
+    const { errors } = validateGraph(stages, { strictMissing, knownKeys: allKeys });
+    if (errors.length > 0) {
+      throw new HttpError(400, 'INVALID_DEPENDENCY', 'Test case dependency graph is invalid', { errors });
+    }
+  }
+
+  private touchSuite(suiteId: string, now: string): void {
+    this.db.prepare('UPDATE test_suites SET updated_at = ? WHERE id = ?').run(now, suiteId);
+  }
+
+  listSuites(projectId: string, actor: AuthActor): TestSuiteDTO[] {
+    assertRole(actor, TEMPLATE_READ_ROLES, 'Worker role cannot read test suite templates');
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    const rows = this.db
+      .prepare(
+        `SELECT s.*,
+           (SELECT COUNT(*) FROM test_stages st WHERE st.suite_id = s.id) AS stage_count,
+           (SELECT COUNT(*) FROM test_cases tc WHERE tc.suite_id = s.id) AS case_count
+         FROM test_suites s WHERE s.project_id = ? ORDER BY s.suite_key ASC`,
+      )
+      .all(projectId) as Row[];
+    return rows.map(toSuiteDTO);
+  }
+
+  private buildSuiteDetail(suiteRow: Row): TestSuiteDTO {
+    const suite = toSuiteDTO(suiteRow);
+    const stageRows = this.db.prepare('SELECT * FROM test_stages WHERE suite_id = ?').all(suite.id) as Row[];
+    const caseRows = this.db.prepare('SELECT * FROM test_cases WHERE suite_id = ?').all(suite.id) as Row[];
+    const cases = caseRows.map(toCaseDTO);
+    const stages = sortStages(stageRows.map(toStageDTO)).map((st) => ({
+      ...st,
+      cases: sortCases(cases.filter((c) => c.stage_id === st.id)),
+    }));
+    return { ...suite, stage_count: stages.length, case_count: cases.length, stages };
+  }
+
+  getSuite(suiteId: string, actor: AuthActor): TestSuiteDTO {
+    assertRole(actor, TEMPLATE_READ_ROLES, 'Worker role cannot read test suite templates');
+    const row = this.requireSuiteRow(suiteId);
+    assertProjectAccess(actor, String(row.project_id));
+    return this.buildSuiteDetail(row);
+  }
+
+  createSuite(projectId: string, input: unknown, actor: AuthActor): TestSuiteDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    assertProjectAccess(actor, projectId);
+    const data = parseOrThrow(CreateTestSuiteSchema, input);
+    assertNoSecrets(data, 'test suite');
+    const now = nowIso();
+    const id = crypto.randomUUID();
+    withImmediateTransaction(this.db, () => {
+      this.requireProjectRow(projectId);
+      const exists = this.db
+        .prepare('SELECT id FROM test_suites WHERE project_id = ? AND suite_key = ?')
+        .get(projectId, data.suite_key);
+      if (exists) {
+        throw new HttpError(409, 'TEST_SUITE_EXISTS', `Suite "${data.suite_key}" already exists in project`);
+      }
+      this.db
+        .prepare(
+          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, projectId, data.suite_key, data.name, data.description, data.default_rerun_mode, boolToInt(data.enabled), now, now);
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_suite_created',
+        payload: { suite_id: id, suite_key: data.suite_key },
+        created_at: now,
+      });
+    });
+    return this.buildSuiteDetail(this.requireSuiteRow(id));
+  }
+
+  updateSuite(suiteId: string, input: unknown, actor: AuthActor): TestSuiteDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const data = parseOrThrow(UpdateTestSuiteSchema, input);
+    assertNoSecrets(data, 'test suite');
+    const row = this.requireSuiteRow(suiteId);
+    assertProjectAccess(actor, String(row.project_id));
+    const now = nowIso();
+    this.db
+      .prepare(
+        `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(
+        data.name ?? String(row.name),
+        data.description ?? String(row.description),
+        data.default_rerun_mode ?? String(row.default_rerun_mode),
+        data.enabled === undefined ? Number(row.enabled) : boolToInt(data.enabled),
+        now,
+        String(row.id),
+      );
+    return this.buildSuiteDetail(this.requireSuiteRow(String(row.id)));
+  }
+
+  deleteSuite(suiteId: string, actor: AuthActor): { deleted: true; id: string } {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const row = this.requireSuiteRow(suiteId);
+    const projectId = String(row.project_id);
+    assertProjectAccess(actor, projectId);
+    withImmediateTransaction(this.db, () => {
+      this.db.prepare('DELETE FROM test_suites WHERE id = ?').run(String(row.id));
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_suite_deleted',
+        payload: { suite_id: String(row.id), suite_key: String(row.suite_key) },
+      });
+    });
+    return { deleted: true, id: String(row.id) };
+  }
+
+  createStage(suiteId: string, input: unknown, actor: AuthActor): TestStageDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const data = parseOrThrow(CreateTestStageSchema, input);
+    assertNoSecrets(data, 'test stage');
+    const suite = this.requireSuiteRow(suiteId);
+    assertProjectAccess(actor, String(suite.project_id));
+    const policy = resolveFailurePolicy(data.mode, data.failure_policy, data.stage_key);
+    const now = nowIso();
+    const id = crypto.randomUUID();
+    withImmediateTransaction(this.db, () => {
+      const exists = this.db
+        .prepare('SELECT id FROM test_stages WHERE suite_id = ? AND stage_key = ?')
+        .get(String(suite.id), data.stage_key);
+      if (exists) throw new HttpError(409, 'TEST_STAGE_EXISTS', `Stage "${data.stage_key}" already exists in suite`);
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(stage_order), 0) AS m FROM test_stages WHERE suite_id = ?')
+        .get(String(suite.id)) as { m: number };
+      const order = data.stage_order ?? Number(maxRow.m) + 10;
+      this.db
+        .prepare(
+          `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, String(suite.id), String(suite.project_id), data.stage_key, data.name, order, data.mode, policy, boolToInt(data.enabled), now, now);
+      this.assertSuiteGraphValid(String(suite.id), false);
+      this.touchSuite(String(suite.id), now);
+    });
+    return toStageDTO(this.requireStageRow(id));
+  }
+
+  updateStage(stageId: string, input: unknown, actor: AuthActor): TestStageDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const data = parseOrThrow(UpdateTestStageSchema, input);
+    assertNoSecrets(data, 'test stage');
+    const row = this.requireStageRow(stageId);
+    assertProjectAccess(actor, String(row.project_id));
+    const mode = (data.mode ?? String(row.mode)) as TestStageMode;
+    const modeChanged = data.mode !== undefined && data.mode !== String(row.mode);
+    const policy = resolveFailurePolicy(
+      mode,
+      data.failure_policy ?? (modeChanged ? undefined : (String(row.failure_policy) as TestFailurePolicy)),
+      String(row.stage_key),
+    );
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(
+          data.name ?? String(row.name),
+          data.stage_order ?? Number(row.stage_order),
+          mode,
+          policy,
+          data.enabled === undefined ? Number(row.enabled) : boolToInt(data.enabled),
+          now,
+          stageId,
+        );
+      this.assertSuiteGraphValid(String(row.suite_id), false);
+      this.touchSuite(String(row.suite_id), now);
+    });
+    return toStageDTO(this.requireStageRow(stageId));
+  }
+
+  deleteStage(stageId: string, actor: AuthActor): { deleted: true; id: string } {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const row = this.requireStageRow(stageId);
+    assertProjectAccess(actor, String(row.project_id));
+    this.db.prepare('DELETE FROM test_stages WHERE id = ?').run(stageId);
+    this.touchSuite(String(row.suite_id), nowIso());
+    return { deleted: true, id: stageId };
+  }
+
+  createCase(stageId: string, input: unknown, actor: AuthActor): TestCaseDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const data = parseOrThrow(CreateTestCaseSchema, input);
+    assertNoSecrets(data, 'test case');
+    const stage = this.requireStageRow(stageId);
+    assertProjectAccess(actor, String(stage.project_id));
+    const now = nowIso();
+    const id = crypto.randomUUID();
+    withImmediateTransaction(this.db, () => {
+      const exists = this.db
+        .prepare('SELECT id FROM test_cases WHERE suite_id = ? AND case_key = ?')
+        .get(String(stage.suite_id), data.case_key);
+      if (exists) throw new HttpError(409, 'TEST_CASE_EXISTS', `Case "${data.case_key}" already exists in suite`);
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(case_order), 0) AS m FROM test_cases WHERE stage_id = ?')
+        .get(stageId) as { m: number };
+      this.insertCase(id, stage, { ...data, case_order: data.case_order ?? Number(maxRow.m) + 10 }, now);
+      this.assertSuiteGraphValid(String(stage.suite_id), true);
+      this.touchSuite(String(stage.suite_id), now);
+    });
+    return toCaseDTO(this.requireCaseRow(id));
+  }
+
+  private insertCase(
+    id: string,
+    stage: Row,
+    data: ReturnType<typeof CreateTestCaseSchema.parse> & { case_order: number },
+    now: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO test_cases
+          (id, stage_id, suite_id, project_id, case_key, title, feature_tags_json, priority, enabled, case_order,
+           depends_on_json, required_capabilities_json, instructions, expected_criteria_json, lease_minutes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        String(stage.id),
+        String(stage.suite_id),
+        String(stage.project_id),
+        data.case_key,
+        data.title,
+        JSON.stringify(data.feature_tags),
+        data.priority,
+        boolToInt(data.enabled),
+        data.case_order,
+        JSON.stringify(Array.from(new Set(data.depends_on))),
+        JSON.stringify(Array.from(new Set(data.required_capabilities))),
+        data.instructions,
+        JSON.stringify(data.expected_criteria),
+        data.lease_minutes ?? null,
+        now,
+        now,
+      );
+  }
+
+  updateCase(caseId: string, input: unknown, actor: AuthActor): TestCaseDTO {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const data = parseOrThrow(UpdateTestCaseSchema, input);
+    assertNoSecrets(data, 'test case');
+    const row = this.requireCaseRow(caseId);
+    assertProjectAccess(actor, String(row.project_id));
+    const cur = toCaseDTO(row);
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE test_cases SET title = ?, feature_tags_json = ?, priority = ?, enabled = ?, case_order = ?,
+             depends_on_json = ?, required_capabilities_json = ?, instructions = ?, expected_criteria_json = ?,
+             lease_minutes = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          data.title ?? cur.title,
+          JSON.stringify(data.feature_tags ?? cur.feature_tags),
+          data.priority ?? cur.priority,
+          boolToInt(data.enabled ?? cur.enabled),
+          data.case_order ?? cur.case_order,
+          JSON.stringify(Array.from(new Set(data.depends_on ?? cur.depends_on))),
+          JSON.stringify(Array.from(new Set(data.required_capabilities ?? cur.required_capabilities))),
+          data.instructions ?? cur.instructions,
+          JSON.stringify(data.expected_criteria ?? cur.expected_criteria),
+          data.lease_minutes === undefined ? cur.lease_minutes : data.lease_minutes,
+          now,
+          caseId,
+        );
+      this.assertSuiteGraphValid(cur.suite_id, data.depends_on !== undefined);
+      this.touchSuite(cur.suite_id, now);
+    });
+    return toCaseDTO(this.requireCaseRow(caseId));
+  }
+
+  deleteCase(caseId: string, actor: AuthActor): { deleted: true; id: string } {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    const row = this.requireCaseRow(caseId);
+    assertProjectAccess(actor, String(row.project_id));
+    this.db.prepare('DELETE FROM test_cases WHERE id = ?').run(caseId);
+    this.touchSuite(String(row.suite_id), nowIso());
+    return { deleted: true, id: caseId };
+  }
+
+  // --- Bulk import / export ---
+
+  importSuites(
+    projectId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): {
+    project_id: string;
+    prune: boolean;
+    suites: Array<{
+      suite_id: string;
+      suite_key: string;
+      created: boolean;
+      stages: { created: number; updated: number; pruned: number };
+      cases: { created: number; updated: number; pruned: number };
+    }>;
+  } {
+    assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can import test suites');
+    assertProjectAccess(actor, projectId);
+    const data = parseOrThrow(ImportTestSuitesSchema, input);
+    assertNoSecrets(data, 'test suite import');
+
+    // Payload-level validation before touching the DB.
+    const suiteKeys = new Set<string>();
+    for (const s of data.suites) {
+      if (suiteKeys.has(s.suite_key)) {
+        throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate suite_key "${s.suite_key}" in payload`);
+      }
+      suiteKeys.add(s.suite_key);
+      const stageKeys = new Set<string>();
+      const caseKeys = new Set<string>();
+      for (const st of s.stages) {
+        if (stageKeys.has(st.stage_key)) {
+          throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate stage_key "${st.stage_key}" in suite "${s.suite_key}"`);
+        }
+        stageKeys.add(st.stage_key);
+        resolveFailurePolicy(st.mode, st.failure_policy, st.stage_key);
+        for (const c of st.cases) {
+          if (caseKeys.has(c.case_key)) {
+            throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate case_key "${c.case_key}" in suite "${s.suite_key}"`);
+          }
+          caseKeys.add(c.case_key);
+        }
+      }
+    }
+
+    const now = nowIso();
+    const results: ReturnType<TestHubService['importSuites']>['suites'] = [];
+    withImmediateTransaction(this.db, () => {
+      this.requireProjectRow(projectId);
+      for (const s of data.suites) {
+        results.push(this.importOneSuite(projectId, s, data.prune, now));
+      }
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_suites_imported',
+        payload: {
+          prune: data.prune,
+          suites: results.map((r) => ({ suite_key: r.suite_key, created: r.created, stages: r.stages, cases: r.cases })),
+        },
+        created_at: now,
+      });
+    });
+    return { project_id: projectId, prune: data.prune, suites: results };
+  }
+
+  private importOneSuite(
+    projectId: string,
+    s: ImportTestSuiteInput,
+    prune: boolean,
+    now: string,
+  ): ReturnType<TestHubService['importSuites']>['suites'][number] {
+    let suiteRow = this.db
+      .prepare('SELECT * FROM test_suites WHERE project_id = ? AND suite_key = ?')
+      .get(projectId, s.suite_key) as Row | undefined;
+    const created = !suiteRow;
+    let suiteId: string;
+    if (!suiteRow) {
+      suiteId = crypto.randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(suiteId, projectId, s.suite_key, s.name, s.description, s.default_rerun_mode, boolToInt(s.enabled), now, now);
+    } else {
+      suiteId = String(suiteRow.id);
+      this.db
+        .prepare(
+          `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(s.name, s.description, s.default_rerun_mode, boolToInt(s.enabled), now, suiteId);
+    }
+    suiteRow = this.requireSuiteRow(suiteId);
+
+    const stageStats = { created: 0, updated: 0, pruned: 0 };
+    const caseStats = { created: 0, updated: 0, pruned: 0 };
+    const keepStageKeys: string[] = [];
+    const keepCaseKeys: string[] = [];
+
+    s.stages.forEach((st, i) => {
+      const policy = resolveFailurePolicy(st.mode, st.failure_policy, st.stage_key);
+      const order = st.stage_order ?? (i + 1) * 10;
+      keepStageKeys.push(st.stage_key);
+      let stageRow = this.db
+        .prepare('SELECT * FROM test_stages WHERE suite_id = ? AND stage_key = ?')
+        .get(suiteId, st.stage_key) as Row | undefined;
+      if (!stageRow) {
+        const stageId = crypto.randomUUID();
+        this.db
+          .prepare(
+            `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(stageId, suiteId, projectId, st.stage_key, st.name, order, st.mode, policy, boolToInt(st.enabled), now, now);
+        stageStats.created += 1;
+        stageRow = this.requireStageRow(stageId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(st.name, order, st.mode, policy, boolToInt(st.enabled), now, String(stageRow.id));
+        stageStats.updated += 1;
+        stageRow = this.requireStageRow(String(stageRow.id));
+      }
+
+      st.cases.forEach((c, j) => {
+        const caseOrder = c.case_order ?? (j + 1) * 10;
+        keepCaseKeys.push(c.case_key);
+        const existing = this.db
+          .prepare('SELECT id FROM test_cases WHERE suite_id = ? AND case_key = ?')
+          .get(suiteId, c.case_key) as Row | undefined;
+        if (!existing) {
+          this.insertCase(crypto.randomUUID(), stageRow as Row, { ...c, case_order: caseOrder }, now);
+          caseStats.created += 1;
+        } else {
+          this.db
+            .prepare(
+              `UPDATE test_cases SET stage_id = ?, title = ?, feature_tags_json = ?, priority = ?, enabled = ?, case_order = ?,
+                 depends_on_json = ?, required_capabilities_json = ?, instructions = ?, expected_criteria_json = ?,
+                 lease_minutes = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              String((stageRow as Row).id),
+              c.title,
+              JSON.stringify(c.feature_tags),
+              c.priority,
+              boolToInt(c.enabled),
+              caseOrder,
+              JSON.stringify(Array.from(new Set(c.depends_on))),
+              JSON.stringify(Array.from(new Set(c.required_capabilities))),
+              c.instructions,
+              JSON.stringify(c.expected_criteria),
+              c.lease_minutes ?? null,
+              now,
+              String(existing.id),
+            );
+          caseStats.updated += 1;
+        }
+      });
+    });
+
+    if (prune) {
+      const allCases = this.db.prepare('SELECT id, case_key FROM test_cases WHERE suite_id = ?').all(suiteId) as Row[];
+      const keepCases = new Set(keepCaseKeys);
+      for (const c of allCases) {
+        if (!keepCases.has(String(c.case_key))) {
+          this.db.prepare('DELETE FROM test_cases WHERE id = ?').run(String(c.id));
+          caseStats.pruned += 1;
+        }
+      }
+      const allStages = this.db.prepare('SELECT id, stage_key FROM test_stages WHERE suite_id = ?').all(suiteId) as Row[];
+      const keepStages = new Set(keepStageKeys);
+      for (const st of allStages) {
+        if (!keepStages.has(String(st.stage_key))) {
+          this.db.prepare('DELETE FROM test_stages WHERE id = ?').run(String(st.id));
+          stageStats.pruned += 1;
+        }
+      }
+    }
+
+    this.assertSuiteGraphValid(suiteId, true);
+    return { suite_id: suiteId, suite_key: s.suite_key, created, stages: stageStats, cases: caseStats };
+  }
+
+  exportSuites(
+    projectId: string,
+    options: { suite_id?: string },
+    actor: AuthActor,
+  ): { format: string; exported_at: string; project_id: string; suites: ImportTestSuiteInput[] } {
+    assertRole(actor, TEMPLATE_READ_ROLES, 'Worker role cannot export test suite templates');
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    const suiteRows = options.suite_id
+      ? [this.requireSuiteRow(options.suite_id, projectId)]
+      : (this.db.prepare('SELECT * FROM test_suites WHERE project_id = ? ORDER BY suite_key ASC').all(projectId) as Row[]);
+    const suites = suiteRows.map((r) => {
+      const d = this.buildSuiteDetail(r);
+      return {
+        suite_key: d.suite_key,
+        name: d.name,
+        description: d.description,
+        default_rerun_mode: d.default_rerun_mode,
+        enabled: d.enabled,
+        stages: (d.stages ?? []).map((st) => ({
+          stage_key: st.stage_key,
+          name: st.name,
+          stage_order: st.stage_order,
+          mode: st.mode,
+          failure_policy: st.failure_policy,
+          enabled: st.enabled,
+          cases: (st.cases ?? []).map((c) => ({
+            case_key: c.case_key,
+            title: c.title,
+            feature_tags: c.feature_tags,
+            priority: c.priority,
+            enabled: c.enabled,
+            case_order: c.case_order,
+            depends_on: c.depends_on,
+            required_capabilities: c.required_capabilities,
+            instructions: c.instructions,
+            expected_criteria: c.expected_criteria,
+            lease_minutes: c.lease_minutes,
+          })),
+        })),
+      };
+    });
+    return { format: 'agent-pm.test-suites/v1', exported_at: nowIso(), project_id: projectId, suites };
+  }
+
+  exportSuiteById(suiteId: string, actor: AuthActor) {
+    const row = this.requireSuiteRow(suiteId);
+    return this.exportSuites(String(row.project_id), { suite_id: String(row.id) }, actor);
+  }
+
+  // =================================================================
+  // Test runs
+  // =================================================================
+
+  createTestRun(projectId: string, input: unknown, actor: AuthActor): TestRunStatusResponse {
+    assertRole(actor, RUN_CREATE_ROLES, 'Only admin or orchestrator can create test runs');
+    assertProjectAccess(actor, projectId);
+    const data = parseOrThrow(CreateTestRunSchema, input);
+    assertNoSecrets(data, 'test run');
+
+    const now = nowIso();
+    const runId = crypto.randomUUID();
+    withImmediateTransaction(this.db, () => {
+      const project = this.requireProjectRow(projectId);
+      const suite = this.requireSuiteRow(data.suite_id, projectId);
+      if (!intToBool(suite.enabled)) {
+        throw new HttpError(409, 'TEST_SUITE_DISABLED', `Suite "${String(suite.suite_key)}" is disabled`);
+      }
+      const suiteId = String(suite.id);
+
+      // --- Freeze enabled stages/cases ---
+      const stageRows = (this.db
+        .prepare('SELECT * FROM test_stages WHERE suite_id = ? AND enabled = 1')
+        .all(suiteId) as Row[]).map(toStageDTO);
+      const caseRows = (this.db
+        .prepare('SELECT * FROM test_cases WHERE suite_id = ? AND enabled = 1')
+        .all(suiteId) as Row[]).map(toCaseDTO);
+      const allKeys = new Set(
+        (this.db.prepare('SELECT case_key FROM test_cases WHERE suite_id = ?').all(suiteId) as Row[]).map((r) =>
+          String(r.case_key),
+        ),
+      );
+      const frozenStages = sortStages(stageRows)
+        .map((st) => ({ ...st, cases: sortCases(caseRows.filter((c) => c.stage_id === st.id)) }))
+        .filter((st) => st.cases.length > 0);
+      const totalCases = frozenStages.reduce((n, st) => n + st.cases.length, 0);
+      if (totalCases === 0) {
+        throw new HttpError(422, 'TEST_SUITE_EMPTY', `Suite "${String(suite.suite_key)}" has no enabled cases`);
+      }
+      const graph = validateGraph(
+        frozenStages.map((st) => ({
+          stage_key: st.stage_key,
+          stage_order: st.stage_order,
+          mode: st.mode,
+          cases: st.cases.map((c) => ({ case_key: c.case_key, case_order: c.case_order, depends_on: c.depends_on })),
+        })),
+        { strictMissing: false, knownKeys: allKeys },
+      );
+      if (graph.errors.length > 0) {
+        throw new HttpError(422, 'TEST_TEMPLATE_INVALID', 'Suite dependency graph is invalid', {
+          errors: graph.errors,
+        });
+      }
+
+      // --- Parent / rerun mode ---
+      let parent: Row | null = null;
+      if (data.parent_run_id) {
+        parent = this.requireRunRow(data.parent_run_id);
+        if (String(parent.project_id) !== projectId) {
+          throw new HttpError(403, 'PROJECT_SCOPE_DENIED', 'parent_run_id belongs to another project');
+        }
+        if (String(parent.suite_id) !== suiteId) {
+          throw new HttpError(409, 'PARENT_SUITE_MISMATCH', 'parent_run_id must belong to the same suite');
+        }
+      }
+      let rerunMode: TestRerunMode = data.rerun_mode ?? (parent ? (String(suite.default_rerun_mode) as TestRerunMode) : 'full');
+      if (rerunMode === 'from_failed') {
+        if (!parent) {
+          if (data.rerun_mode === 'from_failed') {
+            throw new HttpError(400, 'PARENT_RUN_REQUIRED', 'rerun_mode "from_failed" requires parent_run_id');
+          }
+          rerunMode = 'full';
+        } else if (String(parent.status) !== 'blocked' && data.rerun_mode !== 'from_failed') {
+          // Suite-level default from_failed only applies when the parent actually blocked.
+          rerunMode = 'full';
+        } else if (String(parent.status) !== 'blocked') {
+          throw new HttpError(
+            409,
+            'PARENT_NOT_BLOCKED',
+            `rerun_mode "from_failed" requires a blocked parent run (parent is "${String(parent.status)}")`,
+          );
+        }
+      }
+
+      // --- Round ---
+      let round = data.round;
+      if (round === undefined) {
+        if (parent) {
+          round = Number(parent.round) + 1;
+        } else {
+          const r = this.db
+            .prepare(
+              `SELECT COALESCE(MAX(round), 0) AS m FROM test_runs
+               WHERE suite_id = ? AND json_extract(artifact_json, '$.version') = ?`,
+            )
+            .get(suiteId, data.artifact.version) as { m: number };
+          round = Number(r.m) + 1;
+        }
+      }
+
+      // --- Allocate test_task_id ---
+      const seq = Number(project.next_test_run_seq ?? 1);
+      this.db.prepare('UPDATE projects SET next_test_run_seq = ? WHERE id = ?').run(seq + 1, projectId);
+      const testTaskId = `TR-${String(project.key_prefix)}-${seq}`;
+
+      // --- from_failed inheritance plan ---
+      const inheritMap = new Map<string, Row>();
+      const inheritedStageKeys = new Set<string>();
+      if (parent && rerunMode === 'from_failed') {
+        const parentBundles = this.loadStageBundles(String(parent.id));
+        const detail = parseJson<TestRunBlockedDetail | null>(parent.blocked_detail_json, null);
+        let failedIdx = parentBundles.findIndex((b) => b.stage_key === detail?.stage_key);
+        if (failedIdx < 0) {
+          failedIdx = parentBundles.findIndex((b) => !b.execs.every((e) => isSuccessExec(String(e.status))));
+        }
+        if (failedIdx < 0) failedIdx = parentBundles.length;
+        for (const b of parentBundles.slice(0, failedIdx)) {
+          if (!b.execs.every((e) => isSuccessExec(String(e.status)))) continue;
+          inheritedStageKeys.add(b.stage_key);
+          for (const e of b.execs) inheritMap.set(`${b.stage_key}::${String(e.case_key)}`, e);
+        }
+      }
+
+      const defaultLease = Number(project.default_lease_minutes ?? 30);
+      const snapshot = {
+        frozen_at: now,
+        suite: {
+          id: suiteId,
+          suite_key: String(suite.suite_key),
+          name: String(suite.name),
+          description: String(suite.description ?? ''),
+          template_updated_at: String(suite.updated_at),
+        },
+        stages: frozenStages.map((st) => ({
+          stage_key: st.stage_key,
+          name: st.name,
+          stage_order: st.stage_order,
+          mode: st.mode,
+          failure_policy: st.failure_policy,
+          case_keys: st.cases.map((c) => c.case_key),
+        })),
+        dropped_dependencies: graph.dropped,
+      };
+
+      this.db
+        .prepare(
+          `INSERT INTO test_runs
+            (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, parent_run_id, rerun_mode, status,
+             artifact_json, snapshot_json, note, blocked_reason, blocked_detail_json, created_by_role, created_by_name,
+             created_by_user_id, created_at, updated_at, started_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
+        )
+        .run(
+          runId,
+          testTaskId,
+          projectId,
+          suiteId,
+          String(suite.suite_key),
+          String(suite.name),
+          seq,
+          round,
+          parent ? String(parent.id) : null,
+          rerunMode,
+          JSON.stringify(data.artifact),
+          JSON.stringify(snapshot),
+          data.note ?? null,
+          actor.role,
+          actor.display_name ?? actor.name,
+          actor.user_id,
+          now,
+          now,
+        );
+
+      const insertStage = this.db.prepare(
+        `INSERT INTO test_run_stages (id, run_id, project_id, stage_key, name, stage_order, mode, failure_policy, inherited, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertExec = this.db.prepare(
+        `INSERT INTO test_executions
+          (id, run_id, project_id, stage_key, stage_order, case_key, case_order, title, snapshot_json, status, inherited,
+           inherited_from_execution_id, attempt, agent_name, host, phase_note, lease_minutes, lease_expires_at,
+           last_heartbeat_at, claimed_at, finished_at, result, summary, error_detail, metrics_json, artifact_ids_json,
+           skip_reason, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      );
+
+      let inheritedCount = 0;
+      for (const st of frozenStages) {
+        let stageAllInherited = inheritedStageKeys.has(st.stage_key);
+        for (const c of st.cases) {
+          const inheritFrom = inheritedStageKeys.has(st.stage_key)
+            ? inheritMap.get(`${st.stage_key}::${c.case_key}`)
+            : undefined;
+          if (inheritFrom) {
+            inheritedCount += 1;
+            // Read-only snapshot result of the parent (its own frozen case snapshot is kept).
+            insertExec.run(
+              crypto.randomUUID(),
+              runId,
+              projectId,
+              st.stage_key,
+              st.stage_order,
+              c.case_key,
+              c.case_order,
+              String(inheritFrom.title),
+              String(inheritFrom.snapshot_json),
+              String(inheritFrom.status),
+              1,
+              String(inheritFrom.id),
+              Number(inheritFrom.attempt),
+              inheritFrom.agent_name === null ? null : String(inheritFrom.agent_name),
+              inheritFrom.host === null ? null : String(inheritFrom.host),
+              `inherited from ${String(parent?.test_task_id)}`,
+              Number(inheritFrom.lease_minutes),
+              inheritFrom.claimed_at === null ? null : String(inheritFrom.claimed_at),
+              inheritFrom.finished_at === null ? null : String(inheritFrom.finished_at),
+              inheritFrom.result === null ? null : String(inheritFrom.result),
+              inheritFrom.summary === null ? null : String(inheritFrom.summary),
+              inheritFrom.error_detail === null ? null : String(inheritFrom.error_detail),
+              inheritFrom.metrics_json === null ? null : String(inheritFrom.metrics_json),
+              String(inheritFrom.artifact_ids_json ?? '[]'),
+              now,
+              now,
+            );
+          } else {
+            stageAllInherited = false;
+            const snap: TestCaseSnapshot = {
+              case_key: c.case_key,
+              title: c.title,
+              feature_tags: c.feature_tags,
+              priority: c.priority,
+              depends_on: graph.resolved.get(c.case_key) ?? [],
+              required_capabilities: c.required_capabilities,
+              instructions: c.instructions,
+              expected_criteria: c.expected_criteria,
+              lease_minutes: c.lease_minutes,
+            };
+            insertExec.run(
+              crypto.randomUUID(),
+              runId,
+              projectId,
+              st.stage_key,
+              st.stage_order,
+              c.case_key,
+              c.case_order,
+              c.title,
+              JSON.stringify(snap),
+              'pending',
+              0,
+              null,
+              0,
+              null,
+              null,
+              null,
+              c.lease_minutes ?? defaultLease,
+              null,
+              null,
+              null,
+              null,
+              null,
+              null,
+              '[]',
+              now,
+              now,
+            );
+          }
+        }
+        insertStage.run(
+          crypto.randomUUID(),
+          runId,
+          projectId,
+          st.stage_key,
+          st.name,
+          st.stage_order,
+          st.mode,
+          st.failure_policy,
+          boolToInt(stageAllInherited),
+          now,
+        );
+      }
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_run_created',
+        payload: {
+          test_task_id: testTaskId,
+          run_id: runId,
+          suite_key: String(suite.suite_key),
+          round,
+          rerun_mode: rerunMode,
+          parent_test_task_id: parent ? String(parent.test_task_id) : null,
+          version: data.artifact.version,
+          build_number: data.artifact.build_number ?? null,
+          total_cases: totalCases,
+          inherited_cases: inheritedCount,
+        },
+        created_at: now,
+      });
+
+      this.advanceRun(runId, now, actor);
+    });
+    return this.buildStatus(this.requireRunRow(runId));
+  }
+
+  listTestRuns(
+    projectId: string,
+    filters: { suite_id?: string; status?: string; limit?: number },
+    actor: AuthActor,
+  ): TestRunDTO[] {
+    assertRole(actor, RUN_LIST_ROLES, 'Worker role cannot list test runs; use get_test_run_status with a test_task_id');
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    const where: string[] = ['r.project_id = ?'];
+    const params: Array<string | number> = [projectId];
+    if (filters.suite_id) {
+      where.push('(r.suite_id = ? OR r.suite_key = ?)');
+      params.push(filters.suite_id, filters.suite_id);
+    }
+    if (filters.status) {
+      where.push('r.status = ?');
+      params.push(filters.status);
+    }
+    const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
+    const rows = this.db
+      .prepare(
+        `SELECT r.*, p.test_task_id AS parent_test_task_id
+         FROM test_runs r LEFT JOIN test_runs p ON p.id = r.parent_run_id
+         WHERE ${where.join(' AND ')} ORDER BY r.seq DESC LIMIT ${limit}`,
+      )
+      .all(...params) as Row[];
+    return rows.map(toTestRunDTO);
+  }
+
+  getTestRunStatus(testTaskId: string, actor: AuthActor): TestRunStatusResponse {
+    assertRole(actor, RUN_STATUS_ROLES);
+    const run = this.requireRunRow(testTaskId);
+    assertProjectAccess(actor, String(run.project_id));
+    return this.buildStatus(run);
+  }
+
+  private buildStatus(runRow: Row): TestRunStatusResponse {
+    const nowMs = Date.now();
+    const run = toTestRunDTO(runRow);
+    const bundles = this.loadStageBundles(run.id);
+    const totals: Record<TestExecutionStatus, number> & { inherited: number } = { ...emptyCounts(), inherited: 0 };
+    const warnings: TestRunStatusResponse['warnings'] = [];
+    const failures: TestRunStatusResponse['failures'] = [];
+    const stale: TestExecutionDTO[] = [];
+    let currentStageKey: string | null = null;
+    let pendingBlock: TestRunStatusResponse['pending_block'] = null;
+
+    const stages: TestStageProgress[] = bundles.map((b) => {
+      const execs = b.execs.map((e) => toExecutionDTO(e, run.test_task_id, nowMs));
+      const counts: TestStageProgress['counts'] = { ...emptyCounts(), total: execs.length, inherited: 0 };
+      for (const e of execs) {
+        counts[e.status] += 1;
+        totals[e.status] += 1;
+        if (e.inherited) {
+          counts.inherited += 1;
+          totals.inherited += 1;
+        }
+        if (e.status === 'warning') {
+          warnings.push({
+            execution_id: e.id,
+            stage_key: e.stage_key,
+            case_key: e.case_key,
+            title: e.title,
+            summary: e.summary,
+            inherited: e.inherited,
+          });
+        }
+        if (e.status === 'failed') {
+          failures.push({
+            execution_id: e.id,
+            stage_key: e.stage_key,
+            case_key: e.case_key,
+            title: e.title,
+            summary: e.summary,
+            error_detail: e.error_detail,
+          });
+        }
+        if (e.is_stale) stale.push(e);
+      }
+      const nonTerminal = counts.pending + counts.running;
+      let status: TestStageStatus;
+      if (counts.failed > 0) {
+        status = nonTerminal > 0 && run.status !== 'blocked' ? 'converging_to_block' : 'failed';
+      } else if (counts.skipped === counts.total) {
+        status = 'skipped';
+      } else if (nonTerminal === 0) {
+        status = counts.skipped > 0 ? 'skipped' : counts.warning > 0 ? 'passed_with_warnings' : 'passed';
+      } else if (counts.running > 0 || counts.passed + counts.warning > counts.inherited) {
+        status = 'running';
+      } else {
+        status = 'pending';
+      }
+      if (currentStageKey === null && (nonTerminal > 0 || counts.failed > 0)) currentStageKey = b.stage_key;
+      if (
+        pendingBlock === null &&
+        run.status !== 'blocked' &&
+        counts.failed > 0 &&
+        nonTerminal > 0 &&
+        b.failure_policy === 'finish_stage_then_block'
+      ) {
+        pendingBlock = {
+          stage_key: b.stage_key,
+          failure_policy: b.failure_policy,
+          failed_case_keys: execs.filter((e) => e.status === 'failed').map((e) => e.case_key),
+          remaining_in_stage: nonTerminal,
+        };
+      }
+      return {
+        stage_key: b.stage_key,
+        name: String(b.stage.name),
+        stage_order: b.stage_order,
+        mode: b.mode,
+        failure_policy: b.failure_policy,
+        status,
+        inherited: b.inherited,
+        counts,
+        executions: execs,
+      };
+    });
+
+    const total = stages.reduce((n, s) => n + s.counts.total, 0);
+    const finished = totals.passed + totals.warning + totals.failed + totals.skipped;
+    const artifacts = (this.db
+      .prepare('SELECT * FROM test_artifacts WHERE run_id = ? ORDER BY created_at ASC')
+      .all(run.id) as Row[]).map(toTestArtifactDTO);
+    return {
+      generated_at: new Date(nowMs).toISOString(),
+      run,
+      progress: {
+        total,
+        finished,
+        percent: total === 0 ? 100 : Math.round((finished / total) * 1000) / 10,
+        counts: totals,
+      },
+      current_stage_key: run.status === 'blocked' ? (run.blocked_detail?.stage_key ?? currentStageKey) : currentStageKey,
+      stages,
+      warnings,
+      failures,
+      pending_block: pendingBlock,
+      blocked: run.status === 'blocked' ? run.blocked_detail : null,
+      stale_executions: stale,
+      artifacts,
+    };
+  }
+
+  // =================================================================
+  // State machine core
+  // =================================================================
+
+  /**
+   * Recomputes run status after any execution transition. Must be called inside
+   * an IMMEDIATE transaction. Implements the 4 locked business rules:
+   * 1. serial failed → block immediately; 2. parallel failed → finish stage then
+   * block (or fail_fast); 3. warning never blocks, final passed_with_warnings;
+   * 4. inherited (from_failed) executions count as satisfied.
+   */
+  private advanceRun(runId: string, now: string, actor: AuthActor | null): void {
+    const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as Row;
+    if (TERMINAL_RUN_STATUSES.has(String(run.status) as TestRunStatus)) return;
+    const bundles = this.loadStageBundles(runId);
+
+    for (const b of bundles) {
+      if (b.mode === 'parallel') this.skipDependencyFailed(b, now);
+      const failed = b.execs.filter((e) => String(e.status) === 'failed');
+      const nonTerminal = b.execs.filter((e) => isNonTerminalExec(String(e.status)));
+      if (failed.length > 0) {
+        if (b.failure_policy !== 'finish_stage_then_block' || nonTerminal.length === 0) {
+          this.blockRun(run, b, failed, now, actor);
+        }
+        return;
+      }
+      if (nonTerminal.length > 0) return;
+    }
+
+    const anyWarning = bundles.some((b) => b.execs.some((e) => String(e.status) === 'warning'));
+    const finalStatus: TestRunStatus = anyWarning ? 'passed_with_warnings' : 'passed';
+    this.db
+      .prepare(
+        `UPDATE test_runs SET status = ?, completed_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`,
+      )
+      .run(finalStatus, now, now, now, runId);
+    const warningCount = bundles.reduce(
+      (n, b) => n + b.execs.filter((e) => String(e.status) === 'warning').length,
+      0,
+    );
+    recordEvent(this.db, {
+      project_id: String(run.project_id),
+      ...this.actorEvent(actor),
+      event_type: 'test_run_completed',
+      payload: { test_task_id: String(run.test_task_id), status: finalStatus, warning_count: warningCount },
+      created_at: now,
+    });
+  }
+
+  /** In parallel stages, pending cases whose dependency failed/skipped can never run → skipped. */
+  private skipDependencyFailed(b: StageBundle, now: string): void {
+    const statusByKey = new Map(b.execs.map((e) => [String(e.case_key), String(e.status)]));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const e of b.execs) {
+        if (String(e.status) !== 'pending') continue;
+        const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+        const bad = (snap.depends_on ?? []).find((d) => {
+          const st = statusByKey.get(d);
+          return st === 'failed' || st === 'skipped';
+        });
+        if (bad) {
+          const reason = `dependency_failed:${bad}`;
+          this.db
+            .prepare(
+              `UPDATE test_executions SET status = 'skipped', skip_reason = ?, finished_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'`,
+            )
+            .run(reason, now, now, String(e.id));
+          e.status = 'skipped';
+          e.skip_reason = reason;
+          statusByKey.set(String(e.case_key), 'skipped');
+          changed = true;
+        }
+      }
+    }
+  }
+
+  private blockRun(run: Row, b: StageBundle, failed: Row[], now: string, actor: AuthActor | null): void {
+    const skipRes = this.db
+      .prepare(
+        `UPDATE test_executions SET status = 'skipped', skip_reason = 'pipeline_blocked', finished_at = ?, updated_at = ?
+         WHERE run_id = ? AND status = 'pending'`,
+      )
+      .run(now, now, String(run.id));
+    const detail: TestRunBlockedDetail = {
+      stage_key: b.stage_key,
+      stage_name: String(b.stage.name),
+      mode: b.mode,
+      failure_policy: b.failure_policy,
+      failed_cases: failed.map((e) => ({
+        execution_id: String(e.id),
+        case_key: String(e.case_key),
+        title: String(e.title),
+        summary: e.summary === null ? null : String(e.summary),
+        error_detail: e.error_detail === null ? null : String(e.error_detail),
+      })),
+      skipped_execution_count: Number(skipRes.changes),
+      blocked_at: now,
+    };
+    const reason = `Stage "${b.stage_key}" (${b.mode}/${b.failure_policy}) failed: ${detail.failed_cases
+      .map((f) => f.case_key)
+      .join(', ')}`;
+    this.db
+      .prepare(
+        `UPDATE test_runs SET status = 'blocked', blocked_reason = ?, blocked_detail_json = ?, completed_at = ?,
+           started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`,
+      )
+      .run(reason.slice(0, 2000), JSON.stringify(detail), now, now, now, String(run.id));
+    recordEvent(this.db, {
+      project_id: String(run.project_id),
+      ...this.actorEvent(actor),
+      event_type: 'test_run_blocked',
+      payload: {
+        test_task_id: String(run.test_task_id),
+        stage_key: b.stage_key,
+        failure_policy: b.failure_policy,
+        failed_case_keys: detail.failed_cases.map((f) => f.case_key),
+        skipped_execution_count: detail.skipped_execution_count,
+      },
+      created_at: now,
+    });
+  }
+
+  /**
+   * Recovers running executions whose lease expired (optionally restricted to one
+   * run). Not-blocked runs: requeue to pending (or fail once MAX attempts reached).
+   * Blocked/terminal runs: skip (`lease_expired_after_block`). Call inside a tx.
+   */
+  private recoverExpiredInTx(
+    filter: { run_id?: string; execution_id?: string },
+    now: string,
+    actor: AuthActor | null,
+    options: { force?: boolean; action?: 'requeue' | 'fail'; reason?: string } = {},
+  ): TestExecutionDTO[] {
+    const where: string[] = ["status = 'running'"];
+    const params: string[] = [];
+    if (!options.force) {
+      where.push('lease_expires_at < ?');
+      params.push(now);
+    }
+    if (filter.run_id) {
+      where.push('run_id = ?');
+      params.push(filter.run_id);
+    }
+    if (filter.execution_id) {
+      where.push('id = ?');
+      params.push(filter.execution_id);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM test_executions WHERE ${where.join(' AND ')}`)
+      .all(...params) as Row[];
+    const touchedRuns = new Set<string>();
+    const recovered: string[] = [];
+    for (const e of rows) {
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as Row;
+      const runTerminal = TERMINAL_RUN_STATUSES.has(String(run.status) as TestRunStatus);
+      const attempt = Number(e.attempt);
+      const reason = options.reason ?? 'lease expired';
+      let outcome: 'requeued' | 'failed' | 'skipped';
+      if (runTerminal) {
+        outcome = 'skipped';
+        this.db
+          .prepare(
+            `UPDATE test_executions SET status = 'skipped', skip_reason = 'lease_expired_after_block', finished_at = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(now, now, String(e.id));
+      } else if (options.action === 'fail' || attempt >= MAX_TEST_EXECUTION_ATTEMPTS) {
+        outcome = 'failed';
+        this.db
+          .prepare(
+            `UPDATE test_executions SET status = 'failed', result = 'failed', summary = ?, error_detail = ?, finished_at = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(
+            `Recovered as failed: ${reason}`.slice(0, 10000),
+            `lease_expires_at=${String(e.lease_expires_at)} attempt=${attempt}/${MAX_TEST_EXECUTION_ATTEMPTS} agent=${String(e.agent_name)}`,
+            now,
+            now,
+            String(e.id),
+          );
+      } else {
+        outcome = 'requeued';
+        this.db
+          .prepare(
+            `UPDATE test_executions SET status = 'pending', agent_name = NULL, host = NULL, lease_expires_at = NULL,
+               last_heartbeat_at = NULL, claimed_at = NULL, phase_note = ?, updated_at = ? WHERE id = ?`,
+          )
+          .run(`requeued after ${reason} (attempt ${attempt})`.slice(0, 1000), now, String(e.id));
+      }
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_recovered',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: String(e.id),
+          case_key: String(e.case_key),
+          previous_agent: e.agent_name === null ? null : String(e.agent_name),
+          lease_expires_at: e.lease_expires_at === null ? null : String(e.lease_expires_at),
+          attempt,
+          outcome,
+          reason,
+        },
+        created_at: now,
+      });
+      touchedRuns.add(String(e.run_id));
+      recovered.push(String(e.id));
+    }
+    for (const runId of touchedRuns) this.advanceRun(runId, now, actor);
+    const nowMs = Date.parse(now);
+    return recovered.map((id) => {
+      const row = this.requireExecutionRow(id);
+      const run = this.db.prepare('SELECT test_task_id FROM test_runs WHERE id = ?').get(String(row.run_id)) as Row;
+      return toExecutionDTO(row, String(run.test_task_id), nowMs);
+    });
+  }
+
+  /** Periodic sweeper hook (server timer). Returns recovered execution ids. */
+  sweepExpiredExecutions(): string[] {
+    const now = nowIso();
+    return withImmediateTransaction(this.db, () => this.recoverExpiredInTx({}, now, null)).map((e) => e.id);
+  }
+
+  // =================================================================
+  // Agent protocol: claim / heartbeat / report
+  // =================================================================
+
+  claimNextTestCase(testTaskId: string, input: unknown, actor: AuthActor): ClaimTestCaseResponse {
+    assertRole(actor, AGENT_ROLES, 'Role is not permitted to claim test cases');
+    const data = parseOrThrow(ClaimTestCaseSchema, input);
+    assertNoSecrets(data, 'test claim');
+    const initial = this.requireRunRow(testTaskId);
+    assertProjectAccess(actor, String(initial.project_id));
+    const runId = String(initial.id);
+    const caps = data.capabilities ? new Set(data.capabilities) : null;
+
+    return withImmediateTransaction(this.db, (): ClaimTestCaseResponse => {
+      const now = nowIso();
+      const nowMs = Date.parse(now);
+      this.recoverExpiredInTx({ run_id: runId }, now, null);
+      this.advanceRun(runId, now, actor);
+      const run = this.requireRunRow(runId);
+      const runDto = toTestRunDTO(run);
+      const base = { test_task_id: runDto.test_task_id, run_status: runDto.status };
+
+      if (runDto.status === 'blocked') {
+        return {
+          ...base,
+          status: 'pipeline_blocked',
+          reason: 'run_blocked',
+          message: runDto.blocked_reason ?? 'Test run is blocked',
+          blocked: runDto.blocked_detail,
+        };
+      }
+      if (runDto.status === 'passed' || runDto.status === 'passed_with_warnings') {
+        return { ...base, status: 'run_completed', reason: runDto.status, message: `Test run finished: ${runDto.status}` };
+      }
+
+      const bundles = this.loadStageBundles(runId);
+      const statusByKey = new Map<string, string>();
+      for (const b of bundles) for (const e of b.execs) statusByKey.set(String(e.case_key), String(e.status));
+      const snapOf = (e: Row) => parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+      const unsatisfied = (e: Row): string[] =>
+        (snapOf(e).depends_on ?? []).filter((d) => statusByKey.has(d) && !isSuccessExec(statusByKey.get(d) as string));
+      const capsOk = (e: Row): boolean =>
+        caps === null || (snapOf(e).required_capabilities ?? []).every((c) => caps.has(c));
+      const waitEntry = (e: Row, reason: string) => ({
+        case_key: String(e.case_key),
+        status: String(e.status) as TestExecutionStatus,
+        reason,
+      });
+
+      let pick: Row | null = null;
+      let wait: { reason: string; message: string; waiting_on: ClaimTestCaseResponse['waiting_on'] } | null = null;
+
+      for (const b of bundles) {
+        const nonTerminal = b.execs.filter((e) => isNonTerminalExec(String(e.status)));
+        const hasFailed = b.execs.some((e) => String(e.status) === 'failed');
+        if (nonTerminal.length === 0 && !hasFailed) continue;
+        const pending = b.execs.filter((e) => String(e.status) === 'pending');
+        const running = b.execs.filter((e) => String(e.status) === 'running');
+        if (b.mode === 'serial') {
+          if (running.length > 0) {
+            wait = {
+              reason: 'serial_in_progress',
+              message: `Serial stage "${b.stage_key}" is executing "${String(running[0].case_key)}"; next case unlocks after it passes`,
+              waiting_on: running.map((e) => waitEntry(e, 'running')),
+            };
+          } else if (pending.length > 0) {
+            const next = pending[0];
+            const unsat = unsatisfied(next);
+            if (unsat.length > 0) {
+              wait = {
+                reason: 'depends_on_pending',
+                message: `Case "${String(next.case_key)}" waits for dependencies: ${unsat.join(', ')}`,
+                waiting_on: unsat.map((k) => ({ case_key: k, status: statusByKey.get(k) as TestExecutionStatus, reason: 'dependency' })),
+              };
+            } else if (!capsOk(next)) {
+              wait = {
+                reason: 'capability_mismatch',
+                message: `Next serial case "${String(next.case_key)}" requires capabilities [${snapOf(next).required_capabilities.join(', ')}]`,
+                waiting_on: [waitEntry(next, 'capability_mismatch')],
+              };
+            } else {
+              pick = next;
+            }
+          }
+        } else {
+          const candidates = [...pending].sort(
+            (x, y) =>
+              Number(snapOf(x).priority ?? 2) - Number(snapOf(y).priority ?? 2) ||
+              Number(x.case_order) - Number(y.case_order) ||
+              String(x.case_key).localeCompare(String(y.case_key)),
+          );
+          const depWait: Row[] = [];
+          const capWait: Row[] = [];
+          for (const e of candidates) {
+            if (unsatisfied(e).length > 0) {
+              depWait.push(e);
+              continue;
+            }
+            if (!capsOk(e)) {
+              capWait.push(e);
+              continue;
+            }
+            pick = e;
+            break;
+          }
+          if (!pick) {
+            if (depWait.length > 0) {
+              wait = {
+                reason: 'depends_on_pending',
+                message: `Parallel stage "${b.stage_key}": remaining cases wait for in-stage dependencies`,
+                waiting_on: depWait.map((e) => waitEntry(e, `depends_on:${unsatisfied(e).join(',')}`)),
+              };
+            } else if (capWait.length > 0) {
+              wait = {
+                reason: 'capability_mismatch',
+                message: `Parallel stage "${b.stage_key}": remaining cases need capabilities this agent lacks`,
+                waiting_on: capWait.map((e) => waitEntry(e, 'capability_mismatch')),
+              };
+            } else {
+              wait = {
+                reason: hasFailed ? 'stage_converging_to_block' : 'parallel_stage_converging',
+                message: hasFailed
+                  ? `Parallel stage "${b.stage_key}" has failures; waiting for running cases to finish before blocking`
+                  : `Parallel stage "${b.stage_key}" is converging; next stage unlocks when all running cases finish`,
+                waiting_on: running.map((e) => waitEntry(e, 'running')),
+              };
+            }
+          }
+        }
+        break;
+      }
+
+      if (!pick) {
+        return {
+          ...base,
+          status: 'wait_dependencies',
+          reason: wait?.reason ?? 'no_claimable_case',
+          message: wait?.message ?? 'No claimable case right now',
+          waiting_on: wait?.waiting_on ?? [],
+        };
+      }
+
+      const snap = snapOf(pick);
+      const leaseMinutes = data.lease_minutes ?? Number(pick.lease_minutes);
+      const leaseExpiresAt = addMinutes(now, leaseMinutes);
+      const upd = this.db
+        .prepare(
+          `UPDATE test_executions SET status = 'running', attempt = attempt + 1, agent_name = ?, host = ?, phase_note = NULL,
+             lease_minutes = ?, lease_expires_at = ?, last_heartbeat_at = ?, claimed_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'pending'`,
+        )
+        .run(data.agent_name, data.host, leaseMinutes, leaseExpiresAt, now, now, now, String(pick.id));
+      if (Number(upd.changes) !== 1) {
+        throw new HttpError(409, 'CLAIM_CONFLICT', `Execution ${String(pick.id)} was claimed concurrently`);
+      }
+      if (runDto.status === 'queued') {
+        this.db
+          .prepare(`UPDATE test_runs SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`)
+          .run(now, now, runId);
+      } else {
+        this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
+      }
+      recordEvent(this.db, {
+        project_id: String(run.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_claimed',
+        payload: {
+          test_task_id: runDto.test_task_id,
+          execution_id: String(pick.id),
+          stage_key: String(pick.stage_key),
+          case_key: String(pick.case_key),
+          agent_name: data.agent_name,
+          host: data.host,
+          attempt: Number(pick.attempt) + 1,
+          lease_expires_at: leaseExpiresAt,
+        },
+        created_at: now,
+      });
+      const execution = toExecutionDTO(this.requireExecutionRow(String(pick.id)), runDto.test_task_id, nowMs);
+      return {
+        test_task_id: runDto.test_task_id,
+        run_status: 'running',
+        status: 'assigned',
+        message: `Assigned "${snap.case_key}" (${String(pick.stage_key)}) to ${data.agent_name}`,
+        execution,
+        artifact: runDto.artifact,
+      };
+    });
+  }
+
+  heartbeatTestExecution(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run_status: TestRunStatus; should_abort: boolean } {
+    assertRole(actor, AGENT_ROLES, 'Role is not permitted to heartbeat test executions');
+    const data = parseOrThrow(HeartbeatTestExecutionSchema, input);
+    assertNoSecrets(data, 'test heartbeat');
+    const initial = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(initial.project_id));
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const e = this.requireExecutionRow(executionId);
+      if (String(e.status) !== 'running') {
+        throw new HttpError(
+          409,
+          'EXECUTION_NOT_RUNNING',
+          `Cannot heartbeat execution ${executionId} in status "${String(e.status)}"`,
+        );
+      }
+      const extend = data.extend_minutes ?? Number(e.lease_minutes);
+      const newLease = addMinutes(now, extend);
+      this.db
+        .prepare(
+          `UPDATE test_executions SET phase_note = ?, last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`,
+        )
+        .run(data.phase_note ?? (e.phase_note === null ? null : String(e.phase_note)), now, newLease, now, executionId);
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as Row;
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_heartbeat',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          phase_note: data.phase_note ?? null,
+          lease_expires_at: newLease,
+        },
+        created_at: now,
+      });
+      const runStatus = String(run.status) as TestRunStatus;
+      return {
+        execution: toExecutionDTO(this.requireExecutionRow(executionId), String(run.test_task_id), Date.parse(now)),
+        run_status: runStatus,
+        should_abort: runStatus === 'blocked',
+      };
+    });
+  }
+
+  reportTestResult(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run: TestRunDTO; blocked: TestRunBlockedDetail | null } {
+    assertRole(actor, AGENT_ROLES, 'Role is not permitted to report test results');
+    const data = parseOrThrow(ReportTestResultSchema, input);
+    assertNoSecrets(data, 'test result');
+    const initial = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(initial.project_id));
+
+    let runId = '';
+    withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const e = this.requireExecutionRow(executionId);
+      runId = String(e.run_id);
+      if (String(e.status) !== 'running') {
+        throw new HttpError(
+          409,
+          'EXECUTION_NOT_RUNNING',
+          `Cannot report result for execution ${executionId} in status "${String(e.status)}"`,
+        );
+      }
+      const artifactIds = Array.from(new Set(data.artifact_ids));
+      if (artifactIds.length > 0) {
+        const placeholders = artifactIds.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(`SELECT id, run_id, execution_id FROM test_artifacts WHERE id IN (${placeholders})`)
+          .all(...artifactIds) as Row[];
+        const valid = new Set(
+          rows
+            .filter(
+              (r) =>
+                String(r.run_id) === runId && (r.execution_id === null || String(r.execution_id) === executionId),
+            )
+            .map((r) => String(r.id)),
+        );
+        const invalid = artifactIds.filter((id) => !valid.has(id));
+        if (invalid.length > 0) {
+          throw new HttpError(400, 'INVALID_ARTIFACT_IDS', `Unknown or foreign artifact ids: ${invalid.join(', ')}`, {
+            invalid,
+          });
+        }
+        this.db
+          .prepare(`UPDATE test_artifacts SET execution_id = ? WHERE id IN (${placeholders})`)
+          .run(executionId, ...artifactIds);
+      }
+      this.db
+        .prepare(
+          `UPDATE test_executions SET status = ?, result = ?, summary = ?, error_detail = ?, metrics_json = ?,
+             artifact_ids_json = ?, finished_at = ?, updated_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(
+          data.result,
+          data.result,
+          data.summary,
+          data.error_detail ?? null,
+          data.metrics ? JSON.stringify(data.metrics) : null,
+          JSON.stringify(artifactIds),
+          now,
+          now,
+          executionId,
+        );
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as Row;
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_result_reported',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          stage_key: String(e.stage_key),
+          case_key: String(e.case_key),
+          result: data.result,
+          artifact_count: artifactIds.length,
+        },
+        created_at: now,
+      });
+
+      if (String(run.status) === 'blocked') {
+        // Late report on an already blocked run (e.g. fail_fast siblings still running):
+        // record it and fold extra failures of the blocking stage into the block detail.
+        const detail = parseJson<TestRunBlockedDetail | null>(run.blocked_detail_json, null);
+        if (detail && data.result === 'failed' && detail.stage_key === String(e.stage_key)) {
+          detail.failed_cases.push({
+            execution_id: executionId,
+            case_key: String(e.case_key),
+            title: String(e.title),
+            summary: data.summary,
+            error_detail: data.error_detail ?? null,
+          });
+          this.db
+            .prepare('UPDATE test_runs SET blocked_detail_json = ?, updated_at = ? WHERE id = ?')
+            .run(JSON.stringify(detail), now, runId);
+        }
+      } else {
+        this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
+        this.advanceRun(runId, now, actor);
+      }
+    });
+
+    const run = toTestRunDTO(this.requireRunRow(runId));
+    return {
+      execution: toExecutionDTO(this.requireExecutionRow(executionId), run.test_task_id, Date.now()),
+      run,
+      blocked: run.status === 'blocked' ? run.blocked_detail : null,
+    };
+  }
+
+  recoverStaleTestExecutions(
+    target: { execution_id?: string; test_task_id?: string },
+    input: unknown,
+    actor: AuthActor,
+  ): { recovered: TestExecutionDTO[]; run: TestRunDTO | null } {
+    assertRole(actor, RECOVER_ROLES, 'Only admin or orchestrator can recover stale test executions');
+    const data = parseOrThrow(RecoverStaleTestExecutionSchema, input);
+    assertNoSecrets(data, 'test recovery');
+    if (!target.execution_id && !target.test_task_id) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'execution_id or test_task_id is required');
+    }
+    let runRow: Row;
+    if (target.execution_id) {
+      const e = this.requireExecutionRow(target.execution_id);
+      assertProjectAccess(actor, String(e.project_id));
+      if (String(e.status) !== 'running') {
+        throw new HttpError(409, 'EXECUTION_NOT_RUNNING', `Execution is in status "${String(e.status)}"`);
+      }
+      if (!data.force && e.lease_expires_at !== null && Date.parse(String(e.lease_expires_at)) >= Date.now()) {
+        throw new HttpError(
+          409,
+          'LEASE_NOT_EXPIRED',
+          `Execution lease is still valid until ${String(e.lease_expires_at)} (pass force=true to override)`,
+        );
+      }
+      runRow = this.requireRunRow(String(e.run_id));
+    } else {
+      runRow = this.requireRunRow(target.test_task_id as string);
+      assertProjectAccess(actor, String(runRow.project_id));
+    }
+    const recovered = withImmediateTransaction(this.db, () =>
+      this.recoverExpiredInTx(
+        target.execution_id ? { execution_id: target.execution_id } : { run_id: String(runRow.id) },
+        nowIso(),
+        actor,
+        { force: data.force, action: data.action, reason: data.reason },
+      ),
+    );
+    return { recovered, run: toTestRunDTO(this.requireRunRow(String(runRow.id))) };
+  }
+
+  // =================================================================
+  // Evidence artifacts
+  // =================================================================
+
+  saveTestArtifact(
+    executionId: string,
+    payload: { filename: string; mime_type: string; kind: TestArtifactKind; buffer: Buffer },
+    actor: AuthActor,
+  ): TestArtifactDTO {
+    assertRole(actor, AGENT_ROLES, 'Role is not permitted to upload test evidence');
+    if (payload.buffer.byteLength === 0) {
+      throw new HttpError(400, 'EMPTY_ARTIFACT', 'Artifact file cannot be empty');
+    }
+    if (payload.buffer.byteLength > MAX_ARTIFACT_BYTES) {
+      throw new HttpError(413, 'ARTIFACT_TOO_LARGE', `Artifact exceeds maximum size of ${MAX_ARTIFACT_BYTES} bytes`);
+    }
+    const e = this.requireExecutionRow(executionId);
+    const projectId = String(e.project_id);
+    assertProjectAccess(actor, projectId);
+    const status = String(e.status);
+    if (status === 'pending' || status === 'skipped' || intToBool(e.inherited)) {
+      throw new HttpError(
+        409,
+        'EXECUTION_NOT_ATTACHABLE',
+        `Cannot attach evidence to execution in status "${status}"${intToBool(e.inherited) ? ' (inherited read-only)' : ''}`,
+      );
+    }
+
+    const safeName = sanitizeFilename(payload.filename);
+    assertNoSecrets(safeName, 'artifact filename');
+    const ext = path.extname(safeName).toLowerCase();
+    const rawMime = (payload.mime_type || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const isImage = ALLOWED_TEST_ARTIFACT_IMAGE_EXTS.has(ext) && (rawMime.startsWith('image/') || rawMime === 'application/octet-stream');
+    const isVideo = ALLOWED_TEST_ARTIFACT_VIDEO_EXTS.has(ext) && (rawMime.startsWith('video/') || rawMime === 'application/octet-stream');
+    const isText =
+      ALLOWED_TEST_ARTIFACT_TEXT_EXTS.has(ext) &&
+      (rawMime.startsWith('text/') ||
+        rawMime === 'application/json' ||
+        rawMime === 'application/xml' ||
+        rawMime === 'application/x-yaml' ||
+        rawMime === 'application/octet-stream');
+    if (!isImage && !isVideo && !isText) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ARTIFACT_TYPE',
+        `Unsupported test artifact type (${ext || 'no extension'} / ${rawMime}). Allowed: images, videos (.mp4/.webm/.mov/.mkv) and text/log/report files.`,
+      );
+    }
+    if (isText) {
+      assertNoSecrets(payload.buffer.toString('utf8'), 'test artifact');
+    }
+    // Text artifacts are always served as plain/JSON types (never as active HTML).
+    const resolvedMime = isText
+      ? (EXT_MIME[ext] ?? 'text/plain')
+      : rawMime !== 'application/octet-stream'
+        ? rawMime
+        : (EXT_MIME[ext] ?? 'application/octet-stream');
+
+    const id = crypto.randomUUID();
+    const sha256 = crypto.createHash('sha256').update(payload.buffer).digest('hex');
+    const runId = String(e.run_id);
+    const rootDir = path.resolve(this.artifactsDir);
+    const targetDir = path.resolve(rootDir, 'test-runs', projectId, runId);
+    const targetPath = path.resolve(targetDir, `${id}-${safeName}`);
+    if (!targetPath.startsWith(`${rootDir}${path.sep}`)) {
+      throw new HttpError(400, 'INVALID_PATH', 'Resolved artifact path escapes storage root');
+    }
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetPath, payload.buffer);
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO test_artifacts (id, run_id, execution_id, project_id, kind, filename, storage_path, mime_type, size_bytes, sha256, created_by_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          runId,
+          executionId,
+          projectId,
+          payload.kind,
+          safeName,
+          path.relative(rootDir, targetPath),
+          resolvedMime,
+          payload.buffer.byteLength,
+          sha256,
+          actor.display_name ?? actor.name,
+          now,
+        );
+      const run = this.db.prepare('SELECT test_task_id FROM test_runs WHERE id = ?').get(runId) as Row;
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_artifact_uploaded',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          artifact_id: id,
+          kind: payload.kind,
+          filename: safeName,
+          size_bytes: payload.buffer.byteLength,
+          sha256,
+        },
+        created_at: now,
+      });
+    });
+    return toTestArtifactDTO(this.db.prepare('SELECT * FROM test_artifacts WHERE id = ?').get(id) as Row);
+  }
+
+  readTestArtifact(artifactId: string, actor: AuthActor): { meta: TestArtifactDTO; buffer: Buffer } {
+    assertRole(actor, RUN_STATUS_ROLES);
+    const row = this.db.prepare('SELECT * FROM test_artifacts WHERE id = ?').get(artifactId) as Row | undefined;
+    if (!row) throw new HttpError(404, 'TEST_ARTIFACT_NOT_FOUND', `Test artifact "${artifactId}" not found`);
+    const meta = toTestArtifactDTO(row);
+    if (!hasProjectAccess(actor, meta.project_id)) {
+      throw new HttpError(403, 'PROJECT_SCOPE_DENIED', `Actor is not authorized to access project "${meta.project_id}"`);
+    }
+    const rootDir = path.resolve(this.artifactsDir);
+    const abs = path.resolve(rootDir, String(row.storage_path));
+    if (!abs.startsWith(`${rootDir}${path.sep}`)) {
+      throw new HttpError(400, 'INVALID_PATH', 'Stored artifact path is invalid');
+    }
+    if (!fs.existsSync(abs)) throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
+    return { meta, buffer: fs.readFileSync(abs) };
+  }
+}

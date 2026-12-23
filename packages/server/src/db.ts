@@ -255,6 +255,177 @@ CREATE INDEX IF NOT EXISTS idx_submission_attachments_submission_id
   ON submission_attachments(submission_id);
 `;
 
+/**
+ * APM-6 Test Hub tables. Strictly additive: only `CREATE TABLE/INDEX IF NOT EXISTS`
+ * plus one `ALTER TABLE projects ADD COLUMN next_test_run_seq` guarded by
+ * `ensureColumn`, so existing databases are upgraded in place with zero data loss.
+ *
+ * `test_runs.suite_id` intentionally has no FK to `test_suites`: a run keeps its
+ * frozen snapshot (test_run_stages + test_executions) even if the template suite
+ * is later edited or deleted.
+ */
+const TEST_HUB_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS test_suites (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  suite_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  default_rerun_mode TEXT NOT NULL DEFAULT 'full',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, suite_key),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_stages (
+  id TEXT PRIMARY KEY,
+  suite_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  stage_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  stage_order INTEGER NOT NULL DEFAULT 0,
+  mode TEXT NOT NULL,
+  failure_policy TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(suite_id, stage_key),
+  FOREIGN KEY (suite_id) REFERENCES test_suites(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_cases (
+  id TEXT PRIMARY KEY,
+  stage_id TEXT NOT NULL,
+  suite_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  case_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  feature_tags_json TEXT NOT NULL DEFAULT '[]',
+  priority INTEGER NOT NULL DEFAULT 2,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  case_order INTEGER NOT NULL DEFAULT 0,
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  required_capabilities_json TEXT NOT NULL DEFAULT '[]',
+  instructions TEXT NOT NULL DEFAULT '',
+  expected_criteria_json TEXT NOT NULL DEFAULT '{}',
+  lease_minutes INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(suite_id, case_key),
+  FOREIGN KEY (stage_id) REFERENCES test_stages(id) ON DELETE CASCADE,
+  FOREIGN KEY (suite_id) REFERENCES test_suites(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_runs (
+  id TEXT PRIMARY KEY,
+  test_task_id TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  suite_id TEXT NOT NULL,
+  suite_key TEXT NOT NULL,
+  suite_name TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  round INTEGER NOT NULL DEFAULT 1,
+  parent_run_id TEXT,
+  rerun_mode TEXT NOT NULL DEFAULT 'full',
+  status TEXT NOT NULL DEFAULT 'queued',
+  artifact_json TEXT NOT NULL DEFAULT '{}',
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  note TEXT,
+  blocked_reason TEXT,
+  blocked_detail_json TEXT,
+  created_by_role TEXT NOT NULL,
+  created_by_name TEXT NOT NULL,
+  created_by_user_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  UNIQUE(project_id, seq),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_run_stages (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  stage_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  stage_order INTEGER NOT NULL,
+  mode TEXT NOT NULL,
+  failure_policy TEXT NOT NULL,
+  inherited INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  UNIQUE(run_id, stage_key),
+  FOREIGN KEY (run_id) REFERENCES test_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_executions (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  stage_key TEXT NOT NULL,
+  stage_order INTEGER NOT NULL,
+  case_key TEXT NOT NULL,
+  case_order INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  snapshot_json TEXT NOT NULL DEFAULT '{}',
+  status TEXT NOT NULL DEFAULT 'pending',
+  inherited INTEGER NOT NULL DEFAULT 0,
+  inherited_from_execution_id TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  agent_name TEXT,
+  host TEXT,
+  phase_note TEXT,
+  lease_minutes INTEGER NOT NULL DEFAULT 30,
+  lease_expires_at TEXT,
+  last_heartbeat_at TEXT,
+  claimed_at TEXT,
+  finished_at TEXT,
+  result TEXT,
+  summary TEXT,
+  error_detail TEXT,
+  metrics_json TEXT,
+  artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  skip_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(run_id, case_key),
+  FOREIGN KEY (run_id) REFERENCES test_runs(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS test_artifacts (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL,
+  execution_id TEXT,
+  project_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  storage_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  created_by_name TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES test_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_test_suites_project ON test_suites(project_id, suite_key);
+CREATE INDEX IF NOT EXISTS idx_test_stages_suite_order ON test_stages(suite_id, stage_order);
+CREATE INDEX IF NOT EXISTS idx_test_cases_stage_order ON test_cases(stage_id, case_order);
+CREATE INDEX IF NOT EXISTS idx_test_runs_project_created ON test_runs(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_test_runs_suite ON test_runs(suite_id, round);
+CREATE INDEX IF NOT EXISTS idx_test_run_stages_run ON test_run_stages(run_id, stage_order);
+CREATE INDEX IF NOT EXISTS idx_test_executions_run_status ON test_executions(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_test_executions_status_lease ON test_executions(status, lease_expires_at);
+CREATE INDEX IF NOT EXISTS idx_test_artifacts_run ON test_artifacts(run_id);
+CREATE INDEX IF NOT EXISTS idx_test_artifacts_execution ON test_artifacts(execution_id);
+`;
+
 function ensureColumn(db: Db, table: string, column: string, columnSql: string): void {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === column)) {
@@ -269,6 +440,14 @@ function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'tasks', 'reporter_user_id', 'reporter_user_id TEXT');
   ensureColumn(db, 'tasks', 'reporter_name', 'reporter_name TEXT');
   ensureColumn(db, 'events', 'actor_user_id', 'actor_user_id TEXT');
+  // APM-6 Test Hub (additive only)
+  ensureColumn(
+    db,
+    'projects',
+    'next_test_run_seq',
+    'next_test_run_seq INTEGER NOT NULL DEFAULT 1',
+  );
+  db.exec(TEST_HUB_SCHEMA_SQL);
 }
 
 export function openDatabase(dbPath: string): Db {

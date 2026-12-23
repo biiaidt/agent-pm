@@ -15,11 +15,20 @@ import {
   TaskTypeSchema,
   TestResultSchema,
   UpsertContextBlockSchema,
+  ClaimTestCaseSchema,
+  CreateTestRunSchema,
+  HeartbeatTestExecutionSchema,
+  ImportTestSuiteSchema,
+  RecoverStaleTestExecutionSchema,
+  ReportTestResultSchema,
+  TestArtifactKindSchema,
+  TestRunStatusSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
-import { isHttpError } from './errors.js';
+import { HttpError, isHttpError } from './errors.js';
 import type { AgentPmService } from './service.js';
+import type { TestHubService } from './test-hub.js';
 
 function jsonResult(data: unknown) {
   return {
@@ -53,7 +62,11 @@ async function runTool(fn: () => unknown) {
   }
 }
 
-export function createMcpServer(service: AgentPmService, actor: AuthActor): McpServer {
+export function createMcpServer(
+  service: AgentPmService,
+  actor: AuthActor,
+  testHub?: TestHubService,
+): McpServer {
   const server = new McpServer({
     name: 'agent-pm',
     version: '0.1.0',
@@ -333,13 +346,188 @@ export function createMcpServer(service: AgentPmService, actor: AuthActor): McpS
       runTool(() => service.reviewSubmission(submission_id, reviewInput, actor)),
   );
 
+  if (testHub) {
+    registerTestHubTools(server, testHub, actor);
+  }
+
   return server;
+}
+
+/**
+ * APM-6 Test Hub MCP tools (13). Role/project-scope enforcement lives in
+ * TestHubService so REST and MCP share identical 403/422 semantics.
+ */
+function registerTestHubTools(server: McpServer, testHub: TestHubService, actor: AuthActor): void {
+  server.registerTool(
+    'list_test_suites',
+    {
+      description: 'List Test Hub suites (pipelines) of a project with stage/case counts. Admin/orchestrator only (workers 403).',
+      inputSchema: { project_id: z.string().min(1) },
+    },
+    async ({ project_id }) => runTool(() => ({ suites: testHub.listSuites(project_id, actor) })),
+  );
+
+  server.registerTool(
+    'get_test_suite',
+    {
+      description: 'Fetch one Test Hub suite with ordered stages (serial/parallel, failure_policy) and cases. Admin/orchestrator only.',
+      inputSchema: { suite_id: z.string().min(1) },
+    },
+    async ({ suite_id }) => runTool(() => testHub.getSuite(suite_id, actor)),
+  );
+
+  server.registerTool(
+    'import_test_suites',
+    {
+      description:
+        'Idempotent JSON bulk upsert of suites/stages/cases keyed by suite_key/stage_key/case_key (prune=true deletes stages/cases absent from payload). Admin/orchestrator only; secrets rejected with 422.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        suites: z.array(ImportTestSuiteSchema).min(1).max(50),
+        prune: z.boolean().optional(),
+      },
+    },
+    async ({ project_id, ...payload }) => runTool(() => testHub.importSuites(project_id, payload, actor)),
+  );
+
+  server.registerTool(
+    'export_test_suites',
+    {
+      description: 'Export suites as import-compatible JSON (optionally a single suite_id). Admin/orchestrator only.',
+      inputSchema: { project_id: z.string().min(1), suite_id: z.string().optional() },
+    },
+    async ({ project_id, suite_id }) => runTool(() => testHub.exportSuites(project_id, { suite_id }, actor)),
+  );
+
+  server.registerTool(
+    'delete_test_suite',
+    {
+      description: 'Delete a Test Hub suite template (existing runs keep their frozen snapshot). Admin/orchestrator only.',
+      inputSchema: { suite_id: z.string().min(1) },
+    },
+    async ({ suite_id }) => runTool(() => testHub.deleteSuite(suite_id, actor)),
+  );
+
+  server.registerTool(
+    'create_test_run',
+    {
+      description:
+        'Create a Test Run for a released build: freezes enabled stages/cases and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). rerun_mode defaults to "full"; "from_failed" with a blocked parent_run_id inherits passed stages read-only and re-queues the failed stage onwards. Admin/orchestrator only.',
+      inputSchema: { project_id: z.string().min(1), ...CreateTestRunSchema.shape },
+    },
+    async ({ project_id, ...input }) => runTool(() => testHub.createTestRun(project_id, input, actor)),
+  );
+
+  server.registerTool(
+    'list_test_runs',
+    {
+      description: 'List Test Runs of a project (newest first). Admin/orchestrator only.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        suite_id: z.string().optional(),
+        status: TestRunStatusSchema.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+    },
+    async ({ project_id, ...filters }) =>
+      runTool(() => ({ runs: testHub.listTestRuns(project_id, filters, actor) })),
+  );
+
+  server.registerTool(
+    'get_test_run_status',
+    {
+      description:
+        'Real-time Test Run status grouped by stage: per-execution state, progress, warnings list, failures, pending finish_stage_then_block info, blocked detail and stale leases. Workers allowed within project scope.',
+      inputSchema: { test_task_id: z.string().min(1) },
+    },
+    async ({ test_task_id }) => runTool(() => testHub.getTestRunStatus(test_task_id, actor)),
+  );
+
+  server.registerTool(
+    'claim_next_test_case',
+    {
+      description:
+        'Atomically claim the next dispatchable test case of a run honoring stage order, serial one-at-a-time, parallel concurrency, depends_on and required_capabilities. Returns status assigned | wait_dependencies | pipeline_blocked | run_completed.',
+      inputSchema: { test_task_id: z.string().min(1), ...ClaimTestCaseSchema.shape },
+    },
+    async ({ test_task_id, ...input }) => runTool(() => testHub.claimNextTestCase(test_task_id, input, actor)),
+  );
+
+  server.registerTool(
+    'heartbeat_test_execution',
+    {
+      description: 'Extend the lease of a running test execution and update its phase note. should_abort=true when the run got blocked.',
+      inputSchema: { execution_id: z.string().min(1), ...HeartbeatTestExecutionSchema.shape },
+    },
+    async ({ execution_id, ...input }) =>
+      runTool(() => testHub.heartbeatTestExecution(execution_id, input, actor)),
+  );
+
+  server.registerTool(
+    'report_test_result',
+    {
+      description:
+        'Report passed | warning | failed for a running execution (summary, error_detail, metrics, artifact_ids). Applies: serial failed blocks immediately; parallel finish_stage_then_block (default) or fail_fast; warning never blocks (final passed_with_warnings). Secrets rejected with 422.',
+      inputSchema: { execution_id: z.string().min(1), ...ReportTestResultSchema.shape },
+    },
+    async ({ execution_id, ...input }) => runTool(() => testHub.reportTestResult(execution_id, input, actor)),
+  );
+
+  server.registerTool(
+    'recover_stale_test_execution',
+    {
+      description:
+        'Recover expired test execution leases (by execution_id, or all in a test_task_id): requeue (default) or fail. force=true overrides a still-valid lease. Admin/orchestrator only.',
+      inputSchema: {
+        execution_id: z.string().optional(),
+        test_task_id: z.string().optional(),
+        ...RecoverStaleTestExecutionSchema.shape,
+      },
+    },
+    async ({ execution_id, test_task_id, ...input }) =>
+      runTool(() => testHub.recoverStaleTestExecutions({ execution_id, test_task_id }, input, actor)),
+  );
+
+  server.registerTool(
+    'upload_test_artifact',
+    {
+      description:
+        'Upload base64 test evidence (screenshot/storyboard/video/log/report_json) for an execution; text files are secret-scanned (422). Returns artifact id to pass in report_test_result.artifact_ids.',
+      inputSchema: {
+        execution_id: z.string().min(1),
+        filename: z.string().min(1).max(200),
+        mime_type: z.string().max(120).optional(),
+        kind: TestArtifactKindSchema.optional(),
+        content_base64: z.string().min(1),
+      },
+    },
+    async ({ execution_id, filename, mime_type, kind, content_base64 }) =>
+      runTool(() => {
+        const buffer = Buffer.from(content_base64, 'base64');
+        if (buffer.byteLength === 0) {
+          throw new HttpError(400, 'EMPTY_ARTIFACT', 'content_base64 decoded to an empty file');
+        }
+        return {
+          artifact: testHub.saveTestArtifact(
+            execution_id,
+            {
+              filename,
+              mime_type: mime_type ?? 'application/octet-stream',
+              kind: kind ?? 'other',
+              buffer,
+            },
+            actor,
+          ),
+        };
+      }),
+  );
 }
 
 export async function handleMcpRequest(
   request: Request,
   service: AgentPmService,
   actor: AuthActor,
+  testHub?: TestHubService,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response(
@@ -361,7 +549,7 @@ export async function handleMcpRequest(
     );
   }
 
-  const server = createMcpServer(service, actor);
+  const server = createMcpServer(service, actor, testHub);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

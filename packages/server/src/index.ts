@@ -29,6 +29,16 @@ const sweepTimer = setInterval(() => {
   } catch (err) {
     console.error('[agent-pm] Stale sweep error:', err);
   }
+  try {
+    const recovered = instance.testHub.sweepExpiredExecutions();
+    if (recovered.length > 0) {
+      console.log(
+        `[agent-pm] Recovered ${recovered.length} expired test execution lease(s): ${recovered.join(', ')}`,
+      );
+    }
+  } catch (err) {
+    console.error('[agent-pm] Test execution sweep error:', err);
+  }
 }, config.staleSweepIntervalMs);
 sweepTimer.unref();
 

@@ -3,7 +3,9 @@ import path from 'node:path';
 import {
   ArtifactKindSchema,
   LoginSchema,
+  TestArtifactKindSchema,
   type ArtifactKind,
+  type TestArtifactKind,
   type UserRole,
 } from '@agent-pm/shared';
 import { Hono, type Context } from 'hono';
@@ -30,6 +32,7 @@ import {
   MAX_ARTIFACT_BYTES,
   MAX_SUBMISSION_ATTACHMENT_BYTES,
 } from './service.js';
+import { TestHubService } from './test-hub.js';
 
 type Variables = {
   actor: AuthActor;
@@ -121,6 +124,7 @@ export interface AppInstance {
   config: ServerConfig;
   db: Db;
   service: AgentPmService;
+  testHub: TestHubService;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
 }
@@ -141,6 +145,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   const service = new AgentPmService(db, config.artifactsDir);
+  const testHub = new TestHubService(db, config.artifactsDir);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -798,6 +803,230 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json({ record: service.revokeToken(requireParam(c, 'id'), c.get('actor')) });
   });
 
+  // --- Test Hub (APM-6) ---
+  // Templates: suites / stages / cases (admin/orchestrator write; worker forbidden)
+  app.get('/api/projects/:id/test-suites', requireAuth, (c) => {
+    return c.json({ suites: testHub.listSuites(requireParam(c, 'id'), c.get('actor')) });
+  });
+
+  app.post('/api/projects/:id/test-suites', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.createSuite(requireParam(c, 'id'), body, c.get('actor')), 201);
+  });
+
+  app.post('/api/projects/:id/test-suites/import', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.importSuites(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.get('/api/projects/:id/test-suites/export', requireAuth, (c) => {
+    return c.json(
+      testHub.exportSuites(
+        requireParam(c, 'id'),
+        { suite_id: c.req.query('suite_id') || undefined },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/test-suites/:suiteId', requireAuth, (c) => {
+    return c.json(testHub.getSuite(requireParam(c, 'suiteId'), c.get('actor')));
+  });
+
+  app.get('/api/test-suites/:suiteId/export', requireAuth, (c) => {
+    return c.json(testHub.exportSuiteById(requireParam(c, 'suiteId'), c.get('actor')));
+  });
+
+  app.patch('/api/test-suites/:suiteId', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.updateSuite(requireParam(c, 'suiteId'), body, c.get('actor')));
+  });
+
+  app.delete('/api/test-suites/:suiteId', requireAuth, (c) => {
+    return c.json(testHub.deleteSuite(requireParam(c, 'suiteId'), c.get('actor')));
+  });
+
+  app.post('/api/test-suites/:suiteId/stages', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.createStage(requireParam(c, 'suiteId'), body, c.get('actor')), 201);
+  });
+
+  app.patch('/api/test-stages/:stageId', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.updateStage(requireParam(c, 'stageId'), body, c.get('actor')));
+  });
+
+  app.delete('/api/test-stages/:stageId', requireAuth, (c) => {
+    return c.json(testHub.deleteStage(requireParam(c, 'stageId'), c.get('actor')));
+  });
+
+  app.post('/api/test-stages/:stageId/cases', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.createCase(requireParam(c, 'stageId'), body, c.get('actor')), 201);
+  });
+
+  app.patch('/api/test-cases/:caseId', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.updateCase(requireParam(c, 'caseId'), body, c.get('actor')));
+  });
+
+  app.delete('/api/test-cases/:caseId', requireAuth, (c) => {
+    return c.json(testHub.deleteCase(requireParam(c, 'caseId'), c.get('actor')));
+  });
+
+  // Runs
+  app.get('/api/projects/:id/test-runs', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    return c.json({
+      runs: testHub.listTestRuns(
+        requireParam(c, 'id'),
+        {
+          suite_id: c.req.query('suite_id') || undefined,
+          status: c.req.query('status') || undefined,
+          limit: limitRaw ? Number.parseInt(limitRaw, 10) || undefined : undefined,
+        },
+        c.get('actor'),
+      ),
+    });
+  });
+
+  app.post('/api/projects/:id/test-runs', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.createTestRun(requireParam(c, 'id'), body, c.get('actor')), 201);
+  });
+
+  app.get('/api/test-runs/:testTaskId', requireAuth, (c) => {
+    return c.json(testHub.getTestRunStatus(requireParam(c, 'testTaskId'), c.get('actor')));
+  });
+
+  app.get('/api/test-runs/:testTaskId/status', requireAuth, (c) => {
+    return c.json(testHub.getTestRunStatus(requireParam(c, 'testTaskId'), c.get('actor')));
+  });
+
+  app.post('/api/test-runs/:testTaskId/claim', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.claimNextTestCase(requireParam(c, 'testTaskId'), body, c.get('actor')));
+  });
+
+  app.post('/api/test-runs/:testTaskId/recover-stale', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.recoverStaleTestExecutions(
+        { test_task_id: requireParam(c, 'testTaskId') },
+        body,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  // Executions
+  app.post('/api/test-executions/:executionId/heartbeat', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.heartbeatTestExecution(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/report', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.reportTestResult(requireParam(c, 'executionId'), body, c.get('actor')));
+  });
+
+  app.post('/api/test-executions/:executionId/recover', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.recoverStaleTestExecutions(
+        { execution_id: requireParam(c, 'executionId') },
+        body,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/artifacts', requireAuth, async (c) => {
+    const executionId = requireParam(c, 'executionId');
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    const contentLengthHeader = c.req.header('content-length');
+    if (contentLengthHeader) {
+      const len = Number.parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(len) && len > MAX_ARTIFACT_BYTES * 1.4 + 1024 * 1024) {
+        throw new HttpError(413, 'ARTIFACT_TOO_LARGE', 'Request exceeds artifact upload limit');
+      }
+    }
+    let filename: string;
+    let mimeType: string;
+    let kindRaw: unknown;
+    let buffer: Buffer;
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await c.req.formData();
+      const fileEntry = formData.get('file');
+      if (!fileEntry || typeof fileEntry === 'string') {
+        throw new HttpError(400, 'MISSING_FILE', 'multipart form field "file" is required');
+      }
+      const filenameOverride = formData.get('filename');
+      filename =
+        typeof filenameOverride === 'string' && filenameOverride.trim()
+          ? filenameOverride.trim()
+          : fileEntry.name || 'artifact.bin';
+      mimeType = fileEntry.type || 'application/octet-stream';
+      const k = formData.get('kind');
+      kindRaw = typeof k === 'string' && k ? k : 'other';
+      buffer = Buffer.from(await fileEntry.arrayBuffer());
+    } else if (contentType.includes('application/json')) {
+      const body = (await readJsonBody(c)) as {
+        filename?: unknown;
+        mime_type?: unknown;
+        kind?: unknown;
+        content_base64?: unknown;
+      };
+      if (typeof body.filename !== 'string' || !body.filename.trim()) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"filename" string is required');
+      }
+      if (typeof body.content_base64 !== 'string') {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"content_base64" string is required');
+      }
+      filename = body.filename.trim();
+      mimeType =
+        typeof body.mime_type === 'string' && body.mime_type.trim()
+          ? body.mime_type.trim()
+          : 'application/octet-stream';
+      kindRaw = body.kind ?? 'other';
+      buffer = Buffer.from(body.content_base64, 'base64');
+    } else {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_MEDIA_TYPE',
+        'Upload test artifact using multipart/form-data or application/json (content_base64)',
+      );
+    }
+    const kindParsed = TestArtifactKindSchema.safeParse(kindRaw);
+    if (!kindParsed.success) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid test artifact kind');
+    }
+    const artifact = testHub.saveTestArtifact(
+      executionId,
+      { filename, mime_type: mimeType, kind: kindParsed.data as TestArtifactKind, buffer },
+      c.get('actor'),
+    );
+    return c.json({ artifact }, 201);
+  });
+
+  app.get('/api/test-artifacts/:id', requireAuth, (c) => {
+    const { meta, buffer } = testHub.readTestArtifact(requireParam(c, 'id'), c.get('actor'));
+    const inline = meta.mime_type.startsWith('image/') || meta.mime_type.startsWith('video/');
+    return new Response(new Uint8Array(buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': meta.mime_type,
+        'Content-Length': String(buffer.byteLength),
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${meta.filename.replace(/"/g, '_')}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'X-Content-SHA256': meta.sha256,
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
+  });
+
   // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
     const actor = authenticateBearer(db, c.req.header('authorization'));
@@ -807,7 +1036,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         401,
       );
     }
-    return handleMcpRequest(c.req.raw, service, actor);
+    return handleMcpRequest(c.req.raw, service, actor, testHub);
   });
 
   // Unknown API routes return 404 JSON rather than SPA index.html
@@ -861,6 +1090,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     config,
     db,
     service,
+    testHub,
     loginRateLimiter,
     close: () => {
       db.close();
