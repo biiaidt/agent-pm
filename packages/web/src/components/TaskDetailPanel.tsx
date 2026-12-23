@@ -21,7 +21,6 @@ import {
   AlertCircle,
   Loader2,
   Eye,
-  ExternalLink,
   Copy,
   Check,
 } from 'lucide-react';
@@ -52,6 +51,8 @@ import {
   TaskStatusBadge,
   TaskTypeBadge,
 } from './Badges';
+import { FormattedText } from './FormattedText';
+import { ImageLightbox } from './ImageLightbox';
 
 interface TaskDetailPanelProps {
   taskKey: string | null;
@@ -339,18 +340,18 @@ export function TaskDetailPanel({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[2px]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <aside
         data-testid="task-detail-panel"
-        className="w-full max-w-4xl h-full bg-[#0b0e14] border-l border-[#232c3d] shadow-2xl flex flex-col"
+        className="w-full md:max-w-4xl h-[100dvh] bg-[#0b0e14] md:border-l border-[#232c3d] shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Sticky Header */}
-        <header className="px-5 py-3.5 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header className="px-3.5 sm:px-5 py-3 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
             <span className="font-mono text-sm font-bold text-sky-400 shrink-0">
               {taskKey}
             </span>
@@ -363,13 +364,14 @@ export function TaskDetailPanel({
               </>
             )}
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {task && isAdmin && !confirmDelete && (
               <button
                 type="button"
                 onClick={() => setConfirmDelete(true)}
-                className="p-1.5 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition cursor-pointer"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition cursor-pointer"
                 title="删除任务"
+                aria-label="删除任务"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -396,16 +398,18 @@ export function TaskDetailPanel({
             )}
             <button
               type="button"
+              data-testid="task-detail-close-btn"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer"
+              aria-label="关闭任务详情"
+              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 -mr-1.5 md:mr-0 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5 md:w-4 md:h-4" />
             </button>
           </div>
         </header>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 sm:p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:pb-5 space-y-4 sm:space-y-5 min-w-0">
           {loading && !detail && (
             <div className="py-16 flex flex-col items-center justify-center text-slate-400 gap-2">
               <Loader2 className="w-5 h-5 animate-spin text-sky-400" />
@@ -458,11 +462,11 @@ export function TaskDetailPanel({
           {task && (
             <>
               {/* Title & Quick Controls */}
-              <div className="space-y-3">
-                <h2 className="text-lg font-semibold text-slate-100 leading-snug">
+              <div className="space-y-3 min-w-0">
+                <h2 className="text-base sm:text-lg font-semibold text-slate-100 leading-snug break-words">
                   {task.title}
                 </h2>
-                <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 text-xs">
                   {isAdmin ? (
                     <>
                       <div className="flex items-center gap-1.5">
@@ -471,7 +475,7 @@ export function TaskDetailPanel({
                           disabled={updatingMeta}
                           value={task.status}
                           onChange={(e) => handleStatusChange(e.target.value as TaskStatus)}
-                          className="px-2 py-1 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                          className="min-h-[40px] md:min-h-0 px-2.5 md:px-2 py-1.5 md:py-1 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
                         >
                           {(Object.keys(TASK_STATUS_META) as TaskStatus[]).map((s) => (
                             <option key={s} value={s}>
@@ -485,7 +489,7 @@ export function TaskDetailPanel({
                         type="button"
                         disabled={updatingMeta}
                         onClick={handleToggleAutoDispatch}
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-xs transition cursor-pointer ${
+                        className={`inline-flex items-center gap-1 min-h-[40px] md:min-h-0 px-3 md:px-2.5 py-1.5 md:py-1 rounded-md border text-xs transition cursor-pointer ${
                           task.auto_dispatch
                             ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
                             : 'bg-[#11161f] border-[#232c3d] text-slate-400'
@@ -578,12 +582,12 @@ export function TaskDetailPanel({
 
                   {/* 3 Action Buttons (admin only) */}
                   {isAdmin ? (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 pt-1">
                       <button
                         type="button"
                         disabled={submittingFeedback}
                         onClick={handleVerifyPass}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                        className="w-full sm:w-auto min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         真机实测通过
@@ -594,7 +598,7 @@ export function TaskDetailPanel({
                           setFeedbackMode(feedbackMode === 'reopen' ? 'none' : 'reopen');
                           setFeedbackPriority(task.priority);
                         }}
-                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        className={`w-full sm:w-auto min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
                           feedbackMode === 'reopen'
                             ? 'bg-amber-500/25 border-amber-400 text-amber-100'
                             : 'bg-[#11161f] hover:bg-amber-500/15 border-amber-500/40 text-amber-200'
@@ -612,7 +616,7 @@ export function TaskDetailPanel({
                           setFeedbackPriority(Math.min(task.priority, 1));
                           if (!bugTitle) setBugTitle(`[真机反馈] ${task.title}`);
                         }}
-                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                        className={`w-full sm:w-auto min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
                           feedbackMode === 'file_bug'
                             ? 'bg-rose-500/25 border-rose-400 text-rose-100'
                             : 'bg-[#11161f] hover:bg-rose-500/15 border-rose-500/40 text-rose-200'
@@ -628,119 +632,148 @@ export function TaskDetailPanel({
                     </div>
                   )}
 
-                  {/* Expandable Feedback Form */}
+                  {/* Feedback Form: Bottom Sheet on mobile (< md), inline panel on desktop (>= md) */}
                   {isAdmin && feedbackMode !== 'none' && (
-                    <div className="rounded-xl bg-[#0b0e14] border border-[#232c3d] p-4 space-y-3 mt-2">
-                      {feedbackMode === 'file_bug' && (
-                        <div>
-                          <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                            Bug 标题
-                          </label>
-                          <input
-                            value={bugTitle}
-                            onChange={(e) => setBugTitle(e.target.value)}
-                            className="w-full px-3 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-rose-500/70"
-                          />
+                    <div
+                      className="fixed inset-0 z-[60] flex items-end bg-black/75 backdrop-blur-sm md:static md:inset-auto md:z-auto md:block md:bg-transparent md:backdrop-blur-none"
+                      onMouseDown={(e) => {
+                        if (e.target === e.currentTarget) setFeedbackMode('none');
+                      }}
+                    >
+                      <div
+                        data-testid="device-feedback-form"
+                        className="w-full bg-[#11161f] md:bg-[#0b0e14] border-t md:border border-[#232c3d] rounded-t-2xl md:rounded-xl max-h-[90dvh] md:max-h-none flex flex-col md:block mt-0 md:mt-2 shadow-2xl md:shadow-none overflow-hidden"
+                      >
+                        <div className="pt-2 pb-0.5 flex justify-center md:hidden shrink-0">
+                          <span className="w-10 h-1 rounded-full bg-slate-600/80" />
                         </div>
-                      )}
-
-                      <div>
-                        <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                          {feedbackMode === 'reopen'
-                            ? '回炉修改意见 / 复现现象'
-                            : 'Bug 复现步骤与预期行为'}
-                        </label>
-                        <textarea
-                          rows={3}
-                          value={feedbackText}
-                          onChange={(e) => setFeedbackText(e.target.value)}
-                          placeholder="描述真机环境、操作步骤、实际异常..."
-                          className="w-full px-3 py-2 rounded-lg bg-[#11161f] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
-                        />
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[11px] text-slate-400">优先级:</span>
-                          <select
-                            value={feedbackPriority}
-                            onChange={(e) => setFeedbackPriority(Number(e.target.value))}
-                            className="px-2 py-1 rounded bg-[#11161f] border border-[#232c3d] text-xs font-mono text-slate-200"
+                        <div className="flex md:hidden items-center justify-between px-4 py-3 border-b border-[#232c3d] shrink-0">
+                          <h4 className="text-sm font-semibold text-slate-100">
+                            {feedbackMode === 'reopen' ? '真机反馈：回炉重做' : '真机反馈：提关联 Bug'}
+                          </h4>
+                          <button
+                            type="button"
+                            onClick={() => setFeedbackMode('none')}
+                            aria-label="关闭真机反馈抽屉"
+                            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] -mr-2 text-slate-400 hover:text-slate-100 cursor-pointer"
                           >
-                            {[0, 1, 2, 3].map((p) => (
-                              <option key={p} value={p}>
-                                {PRIORITY_META[p].label}
-                              </option>
-                            ))}
-                          </select>
+                            <X className="w-5 h-5" />
+                          </button>
                         </div>
 
-                        {feedbackMode === 'file_bug' && (
-                          <div className="flex flex-wrap items-center gap-1">
-                            {CAPABILITY_PRESETS.map((cap) => (
-                              <button
-                                key={cap}
-                                type="button"
-                                onClick={() => toggleArr(bugCaps, setBugCaps, cap)}
-                                className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                                  bugCaps.includes(cap)
-                                    ? 'bg-sky-500/20 border-sky-500/45 text-sky-200'
-                                    : 'bg-[#11161f] border-[#232c3d] text-slate-500'
-                                }`}
-                              >
-                                {cap}
-                              </button>
-                            ))}
+                        <div className="flex-1 overflow-y-auto overscroll-contain p-4 space-y-3">
+                          {feedbackMode === 'file_bug' && (
+                            <div>
+                              <label className="block text-xs md:text-[11px] font-medium text-slate-400 mb-1">
+                                Bug 标题
+                              </label>
+                              <input
+                                value={bugTitle}
+                                onChange={(e) => setBugTitle(e.target.value)}
+                                className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] md:bg-[#11161f] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-rose-500/70"
+                              />
+                            </div>
+                          )}
+
+                          <div>
+                            <label className="block text-xs md:text-[11px] font-medium text-slate-400 mb-1">
+                              {feedbackMode === 'reopen'
+                                ? '回炉修改意见 / 复现现象'
+                                : 'Bug 复现步骤与预期行为'}
+                            </label>
+                            <textarea
+                              rows={3}
+                              value={feedbackText}
+                              onChange={(e) => setFeedbackText(e.target.value)}
+                              placeholder="描述真机环境、操作步骤、实际异常..."
+                              className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] md:bg-[#11161f] border border-[#232c3d] text-base md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
+                            />
                           </div>
-                        )}
-                      </div>
 
-                      {feedbackMode === 'file_bug' && project.repos.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] text-slate-400">目标仓库:</span>
-                          {project.repos.map((r) => (
-                            <button
-                              key={r.name}
-                              type="button"
-                              onClick={() => toggleArr(bugRepos, setBugRepos, r.name)}
-                              className={`px-2 py-0.5 rounded text-[10px] font-mono border cursor-pointer ${
-                                bugRepos.includes(r.name)
-                                  ? 'bg-indigo-500/20 border-indigo-500/45 text-indigo-200'
-                                  : 'bg-[#11161f] border-[#232c3d] text-slate-500'
-                              }`}
-                            >
-                              {r.name}
-                            </button>
-                          ))}
+                          <div className="flex flex-wrap items-center gap-3">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs md:text-[11px] text-slate-400">优先级:</span>
+                              <select
+                                value={feedbackPriority}
+                                onChange={(e) => setFeedbackPriority(Number(e.target.value))}
+                                className="min-h-[44px] md:min-h-0 px-3 md:px-2 py-1.5 md:py-1 rounded-lg md:rounded bg-[#0b0e14] md:bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-200"
+                              >
+                                {[0, 1, 2, 3].map((p) => (
+                                  <option key={p} value={p}>
+                                    {PRIORITY_META[p].label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {feedbackMode === 'file_bug' && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {CAPABILITY_PRESETS.map((cap) => (
+                                  <button
+                                    key={cap}
+                                    type="button"
+                                    onClick={() => toggleArr(bugCaps, setBugCaps, cap)}
+                                    className={`px-2.5 py-1.5 md:px-2 md:py-0.5 rounded text-xs md:text-[10px] font-mono border cursor-pointer ${
+                                      bugCaps.includes(cap)
+                                        ? 'bg-sky-500/20 border-sky-500/45 text-sky-200'
+                                        : 'bg-[#0b0e14] md:bg-[#11161f] border-[#232c3d] text-slate-500'
+                                    }`}
+                                  >
+                                    {cap}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          {feedbackMode === 'file_bug' && project.repos.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs md:text-[11px] text-slate-400">目标仓库:</span>
+                              {project.repos.map((r) => (
+                                <button
+                                  key={r.name}
+                                  type="button"
+                                  onClick={() => toggleArr(bugRepos, setBugRepos, r.name)}
+                                  className={`px-2.5 py-1.5 md:px-2 md:py-0.5 rounded text-xs md:text-[10px] font-mono border cursor-pointer ${
+                                    bugRepos.includes(r.name)
+                                      ? 'bg-indigo-500/20 border-indigo-500/45 text-indigo-200'
+                                      : 'bg-[#0b0e14] md:bg-[#11161f] border-[#232c3d] text-slate-500'
+                                  }`}
+                                >
+                                  {r.name}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
-                      )}
 
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setFeedbackMode('none')}
-                          className="px-3 py-1.5 rounded-lg text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                        >
-                          取消
-                        </button>
-                        <button
-                          type="button"
-                          disabled={submittingFeedback}
-                          onClick={
-                            feedbackMode === 'reopen' ? handleReopen : handleFileBug
-                          }
-                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer ${
-                            feedbackMode === 'reopen'
-                              ? 'bg-amber-400 hover:bg-amber-300'
-                              : 'bg-rose-400 hover:bg-rose-300'
-                          }`}
-                        >
-                          {submittingFeedback
-                            ? '提交中...'
-                            : feedbackMode === 'reopen'
-                              ? '确认回炉重做'
-                              : '确认创建关联 Bug'}
-                        </button>
+                        <div className="shrink-0 px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-4 md:pt-0 border-t border-[#232c3d] md:border-t-0 bg-[#0e131b] md:bg-transparent flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setFeedbackMode('none')}
+                            className="flex-1 md:flex-none min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg text-xs text-slate-300 md:text-slate-400 hover:text-slate-200 bg-[#161c28] md:bg-transparent border border-[#232c3d] md:border-transparent cursor-pointer"
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            disabled={submittingFeedback}
+                            onClick={
+                              feedbackMode === 'reopen' ? handleReopen : handleFileBug
+                            }
+                            className={`flex-1 md:flex-none min-h-[44px] md:min-h-0 px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-semibold text-slate-950 disabled:opacity-50 cursor-pointer ${
+                              feedbackMode === 'reopen'
+                                ? 'bg-amber-400 hover:bg-amber-300'
+                                : 'bg-rose-400 hover:bg-rose-300'
+                            }`}
+                          >
+                            {submittingFeedback
+                              ? '提交中...'
+                              : feedbackMode === 'reopen'
+                                ? '确认回炉重做'
+                                : '确认创建关联 Bug'}
+                          </button>
+                        </div>
                       </div>
                     </div>
                   )}
@@ -760,21 +793,19 @@ export function TaskDetailPanel({
               )}
 
               {/* Description & Acceptance Criteria */}
-              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                <div className="lg:col-span-2 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 min-w-0">
+                <div className="lg:col-span-2 min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
                   <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
                     需求说明
                   </h3>
                   {task.description ? (
-                    <pre className="text-xs text-slate-200 whitespace-pre-wrap font-sans leading-relaxed">
-                      {task.description}
-                    </pre>
+                    <FormattedText text={task.description} />
                   ) : (
                     <p className="text-xs text-slate-500">暂无详细描述</p>
                   )}
 
                   {task.acceptance_criteria.length > 0 && (
-                    <div className="pt-3 border-t border-[#232c3d]">
+                    <div className="pt-3 border-t border-[#232c3d] min-w-0">
                       <h4 className="text-xs font-semibold text-slate-300 mb-2">
                         验收标准 ({task.acceptance_criteria.length})
                       </h4>
@@ -782,12 +813,12 @@ export function TaskDetailPanel({
                         {task.acceptance_criteria.map((ac) => (
                           <li
                             key={ac.id}
-                            className="flex items-start gap-2 text-xs text-slate-200"
+                            className="flex items-start gap-2 text-xs text-slate-200 min-w-0"
                           >
                             <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-sky-300 shrink-0 mt-0.5">
                               {ac.id}
                             </span>
-                            <span className="leading-relaxed">{ac.text}</span>
+                            <span className="leading-relaxed break-words min-w-0">{ac.text}</span>
                           </li>
                         ))}
                       </ul>
@@ -796,7 +827,7 @@ export function TaskDetailPanel({
                 </div>
 
                 {/* Side Meta: Capabilities, Repos, Links */}
-                <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3.5 text-xs">
+                <div className="min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3.5 text-xs">
                   <div>
                     <div className="text-[11px] text-slate-500 mb-1.5">所需能力</div>
                     <div className="flex flex-wrap gap-1">
@@ -949,16 +980,16 @@ export function TaskDetailPanel({
 
               {/* Event Timeline */}
               {detail && detail.events.length > 0 && (
-                <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4">
+                <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 min-w-0">
                   <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider mb-3">
                     事件时间线 ({detail.events.length})
                   </h3>
-                  <div className="relative pl-4 space-y-3 before:absolute before:left-[5px] before:top-1.5 before:bottom-1.5 before:w-px before:bg-[#232c3d]">
+                  <div className="relative pl-4 space-y-3 min-w-0 before:absolute before:left-[5px] before:top-1.5 before:bottom-1.5 before:w-px before:bg-[#232c3d]">
                     {detail.events.map((ev) => (
-                      <div key={ev.id} className="relative text-xs">
+                      <div key={ev.id} className="relative text-xs min-w-0">
                         <span className="absolute -left-4 top-1.5 w-2.5 h-2.5 rounded-full bg-[#161c28] border border-sky-500/60" />
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-[11px] text-slate-200 font-medium">
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                          <span className="font-mono text-[11px] text-slate-200 font-medium break-all">
                             {ev.event_type}
                           </span>
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-[#161c28] border border-[#232c3d] text-slate-400">
@@ -976,7 +1007,7 @@ export function TaskDetailPanel({
                           </span>
                         </div>
                         {Object.keys(ev.payload).length > 0 && (
-                          <pre className="mt-1 px-2.5 py-1.5 rounded-md bg-[#0b0e14] border border-[#232c3d]/70 text-[11px] font-mono text-slate-400 overflow-x-auto">
+                          <pre className="mt-1 px-2.5 py-1.5 rounded-md bg-[#0b0e14] border border-[#232c3d]/70 text-[11px] font-mono text-slate-400 overflow-x-auto max-w-full">
                             {JSON.stringify(ev.payload, null, 2)}
                           </pre>
                         )}
@@ -992,42 +1023,13 @@ export function TaskDetailPanel({
 
       {/* Image Preview Lightbox */}
       {previewImage && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-6"
-          onClick={() => setPreviewImage(null)}
-        >
-          <div
-            className="max-w-4xl max-h-full flex flex-col bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#232c3d] text-xs">
-              <span className="font-mono text-slate-200">{previewImage.filename}</span>
-              <div className="flex items-center gap-2">
-                <a
-                  href={previewImage.download_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-sky-400 hover:text-sky-300"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  新窗口打开
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setPreviewImage(null)}
-                  className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <img
-              src={previewImage.download_url}
-              alt={previewImage.filename}
-              className="max-h-[80vh] object-contain bg-black"
-            />
-          </div>
-        </div>
+        <ImageLightbox
+          src={previewImage.download_url}
+          filename={previewImage.filename}
+          sizeBytes={previewImage.size_bytes}
+          showOpenInNewTab
+          onClose={() => setPreviewImage(null)}
+        />
       )}
     </div>
   );
@@ -1150,11 +1152,60 @@ function RunBundleView({
 
       {/* Requirement-to-Test Matrix */}
       {r && r.requirement_matrix.length > 0 && (
-        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden min-w-0">
           <div className="px-4 py-2.5 border-b border-[#232c3d] text-xs font-semibold text-slate-200">
             需求-测试对照矩阵 (Requirement Matrix)
           </div>
-          <div className="overflow-x-auto">
+          {/* Mobile stacked cards (< md) */}
+          <div className="md:hidden divide-y divide-[#232c3d]/70">
+            {r.requirement_matrix.map((item, idx) => {
+              const stStyle =
+                item.status === 'met'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : item.status === 'partial'
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                    : item.status === 'blocked_manual'
+                      ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                      : 'bg-red-500/15 text-red-300 border-red-500/30';
+              return (
+                <div key={idx} className="p-3.5 space-y-2 text-xs min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] font-semibold text-sky-300">
+                      {item.criterion_id}
+                    </span>
+                    <span
+                      className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-mono border ${stStyle}`}
+                    >
+                      {item.status}
+                    </span>
+                  </div>
+                  <div className="text-slate-100 leading-relaxed break-words">
+                    {item.criterion_text}
+                  </div>
+                  <div className="text-[11px] text-slate-400 break-words">
+                    用例: {item.test_case}
+                  </div>
+                  <div className="text-[11px] text-slate-300 bg-[#0b0e14] border border-[#232c3d]/80 rounded-lg p-2 break-words">
+                    {item.result}
+                  </div>
+                  {item.evidence_refs.length > 0 && (
+                    <div className="flex flex-wrap gap-1 max-w-full">
+                      {item.evidence_refs.map((ref, i) => (
+                        <span
+                          key={i}
+                          className="max-w-full overflow-x-auto px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[10px] text-slate-400 whitespace-nowrap"
+                        >
+                          {ref}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {/* Desktop table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-[#232c3d] bg-[#0b0e14]/50 text-[11px] text-slate-400">
@@ -1218,25 +1269,25 @@ function RunBundleView({
 
       {/* Build & Test Results */}
       {r && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
           {/* Build Results */}
-          <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+          <div className="min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
             <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
               <Terminal className="w-3.5 h-3.5 text-cyan-400" />
               构建结果 (Build Results)
             </h4>
-            <div className="space-y-2">
+            <div className="space-y-2 min-w-0">
               {r.build_results.map((br, idx) => (
                 <div
                   key={idx}
-                  className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1"
+                  className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1.5 min-w-0"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-slate-200">
+                    <span className="font-mono font-semibold text-slate-200 truncate">
                       {br.repo}
                     </span>
                     <span
-                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${
                         br.exit_code === 0
                           ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
                           : 'bg-red-500/15 border-red-500/35 text-red-300'
@@ -1245,18 +1296,20 @@ function RunBundleView({
                       exit {br.exit_code}
                     </span>
                   </div>
-                  <code className="block text-[11px] font-mono text-slate-400 break-all">
-                    $ {br.command}
-                  </code>
+                  <div className="overflow-x-auto max-w-full rounded bg-[#11161f]/60 px-2 py-1">
+                    <code className="block text-[11px] font-mono text-slate-400 whitespace-pre">
+                      $ {br.command}
+                    </code>
+                  </div>
                   <div className="flex flex-wrap gap-2 text-[10px] font-mono text-slate-500">
-                    {br.branch && <span>branch: {br.branch}</span>}
+                    {br.branch && <span className="break-all">branch: {br.branch}</span>}
                     {br.commit_sha && <span>sha: {br.commit_sha.slice(0, 8)}</span>}
                     {br.duration_ms !== undefined && (
                       <span>{(br.duration_ms / 1000).toFixed(1)}s</span>
                     )}
                   </div>
                   {br.notes && (
-                    <p className="text-[11px] text-slate-300 pt-0.5">{br.notes}</p>
+                    <p className="text-[11px] text-slate-300 pt-0.5 break-words">{br.notes}</p>
                   )}
                 </div>
               ))}
@@ -1264,12 +1317,12 @@ function RunBundleView({
           </div>
 
           {/* Test Results */}
-          <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+          <div className="min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
             <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
               <FlaskConical className="w-3.5 h-3.5 text-teal-400" />
               L1 / L2 / L3 测试结果
             </h4>
-            <div className="space-y-2">
+            <div className="space-y-2 min-w-0">
               {r.test_results.map((tr, idx) => {
                 const lvlColor =
                   tr.level === 'L1_unit'
@@ -1280,20 +1333,20 @@ function RunBundleView({
                 return (
                   <div
                     key={idx}
-                    className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1.5"
+                    className="p-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1.5 min-w-0"
                   >
                     <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         <span
-                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${lvlColor}`}
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded border shrink-0 ${lvlColor}`}
                         >
                           {tr.level}
                         </span>
-                        <span className="font-medium text-slate-200">{tr.name}</span>
+                        <span className="font-medium text-slate-200 break-words">{tr.name}</span>
                       </div>
                       {tr.exit_code !== undefined && (
                         <span
-                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                          className={`font-mono text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
                             tr.exit_code === 0
                               ? 'text-emerald-300 bg-emerald-500/10'
                               : 'text-red-300 bg-red-500/10'
@@ -1304,11 +1357,13 @@ function RunBundleView({
                       )}
                     </div>
                     {tr.command && (
-                      <code className="block text-[11px] font-mono text-slate-500 break-all">
-                        $ {tr.command}
-                      </code>
+                      <div className="overflow-x-auto max-w-full rounded bg-[#11161f]/60 px-2 py-1">
+                        <code className="block text-[11px] font-mono text-slate-400 whitespace-pre">
+                          $ {tr.command}
+                        </code>
+                      </div>
                     )}
-                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                    <p className="text-[11px] text-slate-300 leading-relaxed break-words">
                       {tr.summary}
                     </p>
                     {(tr.passed_count !== undefined || tr.failed_count !== undefined) && (
@@ -1332,7 +1387,7 @@ function RunBundleView({
                         <div className="text-[10px] text-amber-300 font-medium mb-1">
                           人工步骤 (manual_steps):
                         </div>
-                        <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-300">
+                        <ol className="list-decimal list-inside space-y-0.5 text-[11px] text-slate-300 break-words">
                           {tr.manual_steps.map((step, i) => (
                             <li key={i}>{step}</li>
                           ))}
@@ -1349,23 +1404,23 @@ function RunBundleView({
 
       {/* Diff File Summary */}
       {r && r.diff_summary.repos.length > 0 && (
-        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5">
+        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2.5 min-w-0">
           <h4 className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
             <FileCode2 className="w-3.5 h-3.5 text-indigo-400" />
             代码变更摘要 (Diff Summary)
           </h4>
-          <div className="space-y-2.5">
+          <div className="space-y-2.5 min-w-0">
             {r.diff_summary.repos.map((ds, idx) => (
               <div
                 key={idx}
-                className={`p-3 rounded-lg border text-xs ${
+                className={`p-3 rounded-lg border text-xs min-w-0 ${
                   ds.touched_existing_tests
                     ? 'bg-amber-500/8 border-amber-500/45'
                     : 'bg-[#0b0e14] border-[#232c3d]'
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-mono font-semibold text-slate-100">
                       {ds.repo}
                     </span>
@@ -1382,11 +1437,11 @@ function RunBundleView({
                     <span className="text-red-400">-{ds.deletions}</span>
                   </div>
                 </div>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex flex-wrap gap-1.5 max-w-full">
                   {ds.changed_files.map((file, i) => (
                     <span
                       key={i}
-                      className="px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] font-mono text-[10px] text-slate-300"
+                      className="max-w-full overflow-x-auto whitespace-nowrap px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] font-mono text-[10px] text-slate-300"
                     >
                       {file}
                     </span>
@@ -1416,17 +1471,20 @@ function RunBundleView({
                   {isImg && (
                     <button
                       type="button"
+                      data-testid={`artifact-image-preview-${art.id}`}
                       onClick={() => onPreviewImage(art)}
-                      className="relative group rounded-md overflow-hidden border border-[#232c3d] bg-black h-32 w-full cursor-pointer"
+                      className="relative group rounded-md overflow-hidden border border-[#232c3d] bg-black h-36 sm:h-32 w-full cursor-pointer"
                     >
                       <img
                         src={art.download_url}
                         alt={art.filename}
                         className="w-full h-full object-cover"
                       />
-                      <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center text-white text-xs gap-1">
-                        <Eye className="w-4 h-4" />
-                        放大预览
+                      <span className="absolute inset-0 bg-black/40 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-end sm:items-center justify-end sm:justify-center p-2 sm:p-0">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 text-white text-[11px] font-medium">
+                          <Eye className="w-3.5 h-3.5" />
+                          全屏预览
+                        </span>
                       </span>
                     </button>
                   )}

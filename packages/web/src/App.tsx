@@ -14,6 +14,8 @@ import {
   Inbox,
   Menu,
   X,
+  MoreHorizontal,
+  UserCircle2,
 } from 'lucide-react';
 import type {
   ActorRole,
@@ -245,23 +247,25 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen h-screen flex bg-[#0b0e14] text-slate-100 overflow-hidden">
+    <div className="min-h-[100dvh] h-[100dvh] flex bg-[#0b0e14] text-slate-100 overflow-hidden">
       {/* Mobile Sidebar Backdrop */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/60 md:hidden"
+          data-testid="mobile-drawer-backdrop"
+          className="fixed inset-0 z-30 bg-black/65 backdrop-blur-[1px] md:hidden"
           onClick={() => setMobileMenuOpen(false)}
         />
       )}
 
       {/* Compact Left Sidebar (slide-over drawer on < md so narrow viewports never clip main content) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
+        data-testid="app-sidebar"
+        className={`fixed inset-y-0 left-0 z-40 w-[280px] max-w-[85vw] md:w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
         {/* Brand */}
-        <div className="px-4 py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2">
+        <div className="px-4 py-3 md:py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-7 h-7 rounded-lg bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
               <Terminal className="w-4 h-4 text-sky-400" />
@@ -276,10 +280,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setMobileMenuOpen(false)}
-            className="p-1 rounded-lg text-slate-400 hover:text-slate-100 md:hidden cursor-pointer"
+            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] -mr-2 rounded-lg text-slate-400 hover:text-slate-100 md:hidden cursor-pointer"
             aria-label="关闭导航菜单"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
@@ -292,8 +296,11 @@ export default function App() {
             {isAdmin && (
               <button
                 type="button"
-                onClick={() => setShowCreateProject(true)}
-                className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setShowCreateProject(true);
+                }}
+                className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer py-1"
                 title="新建项目"
               >
                 <Plus className="w-3 h-3" />
@@ -308,8 +315,9 @@ export default function App() {
               onChange={(e) => {
                 setActiveProjectId(e.target.value);
                 setSelectedTaskKey(null);
+                setMobileMenuOpen(false);
               }}
-              className="w-full px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-medium text-slate-100 focus:outline-none focus:border-sky-500/70"
+              className="w-full min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-medium text-slate-100 focus:outline-none focus:border-sky-500/70"
             >
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -320,8 +328,11 @@ export default function App() {
           ) : isAdmin ? (
             <button
               type="button"
-              onClick={() => setShowCreateProject(true)}
-              className="w-full px-2.5 py-2 rounded-lg border border-dashed border-[#2d394f] text-xs text-slate-400 hover:text-sky-300 hover:border-sky-500/50 transition cursor-pointer"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setShowCreateProject(true);
+              }}
+              className="w-full min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-lg border border-dashed border-[#2d394f] text-xs text-slate-400 hover:text-sky-300 hover:border-sky-500/50 transition cursor-pointer"
             >
               + 创建首个项目
             </button>
@@ -339,16 +350,17 @@ export default function App() {
               type="button"
               data-testid="sidebar-submit-issue-btn"
               onClick={() => {
+                setMobileMenuOpen(false);
                 setEditingSubmission(null);
                 setShowSubmitIssue(true);
               }}
-              className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+              className="w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5">
                 <Plus className="w-3.5 h-3.5" />
                 提交问题
               </span>
-              <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/15">
+              <kbd className="hidden md:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/15">
                 N
               </kbd>
             </button>
@@ -360,7 +372,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleNavClick('cockpit')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
               nav === 'cockpit'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -382,7 +394,7 @@ export default function App() {
             type="button"
             onClick={() => handleNavClick('submissions')}
             data-testid="nav-submissions-btn"
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
               nav === 'submissions'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -402,7 +414,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleNavClick('device_test')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
               nav === 'device_test'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -422,7 +434,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleNavClick('context')}
-            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
               nav === 'context'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -439,8 +451,9 @@ export default function App() {
               </div>
               <button
                 type="button"
+                data-testid="nav-users-btn"
                 onClick={() => handleNavClick('users')}
-                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
                   nav === 'users'
                     ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -452,8 +465,9 @@ export default function App() {
 
               <button
                 type="button"
+                data-testid="nav-tokens-btn"
                 onClick={() => handleNavClick('tokens')}
-                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
                   nav === 'tokens'
                     ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -467,7 +481,7 @@ export default function App() {
         </nav>
 
         {/* User Footer / Personal Menu */}
-        <div className="p-3 border-t border-[#232c3d] space-y-2">
+        <div className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-xs font-medium text-slate-200 truncate">
@@ -481,21 +495,26 @@ export default function App() {
             <div className="flex items-center gap-1 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowChangePassword(true)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-sky-500/10 transition cursor-pointer"
+                data-testid="sidebar-change-password-btn"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setShowChangePassword(true);
+                }}
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-sky-500/10 transition cursor-pointer"
                 title="修改密码"
                 aria-label="修改密码"
               >
-                <Lock className="w-3.5 h-3.5" />
+                <Lock className="w-4 h-4 md:w-3.5 md:h-3.5" />
               </button>
               <button
                 type="button"
+                data-testid="sidebar-logout-btn"
                 onClick={handleLogout}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
                 title="退出登录"
                 aria-label="退出登录"
               >
-                <LogOut className="w-3.5 h-3.5" />
+                <LogOut className="w-4 h-4 md:w-3.5 md:h-3.5" />
               </button>
             </div>
           </div>
@@ -504,17 +523,80 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Top Bar */}
-        <header className="h-14 shrink-0 px-3 sm:px-6 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-2 sm:gap-4">
-          <div className="min-w-0 flex items-center gap-2 sm:gap-3">
+        {/* Mobile Compact Top Bar (< md) */}
+        <header
+          data-testid="mobile-top-bar"
+          className="md:hidden shrink-0 px-2.5 py-2 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-2"
+        >
+          <button
+            type="button"
+            data-testid="mobile-menu-btn"
+            onClick={() => setMobileMenuOpen(true)}
+            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl text-slate-200 hover:text-white bg-[#11161f] border border-[#232c3d] active:bg-[#161c28] cursor-pointer shrink-0"
+            aria-label="打开导航与个人菜单"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+
+          <div className="flex-1 min-w-0">
+            {projects.length > 0 && nav !== 'users' && nav !== 'tokens' ? (
+              <select
+                data-testid="mobile-project-switcher"
+                aria-label="切换项目"
+                value={activeProjectId ?? ''}
+                onChange={(e) => {
+                  setActiveProjectId(e.target.value);
+                  setSelectedTaskKey(null);
+                }}
+                className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl bg-[#11161f] border border-[#232c3d] text-sm font-medium text-slate-100 focus:outline-none focus:border-sky-500/70 truncate"
+              >
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({p.key_prefix})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="min-h-[44px] flex items-center px-1.5">
+                <span className="text-sm font-semibold text-slate-100 truncate">
+                  {nav === 'users'
+                    ? '用户与权限管理'
+                    : nav === 'tokens'
+                      ? '接入与 Token'
+                      : 'Agent PM'}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {activeProject && nav !== 'users' && nav !== 'tokens' ? (
+            <button
+              type="button"
+              data-testid="mobile-header-submit-issue-btn"
+              onClick={() => {
+                setEditingSubmission(null);
+                setShowSubmitIssue(true);
+              }}
+              className="inline-flex items-center justify-center gap-1 min-h-[44px] px-3 rounded-xl bg-sky-500 hover:bg-sky-400 active:bg-sky-300 text-slate-950 text-xs font-semibold transition cursor-pointer shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>提问题</span>
+            </button>
+          ) : (
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="p-1.5 rounded-lg text-slate-300 hover:text-slate-100 hover:bg-[#161c28] md:hidden cursor-pointer shrink-0"
-              aria-label="打开导航菜单"
+              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl text-slate-300 bg-[#11161f] border border-[#232c3d] cursor-pointer shrink-0"
+              aria-label="个人账号菜单"
             >
-              <Menu className="w-4 h-4" />
+              <UserCircle2 className="w-5 h-5 text-sky-400" />
             </button>
+          )}
+        </header>
+
+        {/* Desktop Top Bar (>= md) */}
+        <header className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4">
+          <div className="min-w-0 flex items-center gap-3">
             <h1 className="text-sm font-semibold text-slate-100 truncate">
               {nav === 'users'
                 ? '用户与权限管理'
@@ -529,7 +611,7 @@ export default function App() {
                         : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
             </h1>
             {activeProject && nav !== 'tokens' && nav !== 'users' && (
-              <span className="hidden sm:inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
+              <span className="inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
                 {activeProject.key_prefix}
               </span>
             )}
@@ -554,8 +636,8 @@ export default function App() {
         </header>
 
         {/* Scrollable Workspace */}
-        <div className="flex-1 overflow-y-auto p-3 sm:p-6">
-          <div className="max-w-[1440px] mx-auto">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 md:p-6">
+          <div className="max-w-[1440px] mx-auto min-w-0">
             {nav === 'users' && isAdmin ? (
               <UsersView projects={projects} currentUserId={currentUserId} />
             ) : nav === 'tokens' && isAdmin ? (
@@ -666,6 +748,122 @@ export default function App() {
             )}
           </div>
         </div>
+
+        {/* Mobile Bottom Core Navigation Bar (< md, single-hand thumb friendly, safe-area-inset-bottom) */}
+        <nav
+          data-testid="mobile-bottom-nav"
+          aria-label="移动端主导航"
+          className="md:hidden shrink-0 z-20 bg-[#0e131b]/95 backdrop-blur-md border-t border-[#232c3d] pb-[env(safe-area-inset-bottom)]"
+        >
+          <div className="grid grid-cols-5 px-1 py-1">
+            <button
+              type="button"
+              data-testid="mobile-nav-cockpit"
+              onClick={() => handleNavClick('cockpit')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                nav === 'cockpit'
+                  ? 'text-sky-300 bg-sky-500/10'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <LayoutDashboard className="w-5 h-5" />
+                {activeAgentCount > 0 && (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                    {activeAgentCount}
+                  </span>
+                )}
+              </span>
+              <span>任务</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="mobile-nav-submissions"
+              onClick={() => handleNavClick('submissions')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                nav === 'submissions'
+                  ? 'text-amber-300 bg-amber-500/10'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <Inbox className="w-5 h-5" />
+                {pendingSubmissionsCount > 0 && (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                    {pendingSubmissionsCount}
+                  </span>
+                )}
+              </span>
+              <span>问题</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="mobile-nav-device-test"
+              onClick={() => handleNavClick('device_test')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                nav === 'device_test'
+                  ? 'text-amber-300 bg-amber-500/10'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <CheckSquare className="w-5 h-5" />
+                {awaitingDeviceTestCount > 0 && (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                    {awaitingDeviceTestCount}
+                  </span>
+                )}
+              </span>
+              <span>试测</span>
+            </button>
+
+            {isAdmin ? (
+              <button
+                type="button"
+                data-testid="mobile-nav-users"
+                onClick={() => handleNavClick('users')}
+                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                  nav === 'users'
+                    ? 'text-emerald-300 bg-emerald-500/10'
+                    : 'text-slate-400 active:bg-[#161c28]'
+                }`}
+              >
+                <Users className="w-5 h-5" />
+                <span>用户</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="mobile-nav-context"
+                onClick={() => handleNavClick('context')}
+                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                  nav === 'context'
+                    ? 'text-indigo-300 bg-indigo-500/10'
+                    : 'text-slate-400 active:bg-[#161c28]'
+                }`}
+              >
+                <BookOpen className="w-5 h-5" />
+                <span>文档</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="mobile-nav-more"
+              onClick={() => setMobileMenuOpen(true)}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+                mobileMenuOpen || (isAdmin && (nav === 'context' || nav === 'tokens'))
+                  ? 'text-sky-300 bg-sky-500/10'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <MoreHorizontal className="w-5 h-5" />
+              <span>{isAdmin ? '更多' : '我的'}</span>
+            </button>
+          </div>
+        </nav>
       </main>
 
       {/* Modals & Drawer */}

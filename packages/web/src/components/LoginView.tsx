@@ -49,16 +49,16 @@ export function LoginView({ onSuccess }: LoginViewProps) {
   }
 
   return (
-    <div className="min-h-screen bg-[#0b0e14] flex flex-col items-center justify-center px-4 relative overflow-hidden">
+    <div className="min-h-[100dvh] bg-[#0b0e14] flex flex-col items-center justify-center px-4 py-6 pb-[calc(1.5rem+env(safe-area-inset-bottom))] relative overflow-x-clip">
       {/* subtle radial glow */}
-      <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[640px] h-[360px] rounded-full bg-sky-500/8 blur-3xl" />
+      <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[640px] max-w-[100vw] h-[360px] rounded-full bg-sky-500/8 blur-3xl" />
 
       <div className="w-full max-w-[400px] relative">
         <div className="flex items-center gap-3 mb-7 justify-center">
-          <div className="w-10 h-10 rounded-xl bg-[#161c28] border border-[#232c3d] flex items-center justify-center shadow-lg">
+          <div className="w-10 h-10 rounded-xl bg-[#161c28] border border-[#232c3d] flex items-center justify-center shadow-lg shrink-0">
             <Terminal className="w-5 h-5 text-sky-400" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-xl font-semibold tracking-tight text-slate-100 leading-tight">
               Agent PM
             </h1>
@@ -68,7 +68,7 @@ export function LoginView({ onSuccess }: LoginViewProps) {
 
         <form
           onSubmit={handleSubmit}
-          className="bg-[#11161f] border border-[#232c3d] rounded-2xl p-6 shadow-2xl shadow-black/40 space-y-4"
+          className="bg-[#11161f] border border-[#232c3d] rounded-2xl p-5 sm:p-6 shadow-2xl shadow-black/40 space-y-4"
         >
           <div>
             <label
@@ -87,7 +87,7 @@ export function LoginView({ onSuccess }: LoginViewProps) {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="输入用户名（默认管理员为 admin）"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-sky-500/70 focus:ring-2 focus:ring-sky-500/15 transition"
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-slate-100 placeholder-slate-500 text-base sm:text-sm focus:outline-none focus:border-sky-500/70 focus:ring-2 focus:ring-sky-500/15 transition"
             />
           </div>
 
@@ -107,7 +107,7 @@ export function LoginView({ onSuccess }: LoginViewProps) {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="输入登录密码"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-slate-100 placeholder-slate-500 text-sm focus:outline-none focus:border-sky-500/70 focus:ring-2 focus:ring-sky-500/15 transition"
+              className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-slate-100 placeholder-slate-500 text-base sm:text-sm focus:outline-none focus:border-sky-500/70 focus:ring-2 focus:ring-sky-500/15 transition"
             />
           </div>
 
@@ -123,8 +123,9 @@ export function LoginView({ onSuccess }: LoginViewProps) {
 
           <button
             type="submit"
+            data-testid="login-submit-btn"
             disabled={submitting}
-            className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm transition cursor-pointer"
+            className="w-full min-h-[46px] flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 disabled:cursor-not-allowed text-slate-950 font-semibold text-sm transition cursor-pointer"
           >
             <span>{submitting ? '验证中...' : '登录指挥舱'}</span>
             {!submitting && <ArrowRight className="w-4 h-4" />}

@@ -23,7 +23,7 @@ import { PriorityBadge, RunStatusBadge, TaskTypeBadge } from './Badges';
 
 const VIEWPORT_MARGIN = 12;
 const ANCHOR_GAP = 8;
-const MOBILE_BREAKPOINT = 640;
+const MOBILE_BREAKPOINT = 768;
 const DESKTOP_WIDTH = 396;
 
 // On-demand fallback cache in case an older backend snapshot omits lightweight task fields
@@ -280,11 +280,11 @@ export function ActiveRunPreviewPopover({
           type="button"
           data-testid="run-preview-close-btn"
           onClick={onClose}
-          className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer shrink-0"
+          className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1 -mr-2 md:mr-0 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer shrink-0"
           aria-label="关闭任务预览"
           title="关闭 (Esc)"
         >
-          <X className="w-4 h-4" />
+          <X className="w-5 h-5 md:w-4 md:h-4" />
         </button>
       </div>
 
@@ -405,12 +405,9 @@ export function ActiveRunPreviewPopover({
       </div>
 
       {/* Footer: Esc hint + Primary "查看详情" CTA */}
-      <div className="px-4 py-3 border-t border-[#232c3d] bg-[#0e131b]/80 flex items-center justify-between gap-3">
-        <span className="text-[11px] text-slate-500 hidden sm:inline">
+      <div className="px-4 py-3 border-t border-[#232c3d] bg-[#0e131b]/80 flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 md:gap-3">
+        <span className="text-[11px] text-slate-500 hidden md:inline">
           按 <kbd className="font-mono px-1 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">Esc</kbd> 或点击空白处关闭
-        </span>
-        <span className="text-[11px] text-slate-500 sm:hidden">
-          点击空白处关闭
         </span>
         <button
           type="button"
@@ -420,7 +417,7 @@ export function ActiveRunPreviewPopover({
             onClose();
             onOpenDetail(key);
           }}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0 shadow-sm"
+          className="w-full md:w-auto min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0 shadow-sm"
         >
           <span>查看详情</span>
           <ArrowUpRight className="w-3.5 h-3.5" />
@@ -433,7 +430,7 @@ export function ActiveRunPreviewPopover({
     return createPortal(
       <div
         data-testid="active-run-preview-backdrop"
-        className="fixed inset-0 z-40 flex items-end justify-center bg-black/60 backdrop-blur-[1px]"
+        className="fixed inset-0 z-50 flex items-end justify-center bg-black/65 backdrop-blur-[1px]"
         onMouseDown={(e) => {
           if (e.target === e.currentTarget) onClose();
         }}

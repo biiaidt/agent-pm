@@ -39,7 +39,8 @@ import { ActiveRunPreviewPopover } from './ActiveRunPreviewPopover';
 export type QueueTab =
   | 'all'
   | 'ready'
-  | 'running'
+  | 'in_progress'
+  | 'in_audit'
   | 'awaiting_device_test'
   | 'blocked'
   | 'verified'
@@ -134,9 +135,8 @@ export function CockpitView({
 
   const tabCounts = useMemo(() => {
     const ready = tasks.filter((t) => t.status === 'ready').length;
-    const running = tasks.filter(
-      (t) => t.status === 'in_progress' || t.status === 'in_audit',
-    ).length;
+    const inProgress = tasks.filter((t) => t.status === 'in_progress').length;
+    const inAudit = tasks.filter((t) => t.status === 'in_audit').length;
     const awaitingDevice = tasks.filter(
       (t) => t.status === 'done' && t.human_verification === 'pending',
     ).length;
@@ -148,13 +148,22 @@ export function CockpitView({
     return {
       all: tasks.length,
       ready,
-      running,
+      in_progress: inProgress,
+      in_audit: inAudit,
       awaiting_device_test: awaitingDevice,
       blocked,
       verified,
       draft,
     };
   }, [tasks]);
+
+  const activeRunByTaskKey = useMemo(() => {
+    const map = new Map<string, AgentRunDTO>();
+    for (const r of combinedRuns) {
+      map.set(r.task_key.toUpperCase(), r);
+    }
+    return map;
+  }, [combinedRuns]);
 
   const distinctReporters = useMemo(() => {
     const names = new Set<string>();
@@ -170,12 +179,8 @@ export function CockpitView({
     return tasks
       .filter((t) => {
         if (activeTab === 'ready' && t.status !== 'ready') return false;
-        if (
-          activeTab === 'running' &&
-          t.status !== 'in_progress' &&
-          t.status !== 'in_audit'
-        )
-          return false;
+        if (activeTab === 'in_progress' && t.status !== 'in_progress') return false;
+        if (activeTab === 'in_audit' && t.status !== 'in_audit') return false;
         if (
           activeTab === 'awaiting_device_test' &&
           !(t.status === 'done' && t.human_verification === 'pending')
@@ -255,24 +260,39 @@ export function CockpitView({
     }
   }
 
-  const tabs: Array<{ key: QueueTab; label: string; count: number; accent?: string }> = [
-    { key: 'all', label: '全部', count: tabCounts.all },
-    { key: 'ready', label: '待派发 Ready', count: tabCounts.ready },
-    { key: 'running', label: '运行/审计中', count: tabCounts.running, accent: tabCounts.running > 0 ? 'text-emerald-300' : undefined },
+  const tabs: Array<{ key: QueueTab; label: string; mobileLabel: string; count: number; accent?: string }> = [
+    { key: 'all', label: '全部', mobileLabel: '全部', count: tabCounts.all },
+    { key: 'ready', label: '待派发 Ready', mobileLabel: '待派发', count: tabCounts.ready },
+    {
+      key: 'in_progress',
+      label: '进行中',
+      mobileLabel: '进行中',
+      count: tabCounts.in_progress,
+      accent: tabCounts.in_progress > 0 ? 'text-emerald-300' : undefined,
+    },
+    {
+      key: 'in_audit',
+      label: '待审计',
+      mobileLabel: '待审计',
+      count: tabCounts.in_audit,
+      accent: tabCounts.in_audit > 0 ? 'text-indigo-300' : undefined,
+    },
     {
       key: 'awaiting_device_test',
       label: '待真机试测',
+      mobileLabel: '待真机试测',
       count: tabCounts.awaiting_device_test,
       accent: tabCounts.awaiting_device_test > 0 ? 'text-amber-300' : undefined,
     },
     {
       key: 'blocked',
       label: '阻塞/熔断',
+      mobileLabel: '阻塞',
       count: tabCounts.blocked,
       accent: tabCounts.blocked > 0 ? 'text-red-300' : undefined,
     },
-    { key: 'verified', label: '已验证 Verified', count: tabCounts.verified },
-    { key: 'draft', label: '草稿 Draft', count: tabCounts.draft },
+    { key: 'verified', label: '已完成 Verified', mobileLabel: '已完成', count: tabCounts.verified },
+    { key: 'draft', label: '草稿 Draft', mobileLabel: '草稿', count: tabCounts.draft },
   ];
 
   const cap = snapshot?.capacity;
@@ -284,29 +304,29 @@ export function CockpitView({
   return (
     <div className="space-y-5">
       {/* Top capacity strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              并发槽位
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+        <div className="min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-3 sm:p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between text-xs text-slate-400 gap-1">
+            <span className="flex items-center gap-1.5 truncate">
+              <Cpu className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">并发槽位</span>
             </span>
-            <span className="hidden sm:inline font-mono text-[11px] text-slate-500">
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-500 shrink-0">
               每 5s 自动刷新
             </span>
           </div>
-          <div className="mt-2.5 flex items-end justify-between">
-            <div className="font-mono text-2xl font-semibold text-slate-100 tabular-nums">
+          <div className="mt-2 sm:mt-2.5 flex items-end justify-between gap-1">
+            <div className="font-mono text-xl sm:text-2xl font-semibold text-slate-100 tabular-nums">
               {cap?.active_count ?? 0}
-              <span className="text-sm text-slate-500 font-normal">
+              <span className="text-xs sm:text-sm text-slate-500 font-normal">
                 {' '}/ {cap?.max_concurrency ?? 1}
               </span>
             </div>
-            <span className="text-[11px] text-emerald-300">
+            <span className="text-[11px] text-emerald-300 shrink-0">
               可用 {cap?.available_slots ?? 0}
             </span>
           </div>
-          <div className="mt-2.5 h-1.5 rounded-full bg-[#161c28] overflow-hidden">
+          <div className="mt-2 sm:mt-2.5 h-1.5 rounded-full bg-[#161c28] overflow-hidden">
             <div
               className="h-full bg-emerald-500 transition-all duration-300 rounded-full"
               style={{ width: `${capPercent}%` }}
@@ -317,18 +337,18 @@ export function CockpitView({
         <button
           type="button"
           onClick={() => onTabChange('ready')}
-          className="text-left bg-[#11161f] hover:bg-[#161c28] border border-[#232c3d] rounded-xl p-4 transition cursor-pointer"
+          className="min-w-0 text-left bg-[#11161f] hover:bg-[#161c28] border border-[#232c3d] rounded-xl p-3 sm:p-4 transition cursor-pointer"
         >
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="flex items-center gap-1.5">
-              <Zap className="w-3.5 h-3.5 text-sky-400" />
-              待派发队列
+            <span className="flex items-center gap-1.5 truncate">
+              <Zap className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              <span className="truncate">待派发队列</span>
             </span>
           </div>
-          <div className="mt-2.5 font-mono text-2xl font-semibold text-sky-300 tabular-nums">
+          <div className="mt-2 sm:mt-2.5 font-mono text-xl sm:text-2xl font-semibold text-sky-300 tabular-nums">
             {tabCounts.ready}
           </div>
-          <p className="mt-1 text-[11px] text-slate-500">
+          <p className="mt-1 text-[11px] text-slate-500 truncate">
             可认领 {snapshot?.queues.dispatchable.length ?? 0} 项
           </p>
         </button>
@@ -336,26 +356,26 @@ export function CockpitView({
         <button
           type="button"
           onClick={() => onTabChange('awaiting_device_test')}
-          className={`text-left border rounded-xl p-4 transition cursor-pointer ${
+          className={`min-w-0 text-left border rounded-xl p-3 sm:p-4 transition cursor-pointer ${
             tabCounts.awaiting_device_test > 0
               ? 'bg-amber-500/8 hover:bg-amber-500/12 border-amber-500/35'
               : 'bg-[#11161f] hover:bg-[#161c28] border-[#232c3d]'
           }`}
         >
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 truncate">
               <CheckCircle2
-                className={`w-3.5 h-3.5 ${
+                className={`w-3.5 h-3.5 shrink-0 ${
                   tabCounts.awaiting_device_test > 0
                     ? 'text-amber-400'
                     : 'text-slate-500'
                 }`}
               />
-              待真机试测
+              <span className="truncate">待真机试测</span>
             </span>
           </div>
           <div
-            className={`mt-2.5 font-mono text-2xl font-semibold tabular-nums ${
+            className={`mt-2 sm:mt-2.5 font-mono text-xl sm:text-2xl font-semibold tabular-nums ${
               tabCounts.awaiting_device_test > 0
                 ? 'text-amber-300'
                 : 'text-slate-200'
@@ -363,7 +383,7 @@ export function CockpitView({
           >
             {tabCounts.awaiting_device_test}
           </div>
-          <p className="mt-1 text-[11px] text-slate-500">
+          <p className="mt-1 text-[11px] text-slate-500 truncate">
             AI 审计已放行，待人工核验
           </p>
         </button>
@@ -371,39 +391,39 @@ export function CockpitView({
         <button
           type="button"
           onClick={() => onTabChange('blocked')}
-          className={`text-left border rounded-xl p-4 transition cursor-pointer ${
+          className={`min-w-0 text-left border rounded-xl p-3 sm:p-4 transition cursor-pointer ${
             tabCounts.blocked > 0 || staleRuns.length > 0
               ? 'bg-red-500/8 hover:bg-red-500/12 border-red-500/30'
               : 'bg-[#11161f] hover:bg-[#161c28] border-[#232c3d]'
           }`}
         >
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span className="flex items-center gap-1.5">
+            <span className="flex items-center gap-1.5 truncate">
               <AlertTriangle
-                className={`w-3.5 h-3.5 ${
+                className={`w-3.5 h-3.5 shrink-0 ${
                   tabCounts.blocked > 0 || staleRuns.length > 0
                     ? 'text-red-400'
                     : 'text-slate-500'
                 }`}
               />
-              阻塞 / 超时租约
+              <span className="truncate">阻塞 / 超时租约</span>
             </span>
           </div>
-          <div className="mt-2.5 flex items-baseline gap-2">
+          <div className="mt-2 sm:mt-2.5 flex items-baseline gap-2">
             <span
-              className={`font-mono text-2xl font-semibold tabular-nums ${
+              className={`font-mono text-xl sm:text-2xl font-semibold tabular-nums ${
                 tabCounts.blocked > 0 ? 'text-red-300' : 'text-slate-200'
               }`}
             >
               {tabCounts.blocked}
             </span>
             {staleRuns.length > 0 && (
-              <span className="text-xs font-medium text-amber-300">
+              <span className="text-xs font-medium text-amber-300 truncate">
                 + {staleRuns.length} 超时
               </span>
             )}
           </div>
-          <p className="mt-1 text-[11px] text-slate-500">
+          <p className="mt-1 text-[11px] text-slate-500 truncate">
             已验证通过 {tabCounts.verified} 项
           </p>
         </button>
@@ -639,25 +659,30 @@ export function CockpitView({
         }}
       />
 
-      {/* Queue Tabs & Task Table */}
-      <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
+      {/* Queue Tabs & Task Table / Mobile Card Stream */}
+      <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden min-w-0">
         {/* Tabs bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 border-b border-[#232c3d] bg-[#0e131b]">
-          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+        <div className="flex flex-col md:flex-row md:flex-wrap md:items-center justify-between gap-2.5 md:gap-3 px-3 sm:px-4 py-2.5 border-b border-[#232c3d] bg-[#0e131b]">
+          <div
+            data-testid="cockpit-status-tabs"
+            className="flex items-center gap-1.5 md:gap-1 overflow-x-auto no-scrollbar max-w-full pb-0.5"
+          >
             {tabs.map((tab) => {
               const active = activeTab === tab.key;
               return (
                 <button
                   key={tab.key}
                   type="button"
+                  data-testid={`cockpit-tab-${tab.key}`}
                   onClick={() => onTabChange(tab.key)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-full md:rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer shrink-0 ${
                     active
-                      ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                      ? 'bg-[#161c28] text-slate-100 border border-sky-500/45 md:border-[#2d394f]'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-[#232c3d]/60 md:border-transparent'
                   }`}
                 >
-                  <span>{tab.label}</span>
+                  <span className="md:hidden">{tab.mobileLabel}</span>
+                  <span className="hidden md:inline">{tab.label}</span>
                   <span
                     className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
                       active
@@ -672,49 +697,191 @@ export function CockpitView({
             })}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 w-full md:w-auto">
             <div className="relative flex-1 sm:w-48">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 md:left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="搜索 Key / 标题 / 提交人..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                className="w-full min-h-[44px] md:min-h-0 pl-9 md:pl-8 pr-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
               />
             </div>
-            <select
-              aria-label="按类型筛选"
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
-            >
-              <option value="all">全部类型</option>
-              {(Object.keys(TASK_TYPE_META) as TaskType[]).map((t) => (
-                <option key={t} value={t}>
-                  {TASK_TYPE_META[t].label}
-                </option>
-              ))}
-            </select>
-            <select
-              aria-label="按提交人筛选"
-              data-testid="task-reporter-filter"
-              value={reporterFilter}
-              onChange={(e) => setReporterFilter(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
-            >
-              <option value="all">全部提交人</option>
-              {currentUserId && <option value="mine">我提交的</option>}
-              {distinctReporters.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
+            <div className="grid grid-cols-2 sm:flex items-center gap-2">
+              <select
+                aria-label="按类型筛选"
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                className="min-w-0 min-h-[44px] md:min-h-0 px-2.5 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
+              >
+                <option value="all">全部类型</option>
+                {(Object.keys(TASK_TYPE_META) as TaskType[]).map((t) => (
+                  <option key={t} value={t}>
+                    {TASK_TYPE_META[t].label}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="按提交人筛选"
+                data-testid="task-reporter-filter"
+                value={reporterFilter}
+                onChange={(e) => setReporterFilter(e.target.value)}
+                className="min-w-0 min-h-[44px] md:min-h-0 px-2.5 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 focus:outline-none focus:border-sky-500/70"
+              >
+                <option value="all">全部提交人</option>
+                {currentUserId && <option value="mine">我提交的</option>}
+                {distinctReporters.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
         </div>
 
-        {/* Table */}
-        <div className="overflow-x-auto">
+        {/* Mobile Single-Column Card Stream (< md) */}
+        <div
+          data-testid="mobile-task-card-list"
+          className="md:hidden p-3 space-y-2.5"
+        >
+          {filteredTasks.length === 0 ? (
+            <div className="py-10 text-center">
+              <p className="text-xs text-slate-400">当前筛选条件下暂无任务</p>
+              {tasks.length === 0 && (
+                <button
+                  type="button"
+                  onClick={onOpenSubmitIssue}
+                  className="mt-3 min-h-[44px] px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold transition cursor-pointer"
+                >
+                  提交首个问题反馈
+                </button>
+              )}
+            </div>
+          ) : (
+            filteredTasks.map((task) => {
+              const needsTest =
+                task.status === 'done' && task.human_verification === 'pending';
+              const reporterName = task.reporter_name ?? task.created_by_name;
+              const reporterDeleted = task.reporter_deleted || task.created_by_deleted;
+              const liveRun = activeRunByTaskKey.get(task.key.toUpperCase());
+              const liveRunStale = liveRun
+                ? staleIds.has(liveRun.id) ||
+                  liveRun.is_stale ||
+                  liveRun.status === 'stale' ||
+                  formatRemainingSeconds(liveRun.lease_expires_at, nowMs).isExpired
+                : false;
+
+              return (
+                <div
+                  key={task.key}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`mobile-task-card-${task.key}`}
+                  onClick={() => onSelectTask(task.key)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectTask(task.key);
+                    }
+                  }}
+                  className={`rounded-xl border p-3.5 space-y-2.5 transition cursor-pointer active:scale-[0.995] min-w-0 overflow-hidden ${
+                    needsTest
+                      ? 'bg-amber-500/[0.06] border-amber-500/35'
+                      : 'bg-[#0e131b] border-[#232c3d] active:bg-[#161c28]'
+                  }`}
+                >
+                  {/* Top row: Priority + Key + Type | Status */}
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                      <PriorityBadge priority={task.priority} />
+                      <span className="font-mono text-xs font-bold text-sky-400 shrink-0">
+                        {task.key}
+                      </span>
+                      <TaskTypeBadge type={task.type} />
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {liveRun && (
+                        <span
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${
+                            liveRunStale
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                              : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          }`}
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              liveRunStale
+                                ? 'bg-amber-400'
+                                : 'bg-emerald-400 animate-pulse-soft'
+                            }`}
+                          />
+                          {liveRunStale ? '超时' : '运行中'}
+                        </span>
+                      )}
+                      <TaskStatusBadge status={task.status} />
+                    </div>
+                  </div>
+
+                  {/* Title */}
+                  <div className="text-sm font-semibold text-slate-100 leading-snug line-clamp-2 break-words">
+                    {task.title}
+                  </div>
+
+                  {task.blocked_reason && task.status === 'blocked' && (
+                    <div className="text-[11px] text-red-300/90 bg-red-500/10 border border-red-500/25 rounded-lg px-2.5 py-1.5 line-clamp-2 break-words">
+                      阻塞: {task.blocked_reason}
+                    </div>
+                  )}
+
+                  {/* Footer metadata */}
+                  <div className="pt-2 border-t border-[#232c3d]/70 flex items-center justify-between gap-2 flex-wrap text-[11px] text-slate-400">
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <span className="truncate max-w-[140px]">
+                        提交人:{' '}
+                        <span className="text-slate-300">
+                          {reporterName || '—'}
+                        </span>
+                      </span>
+                      {reporterDeleted && (
+                        <span className="px-1 rounded bg-zinc-500/20 border border-zinc-600/40 text-[9px] text-zinc-400 shrink-0">
+                          已删除
+                        </span>
+                      )}
+                      {task.human_verification !== 'none' && (
+                        <HumanVerificationBadge status={task.human_verification} />
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-[10px] tabular-nums text-slate-500">
+                        重试 {task.retry_count}/{task.max_retries ?? snapshot?.project.max_retries ?? 2}
+                      </span>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={togglingKey === task.key}
+                          onClick={(e) => void handleToggleAutoDispatch(e, task)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10px] font-medium cursor-pointer ${
+                            task.auto_dispatch
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : 'bg-[#161c28] border-[#232c3d] text-slate-400'
+                          }`}
+                        >
+                          <Zap className="w-2.5 h-2.5" />
+                          {task.auto_dispatch ? '自动' : '暂停'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table (>= md) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
               <tr className="border-b border-[#232c3d] text-[11px] font-medium text-slate-400 bg-[#0b0e14]/40">
@@ -886,9 +1053,17 @@ export function CockpitView({
 
       {/* Force Recover Lock Modal */}
       {recoverTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-          <div className="w-full max-w-md bg-[#11161f] border border-[#232c3d] rounded-2xl shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#232c3d]">
+        <div
+          className="fixed inset-0 z-[60] flex items-end md:items-center justify-center bg-black/75 backdrop-blur-sm p-0 md:p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setRecoverTarget(null);
+          }}
+        >
+          <div className="w-full md:max-w-md bg-[#11161f] border-t md:border border-[#232c3d] rounded-t-2xl md:rounded-2xl shadow-2xl overflow-hidden max-h-[92dvh] flex flex-col">
+            <div className="pt-2 pb-0.5 flex justify-center md:hidden shrink-0">
+              <span className="w-10 h-1 rounded-full bg-slate-600/80" />
+            </div>
+            <div className="flex items-center justify-between px-4 md:px-5 py-3 md:py-3.5 border-b border-[#232c3d] shrink-0">
               <div className="flex items-center gap-2 text-amber-300">
                 <Unlock className="w-4 h-4" />
                 <h3 className="text-sm font-semibold">强制释放租约锁</h3>
@@ -896,12 +1071,13 @@ export function CockpitView({
               <button
                 type="button"
                 onClick={() => setRecoverTarget(null)}
-                className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+                aria-label="关闭释放锁弹窗"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1 -mr-2 md:mr-0 text-slate-400 hover:text-slate-100 cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5 md:w-4 md:h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4">
+            <div className="flex-1 overflow-y-auto overscroll-contain p-4 md:p-5 space-y-4">
               <div className="p-3 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs space-y-1">
                 <div className="flex items-center justify-between">
                   <span className="font-mono font-semibold text-sky-400">
@@ -924,7 +1100,7 @@ export function CockpitView({
                   <button
                     type="button"
                     onClick={() => setRecoverNextStatus('ready')}
-                    className={`py-2 px-3 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                    className={`min-h-[44px] md:min-h-0 py-2 px-3 rounded-lg border text-xs font-medium transition cursor-pointer ${
                       recoverNextStatus === 'ready'
                         ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
                         : 'bg-[#0b0e14] border-[#232c3d] text-slate-400'
@@ -935,7 +1111,7 @@ export function CockpitView({
                   <button
                     type="button"
                     onClick={() => setRecoverNextStatus('blocked')}
-                    className={`py-2 px-3 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                    className={`min-h-[44px] md:min-h-0 py-2 px-3 rounded-lg border text-xs font-medium transition cursor-pointer ${
                       recoverNextStatus === 'blocked'
                         ? 'bg-red-500/15 border-red-500/45 text-red-200'
                         : 'bg-[#0b0e14] border-[#232c3d] text-slate-400'
@@ -954,7 +1130,7 @@ export function CockpitView({
                   rows={2}
                   value={recoverReason}
                   onChange={(e) => setRecoverReason(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-amber-500/70"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 focus:outline-none focus:border-amber-500/70"
                 />
               </div>
 
@@ -963,24 +1139,23 @@ export function CockpitView({
                   {recoverError}
                 </div>
               )}
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setRecoverTarget(null)}
-                  className="px-3.5 py-2 rounded-lg text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  disabled={recovering}
-                  onClick={handleConfirmRecover}
-                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
-                >
-                  {recovering ? '释放中...' : '确认释放锁'}
-                </button>
-              </div>
+            </div>
+            <div className="shrink-0 px-4 md:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3.5 border-t border-[#232c3d] bg-[#0e131b] flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRecoverTarget(null)}
+                className="flex-1 md:flex-none min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs text-slate-300 md:text-slate-400 hover:text-slate-200 bg-[#161c28] md:bg-transparent border border-[#232c3d] md:border-transparent cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={recovering}
+                onClick={handleConfirmRecover}
+                className="flex-1 md:flex-none min-h-[44px] md:min-h-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+              >
+                {recovering ? '释放中...' : '确认释放锁'}
+              </button>
             </div>
           </div>
         </div>

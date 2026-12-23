@@ -16,6 +16,7 @@
     height: 100%;
     background-color: #0b0e14;
     color: #e2e8f0;
+    overflow-x: clip;
   }
 
   * {
@@ -39,6 +40,15 @@
   ::-webkit-scrollbar-thumb:hover {
     background: #334155;
   }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 .tabular-nums {

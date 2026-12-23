@@ -35,6 +35,8 @@ import {
   SUBMISSION_STATUS_META,
 } from '../utils';
 import { SubmissionCategoryBadge, SubmissionStatusBadge } from './Badges';
+import { FormattedText } from './FormattedText';
+import { ImageLightbox } from './ImageLightbox';
 
 interface SubmissionsViewProps {
   project: ProjectDTO;
@@ -292,14 +294,14 @@ export function SubmissionsView({
       )}
 
       {/* Header & Controls */}
-      <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-[#232c3d] bg-[#0e131b]">
-          <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg bg-[#0b0e14] border border-[#232c3d] p-0.5">
+      <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden min-w-0">
+        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3 px-3 sm:px-4 py-3 border-b border-[#232c3d] bg-[#0e131b]">
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto rounded-lg bg-[#0b0e14] border border-[#232c3d] p-0.5">
               <button
                 type="button"
                 onClick={() => setScopeTab('all')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
+                className={`min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
                   scopeTab === 'all'
                     ? 'bg-[#161c28] text-slate-100'
                     : 'text-slate-400 hover:text-slate-200'
@@ -310,7 +312,7 @@ export function SubmissionsView({
               <button
                 type="button"
                 onClick={() => setScopeTab('mine')}
-                className={`px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
+                className={`min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
                   scopeTab === 'mine'
                     ? 'bg-[#161c28] text-slate-100'
                     : 'text-slate-400 hover:text-slate-200'
@@ -328,27 +330,28 @@ export function SubmissionsView({
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-56">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <div className="relative flex-1 sm:w-56 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 md:left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="搜索标题 / 提交人 / 关联单号..."
-                className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                className="w-full min-h-[44px] md:min-h-0 pl-9 md:pl-8 pr-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
               />
             </div>
             <button
               type="button"
               onClick={() => void loadSubmissions()}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] border border-[#232c3d] transition cursor-pointer"
+              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] border border-[#232c3d] transition cursor-pointer shrink-0"
               title="刷新"
+              aria-label="刷新问题列表"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-4 h-4 md:w-3.5 md:h-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
             <button
               type="button"
               onClick={onOpenSubmitModal}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               提交问题
@@ -357,14 +360,17 @@ export function SubmissionsView({
         </div>
 
         {/* 7-state Filter Pills */}
-        <div className="flex items-center gap-1.5 px-4 py-2.5 border-b border-[#232c3d] overflow-x-auto bg-[#0b0e14]/40">
+        <div
+          data-testid="submissions-status-pills"
+          className="flex items-center gap-1.5 px-3 sm:px-4 py-2.5 border-b border-[#232c3d] overflow-x-auto no-scrollbar max-w-full bg-[#0b0e14]/40"
+        >
           <button
             type="button"
             onClick={() => setStatusFilter('all')}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-full md:rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer shrink-0 ${
               statusFilter === 'all'
-                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                ? 'bg-[#161c28] text-slate-100 border border-sky-500/45 md:border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 border border-[#232c3d]/60 md:border-transparent'
             }`}
           >
             <span>全部状态</span>
@@ -377,11 +383,12 @@ export function SubmissionsView({
               <button
                 key={st}
                 type="button"
+                data-testid={`submission-status-pill-${st}`}
                 onClick={() => setStatusFilter(st)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1 rounded-full md:rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer shrink-0 ${
                   active
                     ? `${meta.bg} ${meta.text} border ${meta.border}`
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent hover:bg-[#161c28]/50'
+                    : 'text-slate-400 hover:text-slate-200 border border-[#232c3d]/60 md:border-transparent hover:bg-[#161c28]/50'
                 }`}
               >
                 <span className={`w-1.5 h-1.5 rounded-full ${meta.dot}`} />
@@ -424,94 +431,192 @@ export function SubmissionsView({
             </button>
           </div>
         ) : (
-          <div className="divide-y divide-[#232c3d]/70">
-            {filteredSubmissions.map((sub) => (
-              <div
-                key={sub.id}
-                data-testid={`submission-row-${sub.id}`}
-                onClick={() => setSelectedId(sub.id)}
-                className="px-4 py-3.5 hover:bg-[#161c28] transition cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-              >
-                <div className="min-w-0 flex-1 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <SubmissionStatusBadge status={sub.status} />
-                    <SubmissionCategoryBadge category={sub.category} />
-                    <span className="text-xs font-semibold text-slate-100 truncate">
-                      {sub.title}
+          <>
+            {/* Mobile Single-Column Card Stream (< md) */}
+            <div
+              data-testid="mobile-submission-card-list"
+              className="md:hidden p-3 space-y-2.5"
+            >
+              {filteredSubmissions.map((sub) => (
+                <div
+                  key={sub.id}
+                  role="button"
+                  tabIndex={0}
+                  data-testid={`mobile-submission-card-${sub.id}`}
+                  onClick={() => setSelectedId(sub.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedId(sub.id);
+                    }
+                  }}
+                  className="rounded-xl bg-[#0e131b] border border-[#232c3d] active:bg-[#161c28] p-3.5 space-y-2 transition cursor-pointer min-w-0 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <SubmissionStatusBadge status={sub.status} />
+                      <SubmissionCategoryBadge category={sub.category} />
+                      {sub.attachments.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-[10px] text-slate-300 font-mono">
+                          <Paperclip className="w-2.5 h-2.5 text-sky-400" />
+                          {sub.attachments.length}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                      {formatRelativeTime(sub.created_at)}
                     </span>
-                    {sub.attachments.length > 0 && (
-                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-[10px] text-slate-300 font-mono">
-                        <Paperclip className="w-2.5 h-2.5 text-sky-400" />
-                        {sub.attachments.length}
-                      </span>
-                    )}
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
-                    <span className="inline-flex items-center gap-1">
-                      <User className="w-3 h-3 text-slate-500" />
-                      <span className="text-slate-300">{sub.submitted_by_name}</span>
+                  <div className="text-sm font-semibold text-slate-100 leading-snug line-clamp-2 break-words">
+                    {sub.title}
+                  </div>
+
+                  {sub.review_note && (
+                    <div className="rounded-lg bg-[#11161f] border border-[#232c3d]/80 px-2.5 py-1.5 text-[11px] text-slate-300 line-clamp-2 break-words">
+                      审核说明：{sub.review_note}
+                    </div>
+                  )}
+
+                  <div className="pt-1.5 border-t border-[#232c3d]/60 flex items-center justify-between gap-2 flex-wrap text-[11px] text-slate-400">
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      <User className="w-3 h-3 text-slate-500 shrink-0" />
+                      <span className="text-slate-300 truncate max-w-[140px]">
+                        {sub.submitted_by_name}
+                      </span>
                       {sub.submitted_by_deleted && (
-                        <span className="px-1 py-0.2 rounded bg-zinc-500/20 border border-zinc-600/40 text-[10px] text-zinc-400">
+                        <span className="px-1 rounded bg-zinc-500/20 border border-zinc-600/40 text-[9px] text-zinc-400 shrink-0">
                           已删除
                         </span>
                       )}
                     </span>
-                    <span className="font-mono text-slate-500">
-                      {formatRelativeTime(sub.created_at)}
-                    </span>
-                    {sub.review_note && (
-                      <span className="text-slate-300 truncate max-w-md">
-                        审核说明：{sub.review_note}
-                      </span>
+
+                    {(sub.linked_task_keys.length > 0 || sub.duplicate_of_task_key) && (
+                      <div
+                        className="flex flex-wrap items-center gap-1.5"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {sub.linked_task_keys.map((key) => (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => onSelectTask(key)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/12 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            {key}
+                          </button>
+                        ))}
+                        {sub.duplicate_of_task_key && (
+                          <button
+                            type="button"
+                            onClick={() => onSelectTask(sub.duplicate_of_task_key!)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
+                          >
+                            <Link2 className="w-3 h-3" />
+                            重复: {sub.duplicate_of_task_key}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
+              ))}
+            </div>
 
-                {/* Linked Formal Tasks / Duplicate Jump Links */}
+            {/* Desktop Row List (>= md) */}
+            <div className="hidden md:block divide-y divide-[#232c3d]/70">
+              {filteredSubmissions.map((sub) => (
                 <div
-                  className="flex flex-wrap items-center gap-1.5 shrink-0"
-                  onClick={(e) => e.stopPropagation()}
+                  key={sub.id}
+                  data-testid={`submission-row-${sub.id}`}
+                  onClick={() => setSelectedId(sub.id)}
+                  className="px-4 py-3.5 hover:bg-[#161c28] transition cursor-pointer flex flex-row items-center justify-between gap-3"
                 >
-                  {sub.linked_task_keys.map((key) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => onSelectTask(key)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      {key}
-                    </button>
-                  ))}
-                  {sub.duplicate_of_task_key && (
-                    <button
-                      type="button"
-                      onClick={() => onSelectTask(sub.duplicate_of_task_key!)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
-                    >
-                      <Link2 className="w-3 h-3" />
-                      重复: {sub.duplicate_of_task_key}
-                    </button>
-                  )}
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SubmissionStatusBadge status={sub.status} />
+                      <SubmissionCategoryBadge category={sub.category} />
+                      <span className="text-xs font-semibold text-slate-100 truncate">
+                        {sub.title}
+                      </span>
+                      {sub.attachments.length > 0 && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-[10px] text-slate-300 font-mono">
+                          <Paperclip className="w-2.5 h-2.5 text-sky-400" />
+                          {sub.attachments.length}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
+                      <span className="inline-flex items-center gap-1">
+                        <User className="w-3 h-3 text-slate-500" />
+                        <span className="text-slate-300">{sub.submitted_by_name}</span>
+                        {sub.submitted_by_deleted && (
+                          <span className="px-1 py-0.2 rounded bg-zinc-500/20 border border-zinc-600/40 text-[10px] text-zinc-400">
+                            已删除
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-slate-500">
+                        {formatRelativeTime(sub.created_at)}
+                      </span>
+                      {sub.review_note && (
+                        <span className="text-slate-300 truncate max-w-md">
+                          审核说明：{sub.review_note}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Linked Formal Tasks / Duplicate Jump Links */}
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {sub.linked_task_keys.map((key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => onSelectTask(key)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        {key}
+                      </button>
+                    ))}
+                    {sub.duplicate_of_task_key && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectTask(sub.duplicate_of_task_key!)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        重复: {sub.duplicate_of_task_key}
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          </>
         )}
       </section>
 
       {/* Submission Detail Drawer */}
       {selectedSubmission && (
         <div
-          className="fixed inset-0 z-40 flex justify-end bg-black/65 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[2px]"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setSelectedId(null);
           }}
         >
-          <aside className="w-full max-w-3xl h-full bg-[#0b0e14] border-l border-[#232c3d] shadow-2xl flex flex-col">
-            <header className="px-5 py-3.5 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-3 shrink-0">
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <aside
+            data-testid="submission-detail-drawer"
+            className="w-full md:max-w-3xl h-[100dvh] bg-[#0b0e14] md:border-l border-[#232c3d] shadow-2xl flex flex-col overflow-hidden"
+          >
+            <header className="px-3.5 sm:px-5 py-3 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0">
                 <SubmissionStatusBadge status={selectedSubmission.status} />
                 <SubmissionCategoryBadge category={selectedSubmission.category} />
                 <span className="font-mono text-[11px] text-slate-500">
@@ -520,20 +625,22 @@ export function SubmissionsView({
               </div>
               <button
                 type="button"
+                data-testid="submission-detail-close-btn"
+                aria-label="关闭问题详情"
                 onClick={() => setSelectedId(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 -mr-1.5 md:mr-0 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] transition cursor-pointer shrink-0"
               >
-                <X className="w-4 h-4" />
+                <X className="w-5 h-5 md:w-4 md:h-4" />
               </button>
             </header>
 
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+            <div className="flex-1 overflow-y-auto overscroll-contain p-3.5 sm:p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] md:pb-5 space-y-4 sm:space-y-5">
               {/* Title & Meta */}
-              <div className="space-y-2.5">
-                <h2 className="text-lg font-semibold text-slate-100 leading-snug">
+              <div className="space-y-2.5 min-w-0">
+                <h2 className="text-base sm:text-lg font-semibold text-slate-100 leading-snug break-words">
                   {selectedSubmission.title}
                 </h2>
-                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
                   <span className="inline-flex items-center gap-1">
                     <span>提交人:</span>
                     <strong className="text-slate-200 font-medium">
@@ -556,7 +663,7 @@ export function SubmissionsView({
                     <button
                       type="button"
                       onClick={() => onEditSubmission(selectedSubmission)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-sky-300 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 md:px-3 py-2 md:py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-sky-300 cursor-pointer"
                     >
                       <Pencil className="w-3.5 h-3.5" />
                       编辑问题
@@ -565,26 +672,26 @@ export function SubmissionsView({
                       <button
                         type="button"
                         onClick={() => setConfirmWithdraw(true)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-red-500/15 border border-[#232c3d] hover:border-red-500/35 text-xs font-medium text-slate-300 hover:text-red-300 cursor-pointer"
+                        className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 md:px-3 py-2 md:py-1.5 rounded-lg bg-[#161c28] hover:bg-red-500/15 border border-[#232c3d] hover:border-red-500/35 text-xs font-medium text-slate-300 hover:text-red-300 cursor-pointer"
                       >
                         <Undo2 className="w-3.5 h-3.5" />
                         撤回问题
                       </button>
                     ) : (
-                      <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-500/10 border border-red-500/35 text-xs">
+                      <div className="inline-flex flex-wrap items-center gap-2 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/35 text-xs">
                         <span className="text-red-200">确认撤回？撤回后将不再进入 AI 审核</span>
                         <button
                           type="button"
                           disabled={withdrawing}
                           onClick={handleWithdraw}
-                          className="font-semibold text-red-200 underline cursor-pointer"
+                          className="font-semibold text-red-200 underline cursor-pointer py-1"
                         >
                           {withdrawing ? '撤回中...' : '确认撤回'}
                         </button>
                         <button
                           type="button"
                           onClick={() => setConfirmWithdraw(false)}
-                          className="text-slate-400 hover:text-slate-200 cursor-pointer"
+                          className="text-slate-400 hover:text-slate-200 cursor-pointer py-1"
                         >
                           取消
                         </button>
@@ -595,21 +702,19 @@ export function SubmissionsView({
               </div>
 
               {/* Description */}
-              <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2">
+              <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2 min-w-0">
                 <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
                   详细描述
                 </h3>
                 {selectedSubmission.description ? (
-                  <pre className="text-xs text-slate-200 whitespace-pre-wrap font-sans leading-relaxed">
-                    {selectedSubmission.description}
-                  </pre>
+                  <FormattedText text={selectedSubmission.description} />
                 ) : (
                   <p className="text-xs text-slate-500">暂无详细描述</p>
                 )}
               </section>
 
               {/* Attachments */}
-              <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
+              <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3 min-w-0">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
                     <Paperclip className="w-3.5 h-3.5 text-sky-400" />
@@ -625,22 +730,25 @@ export function SubmissionsView({
                       return (
                         <div
                           key={att.id}
-                          className="rounded-xl bg-[#0b0e14] border border-[#232c3d] overflow-hidden flex flex-col"
+                          className="rounded-xl bg-[#0b0e14] border border-[#232c3d] overflow-hidden flex flex-col min-w-0"
                         >
                           {isImage && (
                             <button
                               type="button"
+                              data-testid={`submission-attachment-preview-${att.id}`}
                               onClick={() => setPreviewImage(att)}
-                              className="relative group block w-full h-36 bg-[#11161f] overflow-hidden cursor-pointer"
+                              className="relative group block w-full h-40 sm:h-36 bg-[#11161f] overflow-hidden cursor-pointer"
                             >
                               <img
                                 src={att.download_url}
                                 alt={att.filename}
                                 className="w-full h-full object-contain"
                               />
-                              <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-1.5 text-xs text-white font-medium">
-                                <Eye className="w-4 h-4" />
-                                点击查看大图
+                              <div className="absolute inset-0 bg-black/45 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition flex items-end sm:items-center justify-end sm:justify-center p-2 sm:p-0">
+                                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-black/70 text-[11px] text-white font-medium">
+                                  <Eye className="w-3.5 h-3.5" />
+                                  点击全屏预览
+                                </span>
                               </div>
                             </button>
                           )}
@@ -663,19 +771,19 @@ export function SubmissionsView({
                                 <button
                                   type="button"
                                   onClick={() => setPreviewImage(att)}
-                                  className="p-1.5 rounded-md text-slate-400 hover:text-sky-300 hover:bg-[#161c28] cursor-pointer"
+                                  className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-md text-slate-400 hover:text-sky-300 hover:bg-[#161c28] cursor-pointer"
                                   title="预览图片"
                                 >
-                                  <Eye className="w-3.5 h-3.5" />
+                                  <Eye className="w-4 h-4 md:w-3.5 md:h-3.5" />
                                 </button>
                               )}
                               <a
                                 href={att.download_url}
                                 download={att.filename}
-                                className="p-1.5 rounded-md text-slate-400 hover:text-sky-300 hover:bg-[#161c28]"
+                                className="inline-flex items-center justify-center min-h-[36px] min-w-[36px] md:min-h-0 md:min-w-0 md:p-1.5 rounded-md text-slate-400 hover:text-sky-300 hover:bg-[#161c28]"
                                 title="下载附件"
                               >
-                                <Download className="w-3.5 h-3.5" />
+                                <Download className="w-4 h-4 md:w-3.5 md:h-3.5" />
                               </a>
                             </div>
                           </div>
@@ -803,7 +911,7 @@ export function SubmissionsView({
                           onChange={(e) =>
                             setReviewStatus(e.target.value as ReviewableSubmissionStatus)
                           }
-                          className="w-full px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-amber-500/70"
+                          className="w-full min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 focus:outline-none focus:border-amber-500/70"
                         >
                           {REVIEWABLE_STATUSES.map((st) => (
                             <option key={st} value={st}>
@@ -826,7 +934,7 @@ export function SubmissionsView({
                             value={linkedKeysText}
                             onChange={(e) => setLinkedKeysText(e.target.value)}
                             placeholder={`如 ${project.key_prefix}-1, ${project.key_prefix}-2`}
-                            className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
+                            className="w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
                           />
                         </div>
                       )}
@@ -844,7 +952,7 @@ export function SubmissionsView({
                             value={dupTaskKey}
                             onChange={(e) => setDupTaskKey(e.target.value)}
                             placeholder={`如 ${project.key_prefix}-1`}
-                            className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
+                            className="w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
                           />
                         </div>
                       )}
@@ -854,7 +962,7 @@ export function SubmissionsView({
                       reviewStatus === 'already_resolved' ||
                       reviewStatus === 'duplicate') &&
                       tasks.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="text-[10px] text-slate-500 mr-1">快捷选择单号:</span>
                           {tasks.slice(0, 8).map((t) => (
                             <button
@@ -865,7 +973,7 @@ export function SubmissionsView({
                                   ? setDupTaskKey(t.key)
                                   : appendLinkedKey(t.key)
                               }
-                              className="px-1.5 py-0.5 rounded bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-[10px] font-mono text-sky-300 cursor-pointer"
+                              className="px-2 py-1 rounded bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-[10px] font-mono text-sky-300 cursor-pointer"
                             >
                               {t.key}
                             </button>
@@ -890,7 +998,7 @@ export function SubmissionsView({
                             ? '请说明拒绝原因，如信息不足 / 不可复现 / 不在范围...'
                             : '填写审核备注、拆单说明或解决情况...'
                         }
-                        className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
+                        className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500/70"
                       />
                     </div>
 
@@ -907,7 +1015,7 @@ export function SubmissionsView({
                       <button
                         type="submit"
                         disabled={savingReview}
-                        className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                        className="w-full md:w-auto min-h-[44px] md:min-h-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
                       >
                         {savingReview ? '保存中...' : '保存审核状态'}
                       </button>
@@ -922,45 +1030,12 @@ export function SubmissionsView({
 
       {/* Image Preview Lightbox */}
       {previewImage && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-sm p-6"
-          onClick={() => setPreviewImage(null)}
-        >
-          <div
-            className="max-w-4xl max-h-[90vh] flex flex-col bg-[#11161f] border border-[#232c3d] rounded-2xl overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="px-4 py-2.5 border-b border-[#232c3d] flex items-center justify-between gap-4">
-              <span className="font-mono text-xs text-slate-200 truncate">
-                {previewImage.filename} ({formatBytes(previewImage.size_bytes)})
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={previewImage.download_url}
-                  download={previewImage.filename}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-[11px] text-sky-300"
-                >
-                  <Download className="w-3 h-3" />
-                  下载
-                </a>
-                <button
-                  type="button"
-                  onClick={() => setPreviewImage(null)}
-                  className="p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <div className="p-4 overflow-auto flex items-center justify-center bg-[#0b0e14]">
-              <img
-                src={previewImage.download_url}
-                alt={previewImage.filename}
-                className="max-w-full max-h-[75vh] object-contain rounded"
-              />
-            </div>
-          </div>
-        </div>
+        <ImageLightbox
+          src={previewImage.download_url}
+          filename={previewImage.filename}
+          sizeBytes={previewImage.size_bytes}
+          onClose={() => setPreviewImage(null)}
+        />
       )}
     </div>
   );

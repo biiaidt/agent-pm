@@ -305,35 +305,35 @@ export function ProjectContextView({
   return (
     <div className="space-y-4">
       {/* Sub-tab switcher */}
-      <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="inline-flex bg-[#11161f] border border-[#232c3d] rounded-xl p-1 gap-1">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+        <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto bg-[#11161f] border border-[#232c3d] rounded-xl p-1 gap-1">
           <button
             type="button"
             onClick={() => setSubTab('config')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
               subTab === 'config'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
-            <Settings className="w-3.5 h-3.5" />
-            项目配置与仓库映射
+            <Settings className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">项目配置</span>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('contexts')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
               subTab === 'contexts'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
-            上下文块 (Markdown)
+            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">上下文块</span>
           </button>
         </div>
 
-        <span className="font-mono text-xs text-slate-500">
+        <span className="font-mono text-xs text-slate-500 truncate">
           {project.id} · {project.key_prefix}
         </span>
       </div>
@@ -364,7 +364,7 @@ export function ProjectContextView({
           )}
 
           {/* Basic Settings */}
-          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-5 space-y-4">
+          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 space-y-4 min-w-0">
             <h3 className="text-sm font-semibold text-slate-100">基础参数</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
@@ -372,10 +372,10 @@ export function ProjectContextView({
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
+                  className="w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
                 />
               </div>
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">最大并发</label>
                   <input
@@ -384,7 +384,7 @@ export function ProjectContextView({
                     max={16}
                     value={maxConcurrency}
                     onChange={(e) => setMaxConcurrency(Number(e.target.value) || 1)}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
                   />
                 </div>
                 <div>
@@ -397,7 +397,7 @@ export function ProjectContextView({
                     onChange={(e) =>
                       setDefaultLeaseMinutes(Number(e.target.value) || 30)
                     }
-                    className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
                   />
                 </div>
                 <div>
@@ -408,7 +408,7 @@ export function ProjectContextView({
                     max={10}
                     value={maxRetries}
                     onChange={(e) => setMaxRetries(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
                   />
                 </div>
               </div>
@@ -420,15 +420,15 @@ export function ProjectContextView({
                 rows={2}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
+                className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
               />
             </div>
           </section>
 
           {/* Redlines */}
-          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-5 space-y-3">
+          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 space-y-3 min-w-0">
             <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-amber-400" />
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
               <h3 className="text-sm font-semibold text-slate-100">
                 全局红线约束 (Redlines)
               </h3>
@@ -444,12 +444,12 @@ export function ProjectContextView({
                   }
                 }}
                 placeholder="添加不可违背的项目约束..."
-                className="flex-1 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                className="flex-1 min-w-0 min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
               />
               <button
                 type="button"
                 onClick={addRedline}
-                className="px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2636] border border-[#232c3d] text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+                className="min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2636] border border-[#232c3d] text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" />
                 添加
@@ -672,14 +672,14 @@ export function ProjectContextView({
         </div>
       ) : (
         /* Context Blocks Split Editor */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[540px]">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[540px] min-w-0">
           {/* List sidebar */}
-          <div className="lg:col-span-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col overflow-hidden">
+          <div className="lg:col-span-4 min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col overflow-hidden max-h-[340px] lg:max-h-none">
             <div className="p-3 border-b border-[#232c3d] flex items-center justify-between gap-2">
               <select
                 value={categoryFilter}
                 onChange={(e) => setCategoryFilter(e.target.value)}
-                className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-200"
+                className="flex-1 min-w-0 min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200"
               >
                 <option value="all">全部分类</option>
                 {(Object.keys(CONTEXT_CATEGORY_LABELS) as ContextCategory[]).map(
@@ -694,7 +694,7 @@ export function ProjectContextView({
                 <button
                   type="button"
                   onClick={startNewBlock}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
+                  className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 md:px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   新建
