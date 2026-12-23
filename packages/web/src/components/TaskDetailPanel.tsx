@@ -51,7 +51,7 @@ import {
   TaskStatusBadge,
   TaskTypeBadge,
 } from './Badges';
-import { FormattedText } from './FormattedText';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { ImageLightbox } from './ImageLightbox';
 
 interface TaskDetailPanelProps {
@@ -816,14 +816,13 @@ export function TaskDetailPanel({
               {/* Description & Acceptance Criteria */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 min-w-0">
                 <div className="lg:col-span-2 min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3">
-                  <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                    需求说明
-                  </h3>
-                  {task.description ? (
-                    <FormattedText text={task.description} />
-                  ) : (
-                    <p className="text-xs text-slate-500">暂无详细描述</p>
-                  )}
+                  <MarkdownRenderer
+                    content={task.description}
+                    title="需求说明"
+                    showToggle
+                    resetKey={task.id}
+                    emptyText="暂无详细描述"
+                  />
 
                   {task.acceptance_criteria.length > 0 && (
                     <div className="pt-3 border-t border-[#232c3d] min-w-0">
