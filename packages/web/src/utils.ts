@@ -8,6 +8,12 @@ import type {
   SubmissionStatus,
   TaskStatus,
   TaskType,
+  TestArtifactKind,
+  TestExecutionStatus,
+  TestFailurePolicy,
+  TestRerunMode,
+  TestRunStatus,
+  TestStageMode,
   UserRole,
 } from '@agent-pm/shared';
 
@@ -344,6 +350,213 @@ export const SUBMISSION_STATUS_META: Record<
     dot: 'bg-zinc-500',
   },
 };
+
+export const TEST_RUN_STATUS_META: Record<
+  TestRunStatus,
+  { label: string; text: string; bg: string; border: string; dot: string }
+> = {
+  queued: {
+    label: '排队待跑',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/35',
+    dot: 'bg-sky-400',
+  },
+  running: {
+    label: '执行中',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/18',
+    border: 'border-sky-400/45',
+    dot: 'bg-sky-400',
+  },
+  blocked: {
+    label: '失败阻断',
+    text: 'text-red-300',
+    bg: 'bg-red-500/15',
+    border: 'border-red-500/40',
+    dot: 'bg-red-400',
+  },
+  passed: {
+    label: '全绿通过',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/14',
+    border: 'border-emerald-500/35',
+    dot: 'bg-emerald-400',
+  },
+  passed_with_warnings: {
+    label: '带告警通过',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/16',
+    border: 'border-amber-400/45',
+    dot: 'bg-amber-400',
+  },
+};
+
+export const TEST_EXECUTION_STATUS_META: Record<
+  TestExecutionStatus,
+  {
+    label: string;
+    text: string;
+    bg: string;
+    border: string;
+    dot: string;
+    cardBg: string;
+    cardBorder: string;
+  }
+> = {
+  passed: {
+    label: '通过',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-500/35',
+    dot: 'bg-emerald-400',
+    cardBg: 'bg-emerald-500/[0.07] hover:bg-emerald-500/[0.12]',
+    cardBorder: 'border-emerald-500/40',
+  },
+  warning: {
+    label: '告警',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-400/50',
+    dot: 'bg-amber-400',
+    cardBg: 'bg-amber-500/[0.12] hover:bg-amber-500/[0.18]',
+    cardBorder: 'border-amber-400/60 ring-1 ring-amber-400/20',
+  },
+  failed: {
+    label: '失败阻断',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/50',
+    dot: 'bg-red-400',
+    cardBg: 'bg-red-500/[0.12] hover:bg-red-500/[0.18]',
+    cardBorder: 'border-red-500/60 ring-1 ring-red-500/20',
+  },
+  running: {
+    label: '运行中',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/20',
+    border: 'border-sky-400/50',
+    dot: 'bg-sky-400',
+    cardBg: 'bg-sky-500/[0.10] hover:bg-sky-500/[0.16]',
+    cardBorder: 'border-sky-400/55',
+  },
+  pending: {
+    label: '待执行',
+    text: 'text-slate-400',
+    bg: 'bg-slate-500/12',
+    border: 'border-slate-600/40',
+    dot: 'bg-slate-500',
+    cardBg: 'bg-[#0e131b] hover:bg-[#141b27]',
+    cardBorder: 'border-[#232c3d]',
+  },
+  skipped: {
+    label: '被阻断/跳过',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-600/40',
+    dot: 'bg-zinc-500',
+    cardBg: 'bg-[#0b0e14]/70 hover:bg-[#11161f]',
+    cardBorder: 'border-zinc-700/60',
+  },
+};
+
+export const TEST_STAGE_MODE_META: Record<
+  TestStageMode,
+  { label: string; shortLabel: string; text: string; bg: string; border: string }
+> = {
+  serial: {
+    label: '串行阶段 (serial)',
+    shortLabel: '串行 serial',
+    text: 'text-indigo-300',
+    bg: 'bg-indigo-500/14',
+    border: 'border-indigo-500/35',
+  },
+  parallel: {
+    label: '并行阶段 (parallel)',
+    shortLabel: '并行 parallel',
+    text: 'text-cyan-300',
+    bg: 'bg-cyan-500/14',
+    border: 'border-cyan-500/35',
+  },
+};
+
+export const TEST_FAILURE_POLICY_META: Record<
+  TestFailurePolicy,
+  { label: string; shortLabel: string; description: string; text: string; bg: string; border: string }
+> = {
+  block_immediately: {
+    label: '立即阻断 (block_immediately)',
+    shortLabel: '立即阻断',
+    description: '任一串行节点失败立即阻断整条流水线，后续阶段与节点自动锁定跳过',
+    text: 'text-rose-300',
+    bg: 'bg-rose-500/12',
+    border: 'border-rose-500/30',
+  },
+  finish_stage_then_block: {
+    label: '跑完本阶段再阻断 (finish_stage_then_block)',
+    shortLabel: '跑完本阶段再阻断',
+    description: '等待本并行阶段全部并发用例收敛收集完整失败清单后，再阻断下一阶段',
+    text: 'text-amber-300',
+    bg: 'bg-amber-500/12',
+    border: 'border-amber-500/30',
+  },
+  fail_fast: {
+    label: '首败快停 (fail_fast)',
+    shortLabel: 'fail_fast 快停',
+    description: '本并行阶段首个节点失败即立刻阻断流水线，不再派发剩余未领节点',
+    text: 'text-orange-300',
+    bg: 'bg-orange-500/12',
+    border: 'border-orange-500/30',
+  },
+};
+
+export const TEST_RERUN_MODE_META: Record<
+  TestRerunMode,
+  { label: string; shortLabel: string; text: string; bg: string; border: string }
+> = {
+  full: {
+    label: '全量重跑 (full)',
+    shortLabel: '全量 full',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/30',
+  },
+  from_failed: {
+    label: '从失败阻断阶段续跑 (from_failed)',
+    shortLabel: '续跑 from_failed',
+    text: 'text-violet-300',
+    bg: 'bg-violet-500/14',
+    border: 'border-violet-500/35',
+  },
+};
+
+export const TEST_ARTIFACT_KIND_LABELS: Record<TestArtifactKind, string> = {
+  screenshot: '截图',
+  storyboard: '分镜图',
+  video: '录屏视频',
+  log: '运行日志',
+  report_json: 'JSON 报告',
+  other: '其他附件',
+};
+
+export function formatDurationBetween(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined,
+): string {
+  if (!startIso) return '-';
+  const s = new Date(startIso).getTime();
+  const e = endIso ? new Date(endIso).getTime() : Date.now();
+  if (Number.isNaN(s) || Number.isNaN(e) || e < s) return '-';
+  const ms = e - s;
+  if (ms < 1000) return `${ms}ms`;
+  const sec = Math.round(ms / 100) / 10;
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const remSec = Math.round(sec % 60);
+  if (min < 60) return `${min}m ${remSec}s`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ${min % 60}m`;
+}
 
 export function generateClientRandomPassword(length = 16): string {
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';

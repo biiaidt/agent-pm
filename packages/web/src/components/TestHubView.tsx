@@ -1,0 +1,1531 @@
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import {
+  FlaskConical,
+  Play,
+  RotateCcw,
+  Plus,
+  Upload,
+  Download,
+  RefreshCw,
+  Search,
+  Pencil,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  ShieldCheck,
+  ShieldAlert,
+  AlertTriangle,
+  Layers,
+  Power,
+  Loader2,
+  AlertCircle,
+  CheckCircle2,
+  ArrowRight,
+  Package,
+} from 'lucide-react';
+import type {
+  ProjectDTO,
+  TaskDTO,
+  TestCaseDTO,
+  TestRunDTO,
+  TestStageDTO,
+  TestSuiteDTO,
+} from '@agent-pm/shared';
+import { api, ApiError } from '../api';
+import {
+  formatRelativeTime,
+  TEST_FAILURE_POLICY_META,
+  TEST_RERUN_MODE_META,
+  TEST_RUN_STATUS_META,
+  TEST_STAGE_MODE_META,
+} from '../utils';
+import { PriorityBadge } from './Badges';
+import {
+  CaseFormModal,
+  StageFormModal,
+  SuiteFormModal,
+  SuiteJsonModal,
+} from './TestSuiteModals';
+import { CreateTestRunModal, RerunTestRunModal } from './TestRunModals';
+import { TestRunDetailView } from './TestRunDetailView';
+
+type HubSectionTab = 'runs' | 'suites';
+
+interface TestHubViewProps {
+  project: ProjectDTO;
+  tasks: TaskDTO[];
+  isAdmin: boolean;
+  initialTestTaskId?: string | null;
+  initialExecutionId?: string | null;
+  onClearInitialFocus?: () => void;
+  onSelectTask: (taskKey: string) => void;
+  onDataMutated?: () => void;
+}
+
+export function TestHubView({
+  project,
+  tasks,
+  isAdmin,
+  initialTestTaskId,
+  initialExecutionId,
+  onClearInitialFocus,
+  onSelectTask,
+  onDataMutated,
+}: TestHubViewProps) {
+  const [sectionTab, setSectionTab] = useState<HubSectionTab>('runs');
+
+  // Suites & active suite detail
+  const [suites, setSuites] = useState<TestSuiteDTO[]>([]);
+  const [selectedSuiteId, setSelectedSuiteId] = useState<string | null>(null);
+  const [suiteDetail, setSuiteDetail] = useState<TestSuiteDTO | null>(null);
+  const [loadingSuites, setLoadingSuites] = useState(false);
+  const [loadingSuiteDetail, setLoadingSuiteDetail] = useState(false);
+
+  // Runs list & active run detail
+  const [runs, setRuns] = useState<TestRunDTO[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(false);
+  const [selectedRunTaskId, setSelectedRunTaskId] = useState<string | null>(null);
+  const [pendingFocusExecId, setPendingFocusExecId] = useState<string | null>(null);
+
+  // Runs filters
+  const [runStatusFilter, setRunStatusFilter] = useState<string>('all');
+  const [runSuiteFilter, setRunSuiteFilter] = useState<string>('all');
+  const [runSearch, setRunSearch] = useState('');
+
+  // Feedback banners
+  const [error, setError] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+
+  // Modals
+  const [showSuiteModal, setShowSuiteModal] = useState(false);
+  const [editingSuite, setEditingSuite] = useState<TestSuiteDTO | null>(null);
+  const [showStageModal, setShowStageModal] = useState(false);
+  const [editingStage, setEditingStage] = useState<TestStageDTO | null>(null);
+  const [showCaseModal, setShowCaseModal] = useState(false);
+  const [targetStageForCase, setTargetStageForCase] = useState<TestStageDTO | null>(null);
+  const [editingCase, setEditingCase] = useState<TestCaseDTO | null>(null);
+  const [jsonModalState, setJsonModalState] = useState<{
+    open: boolean;
+    mode: 'import' | 'export';
+    targetSuite: TestSuiteDTO | null;
+  }>({ open: false, mode: 'import', targetSuite: null });
+
+  const [showCreateRunModal, setShowCreateRunModal] = useState(false);
+  const [createRunDefaultSuiteId, setCreateRunDefaultSuiteId] = useState<string | null>(null);
+  const [rerunParentRun, setRerunParentRun] = useState<TestRunDTO | null>(null);
+
+  // Delete confirmations
+  const [confirmDeleteSuiteId, setConfirmDeleteSuiteId] = useState<string | null>(null);
+  const [confirmDeleteStageId, setConfirmDeleteStageId] = useState<string | null>(null);
+  const [confirmDeleteCaseId, setConfirmDeleteCaseId] = useState<string | null>(null);
+  const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
+
+  const loadSuites = useCallback(
+    async (preferredSuiteId?: string, silent = false) => {
+      if (!silent) setLoadingSuites(true);
+      try {
+        const res = await api.testHub.suites.list(project.id);
+        setSuites(res.suites);
+        setSelectedSuiteId((prev) => {
+          if (preferredSuiteId && res.suites.some((s) => s.id === preferredSuiteId)) {
+            return preferredSuiteId;
+          }
+          if (prev && res.suites.some((s) => s.id === prev)) return prev;
+          return res.suites[0]?.id ?? null;
+        });
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof ApiError ? err.message : '加载测试套件列表失败');
+        }
+      } finally {
+        if (!silent) setLoadingSuites(false);
+      }
+    },
+    [project.id],
+  );
+
+  const loadSuiteDetail = useCallback(async (suiteId: string, silent = false) => {
+    if (!silent) setLoadingSuiteDetail(true);
+    try {
+      const detail = await api.testHub.suites.get(suiteId);
+      setSuiteDetail(detail);
+    } catch (err) {
+      if (!silent) {
+        setError(err instanceof ApiError ? err.message : '加载套件编排详情失败');
+      }
+    } finally {
+      if (!silent) setLoadingSuiteDetail(false);
+    }
+  }, []);
+
+  const loadRuns = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingRuns(true);
+      try {
+        const res = await api.testHub.runs.list(project.id, { limit: 100 });
+        setRuns(res.runs);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof ApiError ? err.message : '加载测试运行列表失败');
+        }
+      } finally {
+        if (!silent) setLoadingRuns(false);
+      }
+    },
+    [project.id],
+  );
+
+  // Reset state on project switch
+  useEffect(() => {
+    setSelectedRunTaskId(null);
+    setPendingFocusExecId(null);
+    setSelectedSuiteId(null);
+    setSuiteDetail(null);
+    setError(null);
+    setBanner(null);
+    void loadSuites(undefined, false);
+    void loadRuns(false);
+  }, [project.id, loadSuites, loadRuns]);
+
+  // Handle deep-link focus from TaskDetailPanel
+  useEffect(() => {
+    if (!initialTestTaskId) return;
+    setSectionTab('runs');
+    setSelectedRunTaskId(initialTestTaskId);
+    setPendingFocusExecId(initialExecutionId ?? null);
+    onClearInitialFocus?.();
+  }, [initialTestTaskId, initialExecutionId, onClearInitialFocus]);
+
+  useEffect(() => {
+    if (!selectedSuiteId) {
+      setSuiteDetail(null);
+      return;
+    }
+    void loadSuiteDetail(selectedSuiteId, false);
+  }, [selectedSuiteId, loadSuiteDetail]);
+
+  // Live poll runs list when any run is queued/running
+  useEffect(() => {
+    const hasActive = runs.some((r) => r.status === 'queued' || r.status === 'running');
+    if (!hasActive) return;
+    const id = window.setInterval(() => {
+      void loadRuns(true);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [runs, loadRuns]);
+
+  const runStats = useMemo(() => {
+    const active = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
+    const blocked = runs.filter((r) => r.status === 'blocked').length;
+    const qualified = runs.filter((r) => r.release_qualified).length;
+    const withWarnings = runs.filter(
+      (r) => (r.counts?.warning ?? r.warnings_summary.length) > 0,
+    ).length;
+    return { total: runs.length, active, blocked, qualified, withWarnings };
+  }, [runs]);
+
+  const filteredRuns = useMemo(() => {
+    const q = runSearch.trim().toLowerCase();
+    return runs.filter((r) => {
+      if (runStatusFilter === 'active' && r.status !== 'queued' && r.status !== 'running') {
+        return false;
+      }
+      if (
+        runStatusFilter !== 'all' &&
+        runStatusFilter !== 'active' &&
+        r.status !== runStatusFilter
+      ) {
+        return false;
+      }
+      if (runSuiteFilter !== 'all' && r.suite_id !== runSuiteFilter) return false;
+      if (q) {
+        const hay = `${r.test_task_id} ${r.suite_name} ${r.suite_key} ${r.artifact.version} ${r.artifact.build_number ?? ''} ${r.artifact.channel ?? ''} ${r.note ?? ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [runs, runStatusFilter, runSuiteFilter, runSearch]);
+
+  // --- Suite / Stage / Case mutations (admin only) ---
+
+  async function handleToggleSuiteEnabled(suite: TestSuiteDTO) {
+    setBusyActionKey(`suite-${suite.id}`);
+    setError(null);
+    try {
+      await api.testHub.suites.update(suite.id, { enabled: !suite.enabled });
+      await loadSuites(suite.id, true);
+      if (selectedSuiteId === suite.id) await loadSuiteDetail(suite.id, true);
+      setBanner(`测试套件「${suite.name}」已${suite.enabled ? '停用' : '启用'}`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '切换套件状态失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleDeleteSuite(suite: TestSuiteDTO) {
+    setBusyActionKey(`del-suite-${suite.id}`);
+    setError(null);
+    try {
+      await api.testHub.suites.delete(suite.id);
+      setConfirmDeleteSuiteId(null);
+      setBanner(`已删除测试套件「${suite.name}」`);
+      await loadSuites(undefined, true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除测试套件失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleMoveStage(stagesList: TestStageDTO[], index: number, dir: -1 | 1) {
+    const targetIdx = index + dir;
+    if (targetIdx < 0 || targetIdx >= stagesList.length || !selectedSuiteId) return;
+    const cur = stagesList[index];
+    const other = stagesList[targetIdx];
+    const curOrder = cur.stage_order === other.stage_order ? index * 10 + 10 : cur.stage_order;
+    const otherOrder =
+      cur.stage_order === other.stage_order ? targetIdx * 10 + 10 : other.stage_order;
+
+    setBusyActionKey(`move-stage-${cur.id}`);
+    setError(null);
+    try {
+      await api.testHub.stages.update(cur.id, { stage_order: otherOrder });
+      await api.testHub.stages.update(other.id, { stage_order: curOrder });
+      await loadSuiteDetail(selectedSuiteId, true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '调整阶段顺序失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleToggleStageEnabled(stage: TestStageDTO) {
+    if (!selectedSuiteId) return;
+    setBusyActionKey(`toggle-stage-${stage.id}`);
+    setError(null);
+    try {
+      await api.testHub.stages.update(stage.id, { enabled: !stage.enabled });
+      await loadSuiteDetail(selectedSuiteId, true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '切换阶段状态失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleDeleteStage(stage: TestStageDTO) {
+    if (!selectedSuiteId) return;
+    setBusyActionKey(`del-stage-${stage.id}`);
+    setError(null);
+    try {
+      await api.testHub.stages.delete(stage.id);
+      setConfirmDeleteStageId(null);
+      await loadSuites(selectedSuiteId, true);
+      await loadSuiteDetail(selectedSuiteId, true);
+      setBanner(`已删除阶段「${stage.name}」`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除阶段失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleMoveCase(casesList: TestCaseDTO[], index: number, dir: -1 | 1) {
+    const targetIdx = index + dir;
+    if (targetIdx < 0 || targetIdx >= casesList.length || !selectedSuiteId) return;
+    const cur = casesList[index];
+    const other = casesList[targetIdx];
+    const curOrder = cur.case_order === other.case_order ? index * 10 + 10 : cur.case_order;
+    const otherOrder =
+      cur.case_order === other.case_order ? targetIdx * 10 + 10 : other.case_order;
+
+    setBusyActionKey(`move-case-${cur.id}`);
+    setError(null);
+    try {
+      await api.testHub.cases.update(cur.id, { case_order: otherOrder });
+      await api.testHub.cases.update(other.id, { case_order: curOrder });
+      await loadSuiteDetail(selectedSuiteId, true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '调整用例顺序失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleToggleCaseEnabled(tc: TestCaseDTO) {
+    if (!selectedSuiteId) return;
+    setBusyActionKey(`toggle-case-${tc.id}`);
+    setError(null);
+    try {
+      await api.testHub.cases.update(tc.id, { enabled: !tc.enabled });
+      await loadSuiteDetail(selectedSuiteId, true);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '切换用例启用状态失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  async function handleDeleteCase(tc: TestCaseDTO) {
+    if (!selectedSuiteId) return;
+    setBusyActionKey(`del-case-${tc.id}`);
+    setError(null);
+    try {
+      await api.testHub.cases.delete(tc.id);
+      setConfirmDeleteCaseId(null);
+      await loadSuites(selectedSuiteId, true);
+      await loadSuiteDetail(selectedSuiteId, true);
+      setBanner(`已删除用例「${tc.case_key}」`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除用例失败');
+    } finally {
+      setBusyActionKey(null);
+    }
+  }
+
+  return (
+    <div data-testid="test-hub-view" className="space-y-4 min-w-0">
+      {/* Top Mode Switcher & Global Actions */}
+      <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 min-w-0">
+        <div className="grid grid-cols-2 sm:flex items-center gap-1.5 bg-[#0b0e14] p-1 rounded-xl border border-[#232c3d]">
+          <button
+            type="button"
+            data-testid="testhub-tab-runs"
+            aria-selected={sectionTab === 'runs'}
+            onClick={() => {
+              setSectionTab('runs');
+              setSelectedRunTaskId(null);
+              setBanner(null);
+            }}
+            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
+              sectionTab === 'runs'
+                ? 'bg-sky-500/15 text-sky-200 border border-sky-400/55'
+                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+            <span>发版测试大盘</span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                sectionTab === 'runs'
+                  ? 'bg-sky-500/25 text-sky-100'
+                  : 'bg-black/30 text-slate-400'
+              }`}
+            >
+              {runs.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="testhub-tab-suites"
+            aria-selected={sectionTab === 'suites'}
+            onClick={() => {
+              setSectionTab('suites');
+              setBanner(null);
+            }}
+            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
+              sectionTab === 'suites'
+                ? 'bg-violet-500/20 text-violet-200 border border-violet-400/55'
+                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>用例库与编排</span>
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                sectionTab === 'suites'
+                  ? 'bg-violet-500/30 text-violet-100'
+                  : 'bg-black/30 text-slate-400'
+              }`}
+            >
+              {suites.length}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <>
+              <button
+                type="button"
+                data-testid="testhub-import-json-btn"
+                onClick={() => {
+                  setSectionTab('suites');
+                  setJsonModalState({ open: true, mode: 'import', targetSuite: null });
+                }}
+                className="flex-1 sm:flex-none min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 transition cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5 text-violet-400" />
+                导入 JSON
+              </button>
+
+              <button
+                type="button"
+                data-testid="testhub-open-create-run-btn"
+                onClick={() => {
+                  setCreateRunDefaultSuiteId(selectedSuiteId);
+                  setShowCreateRunModal(true);
+                }}
+                className="flex-1 sm:flex-none min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+              >
+                <Play className="w-3.5 h-3.5" />
+                发起测试
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Feedback Alerts */}
+      {banner && (
+        <div className="px-4 py-2.5 rounded-xl bg-emerald-500/12 border border-emerald-500/35 text-xs text-emerald-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="truncate">{banner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-emerald-300 hover:text-white text-[11px] cursor-pointer shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="px-4 py-2.5 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-200 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
+            <span className="break-words min-w-0">{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-red-300 hover:text-white text-[11px] cursor-pointer shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* =================================================================
+          TAB 1: TEST RUNS DASHBOARD & RUN PIPELINE DETAIL
+      ================================================================= */}
+      {sectionTab === 'runs' ? (
+        selectedRunTaskId ? (
+          <TestRunDetailView
+            testTaskId={selectedRunTaskId}
+            project={project}
+            tasks={tasks}
+            isAdmin={isAdmin}
+            initialExecutionId={pendingFocusExecId}
+            onClearInitialExecution={() => setPendingFocusExecId(null)}
+            onBackToList={() => setSelectedRunTaskId(null)}
+            onSelectRun={(nextTT) => setSelectedRunTaskId(nextTT)}
+            onOpenRerun={(parent) => setRerunParentRun(parent)}
+            onSelectTask={onSelectTask}
+            onRunMutated={() => {
+              void loadRuns(true);
+              onDataMutated?.();
+            }}
+          />
+        ) : (
+          <div className="space-y-4 min-w-0">
+            {/* Summary KPI Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+              <div className="p-3.5 rounded-xl bg-[#11161f] border border-[#232c3d]">
+                <div className="text-[11px] text-slate-400">测试运行总数</div>
+                <div className="font-mono text-xl font-bold text-slate-100 mt-1 tabular-nums">
+                  {runStats.total}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#11161f] border border-[#232c3d]">
+                <div className="text-[11px] text-sky-300">执行中 / 排队中</div>
+                <div className="font-mono text-xl font-bold text-sky-300 mt-1 tabular-nums">
+                  {runStats.active}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#11161f] border border-red-500/25">
+                <div className="text-[11px] text-red-300">失败阻断待修复</div>
+                <div className="font-mono text-xl font-bold text-red-300 mt-1 tabular-nums">
+                  {runStats.blocked}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#11161f] border border-emerald-500/25">
+                <div className="text-[11px] text-emerald-300">达标可放行 (Qualified)</div>
+                <div className="font-mono text-xl font-bold text-emerald-300 mt-1 tabular-nums">
+                  {runStats.qualified}
+                </div>
+              </div>
+            </div>
+
+            {/* Filter & Search Bar */}
+            <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-3 sm:p-3.5 space-y-3 min-w-0">
+              <div className="flex flex-col md:flex-row gap-2.5 min-w-0">
+                <div className="relative flex-1 min-w-0">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    data-testid="testhub-runs-search"
+                    value={runSearch}
+                    onChange={(e) => setRunSearch(e.target.value)}
+                    placeholder="搜索单号 TR-xxx、版本号、构建号、渠道或套件..."
+                    className="w-full min-h-[44px] md:min-h-0 pl-8 pr-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="按套件筛选"
+                    value={runSuiteFilter}
+                    onChange={(e) => setRunSuiteFilter(e.target.value)}
+                    className="flex-1 md:flex-none min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                  >
+                    <option value="all">全部套件</option>
+                    {suites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.suite_key})
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => void loadRuns(false)}
+                    className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:px-3 md:py-2 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-xs text-slate-300 cursor-pointer shrink-0"
+                    title="刷新运行列表"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingRuns ? 'animate-spin text-sky-400' : ''}`} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { id: 'all', label: '全部运行' },
+                  { id: 'active', label: '进行中' },
+                  { id: 'blocked', label: '失败阻断' },
+                  { id: 'passed_with_warnings', label: '带告警通过' },
+                  { id: 'passed', label: '全绿通过' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRunStatusFilter(tab.id)}
+                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border cursor-pointer ${
+                      runStatusFilter === tab.id
+                        ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
+                        : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Runs List */}
+            {loadingRuns && runs.length === 0 ? (
+              <div className="py-16 flex items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                加载发版测试运行记录...
+              </div>
+            ) : filteredRuns.length === 0 ? (
+              <div className="py-16 px-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col items-center justify-center text-center">
+                <Package className="w-8 h-8 text-slate-500 mb-2.5" />
+                <div className="text-sm font-semibold text-slate-200">
+                  {runs.length === 0 ? '暂无正式包发版测试运行记录' : '没有匹配的测试运行'}
+                </div>
+                <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
+                  {isAdmin
+                    ? '可先在「用例库与编排」新建或 JSON 批量导入测试套件，随后点击右上角「发起测试」冻结用例快照启动首轮发版验证。'
+                    : '当前项目暂未发起发版测试运行，待管理员或编排器发起后可在此实时查看进度与报告。'}
+                </p>
+                {isAdmin && runs.length === 0 && (
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSectionTab('suites')}
+                      className="min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer"
+                    >
+                      去编排 / 导入套件
+                    </button>
+                    {suites.some((s) => s.enabled) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowCreateRunModal(true)}
+                        className="min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                      >
+                        + 发起首个测试
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div data-testid="testhub-runs-list" className="space-y-2.5 min-w-0">
+                {filteredRuns.map((run) => {
+                  const stMeta = TEST_RUN_STATUS_META[run.status];
+                  const rerunMeta = TEST_RERUN_MODE_META[run.rerun_mode];
+                  const counts = run.counts;
+                  const passedCnt = counts?.passed ?? 0;
+                  const warnCnt = counts?.warning ?? run.warnings_summary.length;
+                  const failedCnt =
+                    counts?.failed ?? (run.blocked_detail?.failed_cases.length ?? 0);
+                  const skippedCnt =
+                    counts?.skipped ?? (run.blocked_detail?.skipped_execution_count ?? 0);
+
+                  return (
+                    <div
+                      key={run.id}
+                      data-testid={`testhub-run-card-${run.test_task_id}`}
+                      onClick={() => setSelectedRunTaskId(run.test_task_id)}
+                      className="bg-[#11161f] hover:bg-[#151c27] border border-[#232c3d] hover:border-slate-600 rounded-xl p-3.5 sm:p-4 transition cursor-pointer space-y-3 min-w-0"
+                    >
+                      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 min-w-0">
+                        <div className="space-y-1.5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-sm font-bold text-sky-400">
+                              {run.test_task_id}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 font-mono text-[11px] font-semibold text-indigo-200">
+                              Round {run.round}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${stMeta.bg} ${stMeta.text} ${stMeta.border}`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${stMeta.dot} ${
+                                  run.status === 'running' ? 'animate-pulse-soft' : ''
+                                }`}
+                              />
+                              {stMeta.label}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-mono border ${rerunMeta.bg} ${rerunMeta.text} ${rerunMeta.border}`}
+                            >
+                              {rerunMeta.shortLabel}
+                            </span>
+
+                            {run.release_qualified ? (
+                              <span
+                                data-testid={`run-card-qualified-${run.test_task_id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-[11px] font-semibold text-emerald-300"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                Release Qualified
+                              </span>
+                            ) : run.status === 'blocked' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/15 border border-red-500/40 text-[11px] font-medium text-red-300">
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                阻断禁发
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                            <span className="font-semibold text-slate-100">
+                              {run.suite_name}
+                            </span>
+                            <span className="font-mono text-slate-300 bg-[#0b0e14] px-2 py-0.5 rounded border border-[#232c3d]">
+                              v{run.artifact.version}
+                              {run.artifact.build_number ? ` #${run.artifact.build_number}` : ''}
+                              {run.artifact.channel ? ` (${run.artifact.channel})` : ''}
+                            </span>
+                            {run.parent_test_task_id && (
+                              <span className="font-mono text-[11px] text-slate-400">
+                                承接自 {run.parent_test_task_id}
+                              </span>
+                            )}
+                            <span className="text-[11px] text-slate-500">
+                              {formatRelativeTime(run.updated_at)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Right: Counts & Rerun Button */}
+                        <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/12 border border-emerald-500/30 text-emerald-300">
+                              通过 {passedCnt}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded border ${
+                                warnCnt > 0
+                                  ? 'bg-amber-500/20 border-amber-400/50 text-amber-200 font-semibold'
+                                  : 'bg-amber-500/10 border-amber-500/20 text-amber-300/70'
+                              }`}
+                            >
+                              {warnCnt > 0 && (
+                                <AlertTriangle className="w-3 h-3 inline mr-0.5 -mt-0.5" />
+                              )}
+                              警告 {warnCnt}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded border ${
+                                failedCnt > 0
+                                  ? 'bg-red-500/20 border-red-500/50 text-red-200 font-semibold'
+                                  : 'bg-red-500/10 border-red-500/20 text-red-300/70'
+                              }`}
+                            >
+                              失败 {failedCnt}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-zinc-500/15 border border-zinc-600/40 text-zinc-300">
+                              阻塞 {skippedCnt}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            {isAdmin &&
+                              (run.status === 'blocked' ||
+                                run.status === 'passed' ||
+                                run.status === 'passed_with_warnings') && (
+                                <button
+                                  type="button"
+                                  data-testid={`testhub-rerun-btn-${run.test_task_id}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRerunParentRun(run);
+                                  }}
+                                  className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-sky-500/20 border border-sky-500/40 text-xs font-medium text-sky-300 transition cursor-pointer"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  重测 R{run.round + 1}
+                                </button>
+                              )}
+
+                            <span className="inline-flex items-center gap-0.5 text-xs text-slate-400">
+                              拓扑
+                              <ArrowRight className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {run.blocked_reason && (
+                        <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-1.5 break-words">
+                          阻断摘要：{run.blocked_reason}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )
+      ) : (
+        /* =================================================================
+            TAB 2: TEST SUITES & PIPELINE VISUAL ORCHESTRATION (AC-1)
+        ================================================================= */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-w-0">
+          {/* Suites Sidebar */}
+          <div className="lg:col-span-4 space-y-3 min-w-0">
+            <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-3.5 space-y-3 min-w-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  项目测试套件 ({suites.length})
+                </h2>
+                {isAdmin && (
+                  <div className="flex items-center gap-1.5">
+                    {suites.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="testhub-export-all-btn"
+                        onClick={() =>
+                          setJsonModalState({
+                            open: true,
+                            mode: 'export',
+                            targetSuite: null,
+                          })
+                        }
+                        className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-[11px] text-slate-300 cursor-pointer"
+                        title="导出项目全部套件 JSON"
+                      >
+                        <Download className="w-3 h-3 text-sky-400" />
+                        导出全部
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="testhub-create-suite-btn"
+                      onClick={() => {
+                        setEditingSuite(null);
+                        setShowSuiteModal(true);
+                      }}
+                      className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-[11px] cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      新建套件
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {loadingSuites && suites.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin inline mr-1.5 text-sky-400" />
+                  加载套件列表...
+                </div>
+              ) : suites.length === 0 ? (
+                <div className="py-8 px-3 rounded-xl bg-[#0b0e14] border border-dashed border-[#2d394f] text-center space-y-2.5">
+                  <div className="text-xs text-slate-400">当前项目尚未定义测试套件</div>
+                  {isAdmin && (
+                    <div className="flex flex-wrap justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingSuite(null);
+                          setShowSuiteModal(true);
+                        }}
+                        className="min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs cursor-pointer"
+                      >
+                        + 新建 Suite
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setJsonModalState({ open: true, mode: 'import', targetSuite: null })
+                        }
+                        className="min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-[#161c28] border border-[#232c3d] text-xs text-slate-200 cursor-pointer"
+                      >
+                        导入 JSON
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {suites.map((s) => {
+                    const active = selectedSuiteId === s.id;
+                    return (
+                      <button
+                        key={s.id}
+                        type="button"
+                        data-testid={`testhub-suite-item-${s.suite_key}`}
+                        onClick={() => setSelectedSuiteId(s.id)}
+                        className={`w-full min-h-[52px] p-3 rounded-xl border text-left cursor-pointer space-y-1.5 ${
+                          active
+                            ? 'bg-[#161c28] border-sky-400/60 ring-1 ring-sky-400/15'
+                            : 'bg-[#0b0e14] border-[#232c3d] hover:border-slate-600'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-slate-100 truncate">
+                              {s.name}
+                            </div>
+                            <div className="font-mono text-[11px] text-sky-300 truncate">
+                              {s.suite_key}
+                            </div>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${
+                              s.enabled
+                                ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                                : 'bg-zinc-500/15 border-zinc-600/40 text-zinc-400'
+                            }`}
+                          >
+                            {s.enabled ? '已启用' : '已停用'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 font-mono">
+                          <span>{s.stage_count ?? 0} 阶段</span>
+                          <span>·</span>
+                          <span>{s.case_count ?? 0} 用例</span>
+                          <span>·</span>
+                          <span>{TEST_RERUN_MODE_META[s.default_rerun_mode].shortLabel}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Active Suite Pipeline Orchestration Editor */}
+          <div className="lg:col-span-8 space-y-4 min-w-0">
+            {loadingSuiteDetail && !suiteDetail ? (
+              <div className="py-16 bg-[#11161f] border border-[#232c3d] rounded-xl flex items-center justify-center gap-2 text-xs text-slate-400">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                正在加载流水线阶段与用例编排...
+              </div>
+            ) : !suiteDetail ? (
+              <div className="py-16 bg-[#11161f] border border-[#232c3d] rounded-xl text-center text-xs text-slate-500">
+                请选择或新建一个测试套件查看流水线编排
+              </div>
+            ) : (
+              <div data-testid="testhub-suite-editor" className="space-y-4 min-w-0">
+                {/* Suite Detail Header */}
+                <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3 min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 min-w-0">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm sm:text-base font-semibold text-slate-100 break-words">
+                          {suiteDetail.name}
+                        </h3>
+                        <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-sky-300">
+                          {suiteDetail.suite_key}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-medium border ${
+                            suiteDetail.enabled
+                              ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                              : 'bg-zinc-500/15 border-zinc-600/40 text-zinc-400'
+                          }`}
+                        >
+                          {suiteDetail.enabled ? '启用中' : '已停用'}
+                        </span>
+                      </div>
+                      {suiteDetail.description && (
+                        <p className="text-xs text-slate-400 leading-relaxed break-words">
+                          {suiteDetail.description}
+                        </p>
+                      )}
+                    </div>
+
+                    {isAdmin && (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          data-testid="testhub-export-suite-btn"
+                          onClick={() =>
+                            setJsonModalState({
+                              open: true,
+                              mode: 'export',
+                              targetSuite: suiteDetail,
+                            })
+                          }
+                          className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-sky-300 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          导出 JSON
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="testhub-edit-suite-btn"
+                          onClick={() => {
+                            setEditingSuite(suiteDetail);
+                            setShowSuiteModal(true);
+                          }}
+                          className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-slate-200 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          编辑
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="testhub-toggle-suite-btn"
+                          disabled={busyActionKey === `suite-${suiteDetail.id}`}
+                          onClick={() => void handleToggleSuiteEnabled(suiteDetail)}
+                          className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-slate-200 cursor-pointer"
+                        >
+                          <Power className="w-3.5 h-3.5 text-amber-400" />
+                          {suiteDetail.enabled ? '停用' : '启用'}
+                        </button>
+
+                        {confirmDeleteSuiteId === suiteDetail.id ? (
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-500/15 border border-red-500/40 text-xs">
+                            <span className="text-red-200">确认删除?</span>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteSuite(suiteDetail)}
+                              className="font-semibold text-red-200 underline cursor-pointer"
+                            >
+                              删除
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSuiteId(null)}
+                              className="text-slate-400 cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteSuiteId(suiteDetail.id)}
+                            className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 cursor-pointer"
+                            title="删除套件"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {isAdmin && (
+                    <div className="pt-2.5 border-t border-[#232c3d] flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-400">
+                        共 {suiteDetail.stages?.length ?? 0} 个阶段 ·{' '}
+                        {suiteDetail.case_count ?? 0} 条测试用例
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="testhub-add-stage-btn"
+                          onClick={() => {
+                            setEditingStage(null);
+                            setShowStageModal(true);
+                          }}
+                          className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-sky-500/40 text-xs font-medium text-sky-300 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          新增阶段 (Stage)
+                        </button>
+
+                        {suiteDetail.enabled && (suiteDetail.case_count ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreateRunDefaultSuiteId(suiteDetail.id);
+                              setShowCreateRunModal(true);
+                            }}
+                            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                          >
+                            <Play className="w-3.5 h-3.5" />
+                            以此套件发起测试
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Ordered Stages & Cases Pipeline */}
+                {(suiteDetail.stages ?? []).length === 0 ? (
+                  <div className="py-12 bg-[#11161f] border border-dashed border-[#2d394f] rounded-xl text-center space-y-2">
+                    <div className="text-xs text-slate-400">
+                      该套件暂无流水线阶段，请新增串行或并行阶段后添加测试用例
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3.5 min-w-0">
+                    {(suiteDetail.stages ?? []).map((stage, stageIdx, allStages) => {
+                      const modeMeta = TEST_STAGE_MODE_META[stage.mode];
+                      const policyMeta = TEST_FAILURE_POLICY_META[stage.failure_policy];
+                      const stageCases = stage.cases ?? [];
+
+                      return (
+                        <section
+                          key={stage.id}
+                          data-testid={`editor-stage-${stage.stage_key}`}
+                          className={`bg-[#11161f] border rounded-xl p-4 space-y-3.5 min-w-0 ${
+                            stage.enabled
+                              ? 'border-[#232c3d]'
+                              : 'border-[#232c3d]/60 opacity-65'
+                          }`}
+                        >
+                          {/* Stage Bar */}
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 pb-3 border-b border-[#232c3d] min-w-0">
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded bg-[#161c28] border border-[#2d394f] font-mono text-xs font-bold text-sky-300">
+                                  Stage #{stageIdx + 1}
+                                </span>
+                                <span className="text-sm font-semibold text-slate-100 break-words">
+                                  {stage.name}
+                                </span>
+                                <span className="font-mono text-[11px] text-slate-400">
+                                  ({stage.stage_key})
+                                </span>
+                                {!stage.enabled && (
+                                  <span className="px-1.5 py-0.5 rounded bg-zinc-500/20 text-[10px] text-zinc-400">
+                                    已停用
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-mono font-semibold border ${modeMeta.bg} ${modeMeta.text} ${modeMeta.border}`}
+                                >
+                                  {modeMeta.label}
+                                </span>
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium border ${policyMeta.bg} ${policyMeta.text} ${policyMeta.border}`}
+                                >
+                                  失败策略：{policyMeta.label}
+                                </span>
+                              </div>
+                            </div>
+
+                            {isAdmin && (
+                              <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={stageIdx === 0 || Boolean(busyActionKey)}
+                                  onClick={() => void handleMoveStage(allStages, stageIdx, -1)}
+                                  aria-label="上移阶段"
+                                  title="上移阶段"
+                                  className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 inline-flex items-center justify-center rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-slate-300 disabled:opacity-35 cursor-pointer"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    stageIdx === allStages.length - 1 || Boolean(busyActionKey)
+                                  }
+                                  onClick={() => void handleMoveStage(allStages, stageIdx, 1)}
+                                  aria-label="下移阶段"
+                                  title="下移阶段"
+                                  className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 inline-flex items-center justify-center rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-slate-300 disabled:opacity-35 cursor-pointer"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleToggleStageEnabled(stage)}
+                                  className="min-h-[44px] md:min-h-0 px-2 py-1 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-[11px] text-slate-300 cursor-pointer"
+                                >
+                                  {stage.enabled ? '停用' : '启用'}
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`editor-edit-stage-${stage.stage_key}`}
+                                  onClick={() => {
+                                    setEditingStage(stage);
+                                    setShowStageModal(true);
+                                  }}
+                                  className="min-h-[44px] md:min-h-0 px-2 py-1 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#232c3d] text-[11px] text-slate-200 cursor-pointer"
+                                >
+                                  编辑
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`testhub-add-case-btn-${stage.stage_key}`}
+                                  onClick={() => {
+                                    setTargetStageForCase(stage);
+                                    setEditingCase(null);
+                                    setShowCaseModal(true);
+                                  }}
+                                  className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-[11px] font-semibold text-sky-200 cursor-pointer"
+                                >
+                                  <Plus className="w-3 h-3" />
+                                  新增用例
+                                </button>
+
+                                {confirmDeleteStageId === stage.id ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-red-500/15 border border-red-500/40 text-[11px]">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleDeleteStage(stage)}
+                                      className="text-red-200 font-semibold underline cursor-pointer"
+                                    >
+                                      确认删阶段
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteStageId(null)}
+                                      className="text-slate-400 cursor-pointer"
+                                    >
+                                      取消
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteStageId(stage.id)}
+                                    className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1.5 inline-flex items-center justify-center rounded-lg text-slate-500 hover:text-red-300 cursor-pointer"
+                                    title="删除阶段"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Cases inside Stage */}
+                          {stageCases.length === 0 ? (
+                            <div className="py-6 text-center text-xs text-slate-500 bg-[#0b0e14]/60 rounded-xl border border-dashed border-[#232c3d]">
+                              本阶段暂无用例
+                            </div>
+                          ) : (
+                            <div
+                              className={
+                                stage.mode === 'parallel'
+                                  ? 'grid grid-cols-1 md:grid-cols-2 gap-2.5 min-w-0'
+                                  : 'space-y-2.5 min-w-0'
+                              }
+                            >
+                              {stageCases.map((tc, caseIdx) => (
+                                <div
+                                  key={tc.id}
+                                  data-testid={`editor-case-${tc.case_key}`}
+                                  className={`rounded-xl border p-3 space-y-2 min-w-0 ${
+                                    tc.enabled
+                                      ? 'bg-[#0b0e14] border-[#232c3d]'
+                                      : 'bg-[#0b0e14]/50 border-[#232c3d]/60 opacity-60'
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-[#161c28] text-slate-400">
+                                        {stage.mode === 'serial'
+                                          ? `#${caseIdx + 1}`
+                                          : '并发'}
+                                      </span>
+                                      <span className="font-mono text-xs font-semibold text-sky-300 truncate">
+                                        {tc.case_key}
+                                      </span>
+                                      <PriorityBadge priority={tc.priority} />
+                                      {!tc.enabled && (
+                                        <span className="px-1.5 py-0.5 rounded bg-zinc-500/20 text-[10px] text-zinc-400">
+                                          停用
+                                        </span>
+                                      )}
+                                    </div>
+
+                                    {isAdmin && (
+                                      <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          disabled={caseIdx === 0 || Boolean(busyActionKey)}
+                                          onClick={() =>
+                                            void handleMoveCase(stageCases, caseIdx, -1)
+                                          }
+                                          title="上移用例"
+                                          className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1 inline-flex items-center justify-center rounded text-slate-400 hover:text-slate-100 hover:bg-[#161c28] disabled:opacity-30 cursor-pointer"
+                                        >
+                                          <ArrowUp className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={
+                                            caseIdx === stageCases.length - 1 ||
+                                            Boolean(busyActionKey)
+                                          }
+                                          onClick={() =>
+                                            void handleMoveCase(stageCases, caseIdx, 1)
+                                          }
+                                          title="下移用例"
+                                          className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1 inline-flex items-center justify-center rounded text-slate-400 hover:text-slate-100 hover:bg-[#161c28] disabled:opacity-30 cursor-pointer"
+                                        >
+                                          <ArrowDown className="w-3.5 h-3.5" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`editor-toggle-case-${tc.case_key}`}
+                                          onClick={() => void handleToggleCaseEnabled(tc)}
+                                          className="min-h-[44px] md:min-h-0 px-1.5 py-0.5 rounded text-[10px] text-slate-400 hover:text-amber-300 hover:bg-[#161c28] cursor-pointer"
+                                        >
+                                          {tc.enabled ? '停用' : '启用'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          data-testid={`editor-edit-case-${tc.case_key}`}
+                                          onClick={() => {
+                                            setTargetStageForCase(stage);
+                                            setEditingCase(tc);
+                                            setShowCaseModal(true);
+                                          }}
+                                          className="min-h-[44px] md:min-h-0 px-1.5 py-0.5 rounded text-[10px] text-sky-300 hover:bg-[#161c28] cursor-pointer"
+                                        >
+                                          编辑
+                                        </button>
+                                        {confirmDeleteCaseId === tc.id ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => void handleDeleteCase(tc)}
+                                            className="px-1.5 py-0.5 rounded bg-red-500/20 text-[10px] text-red-200 font-semibold cursor-pointer"
+                                          >
+                                            确认删
+                                          </button>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmDeleteCaseId(tc.id)}
+                                            className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 md:p-1 inline-flex items-center justify-center rounded text-slate-500 hover:text-red-300 cursor-pointer"
+                                            title="删除用例"
+                                          >
+                                            <Trash2 className="w-3 h-3" />
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="text-xs font-medium text-slate-100 break-words">
+                                    {tc.title}
+                                  </div>
+
+                                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                                    {tc.feature_tags.map((tag) => (
+                                      <span
+                                        key={tag}
+                                        className="px-1.5 py-0.5 rounded bg-[#161c28] text-slate-300"
+                                      >
+                                        #{tag}
+                                      </span>
+                                    ))}
+                                    {tc.required_capabilities.map((cap) => (
+                                      <span
+                                        key={cap}
+                                        className="px-1.5 py-0.5 rounded bg-sky-500/12 border border-sky-500/30 text-sky-300"
+                                      >
+                                        {cap}
+                                      </span>
+                                    ))}
+                                    {tc.depends_on.map((dep) => (
+                                      <span
+                                        key={dep}
+                                        className="px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-500/30 text-violet-300"
+                                      >
+                                        依赖:{dep}
+                                      </span>
+                                    ))}
+                                    {tc.lease_minutes !== null && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#161c28] text-slate-400">
+                                        租约 {tc.lease_minutes}m
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  {tc.instructions && (
+                                    <div className="text-[11px] text-slate-400 line-clamp-2 break-words">
+                                      指令：{tc.instructions}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Modals */}
+      {isAdmin && (
+        <>
+          <SuiteFormModal
+            open={showSuiteModal}
+            projectId={project.id}
+            editingSuite={editingSuite}
+            onClose={() => {
+              setShowSuiteModal(false);
+              setEditingSuite(null);
+            }}
+            onSaved={async (saved) => {
+              setShowSuiteModal(false);
+              setEditingSuite(null);
+              await loadSuites(saved.id, true);
+              setSelectedSuiteId(saved.id);
+              await loadSuiteDetail(saved.id, true);
+              setBanner(`已保存测试套件「${saved.name}」`);
+            }}
+          />
+
+          {suiteDetail && (
+            <StageFormModal
+              open={showStageModal}
+              suiteId={suiteDetail.id}
+              editingStage={editingStage}
+              onClose={() => {
+                setShowStageModal(false);
+                setEditingStage(null);
+              }}
+              onSaved={async () => {
+                setShowStageModal(false);
+                setEditingStage(null);
+                await loadSuites(suiteDetail.id, true);
+                await loadSuiteDetail(suiteDetail.id, true);
+                setBanner('已保存流水线阶段');
+              }}
+            />
+          )}
+
+          <CaseFormModal
+            open={showCaseModal}
+            stage={targetStageForCase}
+            suiteDetail={suiteDetail}
+            editingCase={editingCase}
+            onClose={() => {
+              setShowCaseModal(false);
+              setEditingCase(null);
+              setTargetStageForCase(null);
+            }}
+            onSaved={async () => {
+              setShowCaseModal(false);
+              setEditingCase(null);
+              setTargetStageForCase(null);
+              if (suiteDetail) {
+                await loadSuites(suiteDetail.id, true);
+                await loadSuiteDetail(suiteDetail.id, true);
+              }
+              setBanner('已保存测试用例');
+            }}
+          />
+
+          <SuiteJsonModal
+            open={jsonModalState.open}
+            mode={jsonModalState.mode}
+            projectId={project.id}
+            projectPrefix={project.key_prefix}
+            targetSuite={jsonModalState.targetSuite}
+            onClose={() => setJsonModalState((prev) => ({ ...prev, open: false }))}
+            onImported={async (firstSuiteId) => {
+              await loadSuites(firstSuiteId, true);
+              if (firstSuiteId) {
+                setSelectedSuiteId(firstSuiteId);
+                await loadSuiteDetail(firstSuiteId, true);
+              }
+            }}
+          />
+
+          <CreateTestRunModal
+            open={showCreateRunModal}
+            projectId={project.id}
+            suites={suites}
+            defaultSuiteId={createRunDefaultSuiteId}
+            onClose={() => setShowCreateRunModal(false)}
+            onCreated={async (created) => {
+              setShowCreateRunModal(false);
+              setBanner(null);
+              await loadRuns(true);
+              setSectionTab('runs');
+              setSelectedRunTaskId(created.run.test_task_id);
+              onDataMutated?.();
+            }}
+          />
+
+          {rerunParentRun && (
+            <RerunTestRunModal
+              key={rerunParentRun.id}
+              open={true}
+              parentRun={rerunParentRun}
+              onClose={() => setRerunParentRun(null)}
+              onCreated={async (created) => {
+                setRerunParentRun(null);
+                setBanner(null);
+                await loadRuns(true);
+                setSectionTab('runs');
+                setSelectedRunTaskId(created.run.test_task_id);
+                onDataMutated?.();
+              }}
+            />
+          )}
+        </>
+      )}
+    </div>
+  );
+}

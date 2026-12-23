@@ -369,6 +369,11 @@ export interface TestWarningSummaryItem {
   inherited: boolean;
 }
 
+export type TestRunExecutionCounts = Record<TestExecutionStatus, number> & {
+  total: number;
+  inherited: number;
+};
+
 export interface TestRunDTO {
   id: string;
   test_task_id: string;
@@ -386,6 +391,7 @@ export interface TestRunDTO {
   status: TestRunStatus;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
+  counts?: TestRunExecutionCounts;
   artifact: TestBuildArtifact;
   note: string | null;
   blocked_reason: string | null;

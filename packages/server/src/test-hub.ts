@@ -39,6 +39,7 @@ import {
   type TestRerunMode,
   type TestRunBlockedDetail,
   type TestRunDTO,
+  type TestRunExecutionCounts,
   type TestRunLineageChainDTO,
   type TestRunLineageFailedExecutionDTO,
   type TestRunLineageResponse,
@@ -239,7 +240,11 @@ function toCaseDTO(row: Row): TestCaseDTO {
   };
 }
 
-function toTestRunDTO(row: Row, warningsOverride?: TestWarningSummaryItem[]): TestRunDTO {
+function toTestRunDTO(
+  row: Row,
+  warningsOverride?: TestWarningSummaryItem[],
+  counts?: TestRunExecutionCounts,
+): TestRunDTO {
   const id = String(row.id);
   const testTaskId = String(row.test_task_id);
   const status = String(row.status) as TestRunStatus;
@@ -270,6 +275,7 @@ function toTestRunDTO(row: Row, warningsOverride?: TestWarningSummaryItem[]): Te
     release_qualified: qualifiedStatus && intToBool(row.release_qualified),
     warnings_summary:
       warningsOverride && warningsOverride.length > 0 ? warningsOverride : storedWarnings,
+    ...(counts ? { counts } : {}),
     artifact: parseJson<TestBuildArtifact>(row.artifact_json, { version: '', commits: [] }),
     note: row.note === null ? null : String(row.note),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
@@ -1111,6 +1117,7 @@ export class TestHubService {
   }
 
   exportSuiteById(suiteId: string, actor: AuthActor) {
+    assertRole(actor, TEMPLATE_READ_ROLES, 'Worker role cannot export test suite templates');
     const row = this.requireSuiteRow(suiteId);
     return this.exportSuites(String(row.project_id), { suite_id: String(row.id) }, actor);
   }
@@ -1456,7 +1463,38 @@ export class TestHubService {
          WHERE ${where.join(' AND ')} ORDER BY r.seq DESC LIMIT ${limit}`,
       )
       .all(...params) as Row[];
-    return rows.map((r) => toTestRunDTO(r));
+    if (rows.length === 0) return [];
+
+    const runIds = rows.map((r) => String(r.id));
+    const placeholders = runIds.map(() => '?').join(',');
+    const countRows = this.db
+      .prepare(
+        `SELECT run_id, status, inherited, COUNT(*) AS cnt
+         FROM test_executions
+         WHERE run_id IN (${placeholders})
+         GROUP BY run_id, status, inherited`,
+      )
+      .all(...runIds) as Array<{ run_id: string; status: string; inherited: number; cnt: number }>;
+
+    const countsByRunId = new Map<string, TestRunExecutionCounts>();
+    for (const rid of runIds) {
+      countsByRunId.set(rid, { ...emptyCounts(), total: 0, inherited: 0 });
+    }
+    for (const cr of countRows) {
+      const bucket = countsByRunId.get(String(cr.run_id));
+      if (!bucket) continue;
+      const st = String(cr.status) as TestExecutionStatus;
+      const cnt = Number(cr.cnt);
+      if (st in bucket) {
+        bucket[st] += cnt;
+      }
+      bucket.total += cnt;
+      if (intToBool(cr.inherited)) {
+        bucket.inherited += cnt;
+      }
+    }
+
+    return rows.map((r) => toTestRunDTO(r, undefined, countsByRunId.get(String(r.id))));
   }
 
   /**
@@ -2031,8 +2069,8 @@ export class TestHubService {
       };
     });
 
-    const run = toTestRunDTO(runRow, warnings);
     const total = stages.reduce((n, s) => n + s.counts.total, 0);
+    const run = toTestRunDTO(runRow, warnings, { ...totals, total });
     const finished = totals.passed + totals.warning + totals.failed + totals.skipped;
     return {
       generated_at: new Date(nowMs).toISOString(),

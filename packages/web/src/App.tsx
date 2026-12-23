@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
   LayoutDashboard,
+  FlaskConical,
   CheckSquare,
   BookOpen,
   KeyRound,
@@ -31,13 +32,21 @@ import { CreateProjectModal } from './components/CreateProjectModal';
 import { SubmitIssueModal } from './components/SubmitIssueModal';
 import { SubmissionsView } from './components/SubmissionsView';
 import { CockpitView, type QueueTab } from './components/CockpitView';
+import { TestHubView } from './components/TestHubView';
 import { TaskDetailPanel } from './components/TaskDetailPanel';
 import { ProjectContextView } from './components/ProjectContextView';
 import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 
-type NavView = 'cockpit' | 'submissions' | 'device_test' | 'context' | 'users' | 'tokens';
+type NavView =
+  | 'cockpit'
+  | 'test_hub'
+  | 'submissions'
+  | 'device_test'
+  | 'context'
+  | 'users'
+  | 'tokens';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
@@ -71,6 +80,8 @@ export default function App() {
   const [editingSubmission, setEditingSubmission] = useState<SubmissionDTO | null>(null);
   const [submissionsRefreshSignal, setSubmissionsRefreshSignal] = useState(0);
   const [focusSubmissionId, setFocusSubmissionId] = useState<string | null>(null);
+  const [focusTestRunTaskId, setFocusTestRunTaskId] = useState<string | null>(null);
+  const [focusTestExecutionId, setFocusTestExecutionId] = useState<string | null>(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -226,6 +237,8 @@ export default function App() {
     (snapshot?.active_runs.length ?? 0) + (snapshot?.stale_runs.length ?? 0);
 
   const pendingSubmissionsCount = snapshot?.pending_submissions_count ?? 0;
+  const activeTestRunsCount = snapshot?.active_test_runs?.length ?? 0;
+  const blockedTestRunsCount = snapshot?.blocked_test_runs?.length ?? 0;
 
   if (authState === 'checking') {
     return (
@@ -388,6 +401,32 @@ export default function App() {
                 {activeAgentCount}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="nav-test-hub-btn"
+            onClick={() => handleNavClick('test_hub')}
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
+              nav === 'test_hub'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <FlaskConical className="w-4 h-4 text-violet-400" />
+              Test Hub 发版测试
+            </span>
+            {blockedTestRunsCount > 0 ? (
+              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/40 tabular-nums">
+                {blockedTestRunsCount}
+              </span>
+            ) : activeTestRunsCount > 0 ? (
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/35 tabular-nums">
+                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse-soft" />
+                {activeTestRunsCount}
+              </span>
+            ) : null}
           </button>
 
           <button
@@ -602,7 +641,9 @@ export default function App() {
                 ? '用户与权限管理'
                 : nav === 'tokens'
                   ? '接入与 Token 管理'
-                  : nav === 'submissions'
+                  : nav === 'test_hub'
+                    ? `${activeProject?.name ?? '项目'} · Test Hub 发版测试中心`
+                    : nav === 'submissions'
                     ? `${activeProject?.name ?? '项目'} · 问题反馈与我的提交`
                     : nav === 'context'
                       ? `${activeProject?.name ?? '项目'} · 配置与上下文`
@@ -674,6 +715,22 @@ export default function App() {
                   </button>
                 )}
               </div>
+            ) : nav === 'test_hub' ? (
+              <TestHubView
+                project={activeProject}
+                tasks={tasks}
+                isAdmin={isAdmin}
+                initialTestTaskId={focusTestRunTaskId}
+                initialExecutionId={focusTestExecutionId}
+                onClearInitialFocus={() => {
+                  setFocusTestRunTaskId(null);
+                  setFocusTestExecutionId(null);
+                }}
+                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onDataMutated={() => {
+                  if (activeProjectId) void loadProjectData(activeProjectId, true);
+                }}
+              />
             ) : nav === 'submissions' ? (
               <SubmissionsView
                 project={activeProject}
@@ -779,6 +836,31 @@ export default function App() {
 
             <button
               type="button"
+              data-testid="mobile-nav-test-hub"
+              onClick={() => handleNavClick('test_hub')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium cursor-pointer ${
+                nav === 'test_hub'
+                  ? 'text-violet-300 bg-violet-500/12'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <FlaskConical className="w-5 h-5" />
+                {blockedTestRunsCount > 0 ? (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white font-mono text-[9px] font-bold flex items-center justify-center">
+                    {blockedTestRunsCount}
+                  </span>
+                ) : activeTestRunsCount > 0 ? (
+                  <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-sky-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                    {activeTestRunsCount}
+                  </span>
+                ) : null}
+              </span>
+              <span>发版</span>
+            </button>
+
+            <button
+              type="button"
               data-testid="mobile-nav-submissions"
               onClick={() => handleNavClick('submissions')}
               className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
@@ -819,42 +901,12 @@ export default function App() {
               <span>试测</span>
             </button>
 
-            {isAdmin ? (
-              <button
-                type="button"
-                data-testid="mobile-nav-users"
-                onClick={() => handleNavClick('users')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
-                  nav === 'users'
-                    ? 'text-emerald-300 bg-emerald-500/10'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <Users className="w-5 h-5" />
-                <span>用户</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                data-testid="mobile-nav-context"
-                onClick={() => handleNavClick('context')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
-                  nav === 'context'
-                    ? 'text-indigo-300 bg-indigo-500/10'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <BookOpen className="w-5 h-5" />
-                <span>文档</span>
-              </button>
-            )}
-
             <button
               type="button"
               data-testid="mobile-nav-more"
               onClick={() => setMobileMenuOpen(true)}
               className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
-                mobileMenuOpen || (isAdmin && (nav === 'context' || nav === 'tokens'))
+                mobileMenuOpen || nav === 'context' || nav === 'users' || nav === 'tokens'
                   ? 'text-sky-300 bg-sky-500/10'
                   : 'text-slate-400 active:bg-[#161c28]'
               }`}
@@ -915,6 +967,12 @@ export default function App() {
             setSelectedTaskKey(null);
             setNav('submissions');
             setFocusSubmissionId(subId);
+          }}
+          onSelectTestExecution={(ttId, execId) => {
+            setSelectedTaskKey(null);
+            setNav('test_hub');
+            setFocusTestRunTaskId(ttId);
+            setFocusTestExecutionId(execId);
           }}
           onTaskChanged={() => {
             void loadProjectData(activeProject.id, true);
