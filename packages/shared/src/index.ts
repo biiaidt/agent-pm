@@ -1,3 +1,4 @@
 export * from './schemas.js';
 export * from './state-machine.js';
 export * from './secrets.js';
+export * from './text.js';

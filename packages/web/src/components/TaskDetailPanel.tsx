@@ -344,7 +344,10 @@ export function TaskDetailPanel({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="w-full max-w-4xl h-full bg-[#0b0e14] border-l border-[#232c3d] shadow-2xl flex flex-col">
+      <aside
+        data-testid="task-detail-panel"
+        className="w-full max-w-4xl h-full bg-[#0b0e14] border-l border-[#232c3d] shadow-2xl flex flex-col"
+      >
         {/* Sticky Header */}
         <header className="px-5 py-3.5 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">

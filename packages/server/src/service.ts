@@ -26,6 +26,7 @@ import {
   canTransitionTask,
   isActiveRunStatus,
   scanForSecrets,
+  summarizeTaskDescription,
   type AgentRunDTO,
   type ApiTokenDTO,
   type ArtifactDTO,
@@ -311,7 +312,12 @@ function toSubmissionDTO(
   };
 }
 
-function toRunDTO(row: Row, nowMs = Date.now(), holdingTaskLock = false): AgentRunDTO {
+function toRunDTO(
+  row: Row,
+  nowMs = Date.now(),
+  holdingTaskLock = false,
+  task?: TaskDTO,
+): AgentRunDTO {
   const status = String(row.status) as RunStatus;
   const leaseIso = String(row.lease_expires_at);
   const leaseMs = Date.parse(leaseIso);
@@ -321,7 +327,7 @@ function toRunDTO(row: Row, nowMs = Date.now(), holdingTaskLock = false): AgentR
     ? Math.max(0, Math.floor((leaseMs - nowMs) / 1000))
     : 0;
 
-  return {
+  const dto: AgentRunDTO = {
     id: String(row.id),
     task_id: String(row.task_id),
     task_key: String(row.task_key),
@@ -343,6 +349,16 @@ function toRunDTO(row: Row, nowMs = Date.now(), holdingTaskLock = false): AgentR
     is_stale: isStale,
     lease_remaining_seconds: remaining,
   };
+
+  if (task) {
+    dto.task_title = task.title;
+    dto.task_type = task.type;
+    dto.task_priority = task.priority;
+    dto.task_summary = summarizeTaskDescription(task.description);
+    dto.task_reporter_name = task.reporter_name ?? task.created_by_name ?? null;
+  }
+
+  return dto;
 }
 
 function toReportDTO(row: Row): RunReportDTO {
@@ -906,9 +922,11 @@ export class AgentPmService {
     const tasks = taskRows.map((r) => toTaskDTO(r, deletedUserIds));
 
     const taskStatusByKey = new Map<string, TaskStatus>();
+    const taskById = new Map<string, TaskDTO>();
     const activeRunIds = new Set<string>();
     for (const t of tasks) {
       taskStatusByKey.set(t.key.toUpperCase(), t.status);
+      taskById.set(t.id, t);
       if (t.active_run_id) activeRunIds.add(t.active_run_id);
     }
 
@@ -922,7 +940,8 @@ export class AgentPmService {
 
     for (const r of runRows) {
       const id = String(r.id);
-      const dto = toRunDTO(r, nowMs, activeRunIds.has(id));
+      const task = taskById.get(String(r.task_id));
+      const dto = toRunDTO(r, nowMs, activeRunIds.has(id), task);
       runsById.set(id, dto);
       if (isActiveRunStatus(dto.status) && !dto.is_stale) {
         activeRuns.push(dto);

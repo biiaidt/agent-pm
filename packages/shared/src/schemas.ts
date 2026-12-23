@@ -621,6 +621,11 @@ export interface AgentRunDTO {
   finished_at: string | null;
   is_stale?: boolean;
   lease_remaining_seconds?: number;
+  task_title?: string;
+  task_type?: TaskType;
+  task_priority?: number;
+  task_summary?: string;
+  task_reporter_name?: string | null;
 }
 
 export interface RunReportDTO {

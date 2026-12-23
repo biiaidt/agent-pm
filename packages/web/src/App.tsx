@@ -12,6 +12,8 @@ import {
   Loader2,
   Lock,
   Inbox,
+  Menu,
+  X,
 } from 'lucide-react';
 import type {
   ActorRole,
@@ -68,6 +70,7 @@ export default function App() {
   const [submissionsRefreshSignal, setSubmissionsRefreshSignal] = useState(0);
   const [focusSubmissionId, setFocusSubmissionId] = useState<string | null>(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const isAdmin = userRole === 'admin';
 
@@ -204,6 +207,7 @@ export default function App() {
 
   function handleNavClick(next: NavView) {
     setNav(next);
+    setMobileMenuOpen(false);
     if (next === 'device_test') {
       setQueueTab('awaiting_device_test');
     } else if (next === 'cockpit' && queueTab === 'awaiting_device_test') {
@@ -242,19 +246,41 @@ export default function App() {
 
   return (
     <div className="min-h-screen h-screen flex bg-[#0b0e14] text-slate-100 overflow-hidden">
-      {/* Compact Left Sidebar */}
-      <aside className="w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 md:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Compact Left Sidebar (slide-over drawer on < md so narrow viewports never clip main content) */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
         {/* Brand */}
-        <div className="px-4 py-3.5 border-b border-[#232c3d] flex items-center gap-2.5">
-          <div className="w-7 h-7 rounded-lg bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
-            <Terminal className="w-4 h-4 text-sky-400" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-slate-100 leading-tight truncate">
-              Agent PM
+        <div className="px-4 py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
+              <Terminal className="w-4 h-4 text-sky-400" />
             </div>
-            <div className="text-[10px] text-slate-500 truncate">开发者指挥舱</div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-100 leading-tight truncate">
+                Agent PM
+              </div>
+              <div className="text-[10px] text-slate-500 truncate">开发者指挥舱</div>
+            </div>
           </div>
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(false)}
+            className="p-1 rounded-lg text-slate-400 hover:text-slate-100 md:hidden cursor-pointer"
+            aria-label="关闭导航菜单"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
 
         {/* Project Switcher */}
@@ -479,8 +505,16 @@ export default function App() {
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
         {/* Top Bar */}
-        <header className="h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-4">
-          <div className="min-w-0 flex items-center gap-3">
+        <header className="h-14 shrink-0 px-3 sm:px-6 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-2 sm:gap-4">
+          <div className="min-w-0 flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="p-1.5 rounded-lg text-slate-300 hover:text-slate-100 hover:bg-[#161c28] md:hidden cursor-pointer shrink-0"
+              aria-label="打开导航菜单"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
             <h1 className="text-sm font-semibold text-slate-100 truncate">
               {nav === 'users'
                 ? '用户与权限管理'
@@ -520,7 +554,7 @@ export default function App() {
         </header>
 
         {/* Scrollable Workspace */}
-        <div className="flex-1 overflow-y-auto p-6">
+        <div className="flex-1 overflow-y-auto p-3 sm:p-6">
           <div className="max-w-[1440px] mx-auto">
             {nav === 'users' && isAdmin ? (
               <UsersView projects={projects} currentUserId={currentUserId} />

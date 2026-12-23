@@ -1,10 +1,11 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   Activity,
   AlertTriangle,
   Bot,
   Clock,
   Cpu,
+  Eye,
   GitBranch,
   RefreshCw,
   Search,
@@ -33,6 +34,7 @@ import {
   TaskStatusBadge,
   TaskTypeBadge,
 } from './Badges';
+import { ActiveRunPreviewPopover } from './ActiveRunPreviewPopover';
 
 export type QueueTab =
   | 'all'
@@ -82,6 +84,8 @@ export function CockpitView({
   const [recoverNextStatus, setRecoverNextStatus] = useState<'ready' | 'blocked'>('ready');
   const [recovering, setRecovering] = useState(false);
   const [recoverError, setRecoverError] = useState<string | null>(null);
+  const [previewRunId, setPreviewRunId] = useState<string | null>(null);
+  const runCardRefs = useRef<Map<string, HTMLElement>>(new Map());
 
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -99,6 +103,34 @@ export function CockpitView({
     }
     return Array.from(map.values());
   }, [activeRuns, staleRuns]);
+
+  const tasksByKey = useMemo(() => {
+    const map = new Map<string, TaskDTO>();
+    for (const t of tasks) {
+      map.set(t.key.toUpperCase(), t);
+    }
+    return map;
+  }, [tasks]);
+
+  const previewRun = useMemo(
+    () => (previewRunId ? combinedRuns.find((r) => r.id === previewRunId) ?? null : null),
+    [previewRunId, combinedRuns],
+  );
+
+  // Auto-close preview if the run disappears (e.g. project switch or run completed)
+  useEffect(() => {
+    if (previewRunId && !previewRun) {
+      setPreviewRunId(null);
+    }
+  }, [previewRunId, previewRun]);
+
+  const handleToggleRunPreview = useCallback((runId: string) => {
+    setPreviewRunId((prev) => (prev === runId ? null : runId));
+  }, []);
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewRunId(null);
+  }, []);
 
   const tabCounts = useMemo(() => {
     const ready = tasks.filter((t) => t.status === 'ready').length;
@@ -259,7 +291,7 @@ export function CockpitView({
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
               并发槽位
             </span>
-            <span className="font-mono text-[11px] text-slate-500">
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-500">
               每 5s 自动刷新
             </span>
           </div>
@@ -378,9 +410,12 @@ export function CockpitView({
       </div>
 
       {/* Active Agent Monitor */}
-      <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
-        <div className="flex items-center justify-between px-4 py-3 border-b border-[#232c3d]">
-          <div className="flex items-center gap-2">
+      <section
+        data-testid="active-runs-section"
+        className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden"
+      >
+        <div className="flex items-center justify-between gap-2 flex-wrap px-4 py-3 border-b border-[#232c3d]">
+          <div className="flex items-center gap-2 flex-wrap">
             <Activity className="w-4 h-4 text-emerald-400" />
             <h2 className="text-sm font-semibold text-slate-100">活跃 Agent 监控</h2>
             {combinedRuns.length > 0 && (
@@ -397,6 +432,11 @@ export function CockpitView({
             )}
           </div>
           <div className="flex items-center gap-2 text-[11px] text-slate-500">
+            {combinedRuns.length > 0 && (
+              <span className="hidden md:inline text-slate-500">
+                点击任务卡片或序号快速预览
+              </span>
+            )}
             {snapshot && (
               <span className="hidden sm:inline font-mono">
                 更新于 {formatRelativeTime(snapshot.generated_at)}
@@ -442,17 +482,43 @@ export function CockpitView({
               {combinedRuns.map((run) => {
                 const rem = formatRemainingSeconds(run.lease_expires_at, nowMs);
                 const isStale = staleIds.has(run.id) || run.is_stale || rem.isExpired || run.status === 'stale';
+                const isPreviewOpen = previewRunId === run.id;
+                const matchedTask = tasksByKey.get(run.task_key.toUpperCase());
+                const cardTaskTitle = run.task_title ?? matchedTask?.title;
+
                 return (
                   <div
                     key={run.id}
-                    className={`rounded-xl p-3.5 border transition ${
-                      isStale
-                        ? 'bg-amber-500/8 border-amber-500/40'
-                        : 'bg-[#161c28] border-[#232c3d] hover:border-emerald-500/35'
+                    ref={(el) => {
+                      if (el) {
+                        runCardRefs.current.set(run.id, el);
+                      } else {
+                        runCardRefs.current.delete(run.id);
+                      }
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={isPreviewOpen}
+                    aria-haspopup="dialog"
+                    data-run-preview-trigger={run.id}
+                    data-testid={`active-run-card-${run.task_key}`}
+                    onClick={() => handleToggleRunPreview(run.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleToggleRunPreview(run.id);
+                      }
+                    }}
+                    className={`rounded-xl p-3.5 border transition cursor-pointer text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/70 ${
+                      isPreviewOpen
+                        ? 'bg-[#1a2232] border-sky-400/70 ring-1 ring-sky-400/40'
+                        : isStale
+                          ? 'bg-amber-500/8 border-amber-500/40 hover:border-amber-400/65'
+                          : 'bg-[#161c28] border-[#232c3d] hover:border-sky-500/45'
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2 mb-2.5">
-                      <div className="min-w-0">
+                      <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span
                             className={`w-2 h-2 rounded-full shrink-0 ${
@@ -468,13 +534,30 @@ export function CockpitView({
                             #{run.attempt}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => onSelectTask(run.task_key)}
-                          className="mt-1 inline-flex items-center gap-1 font-mono text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
-                        >
-                          {run.task_key}
-                        </button>
+                        <div className="mt-1 flex items-center gap-1.5 min-w-0">
+                          <button
+                            type="button"
+                            data-run-preview-trigger={run.id}
+                            data-testid={`active-run-key-${run.task_key}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleRunPreview(run.id);
+                            }}
+                            className="inline-flex items-center gap-1 font-mono text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer shrink-0"
+                            title="点击预览任务概要"
+                          >
+                            <span>{run.task_key}</span>
+                            <Eye className="w-3 h-3 opacity-70" />
+                          </button>
+                          {cardTaskTitle && (
+                            <span
+                              className="text-[11px] text-slate-400 truncate"
+                              title={cardTaskTitle}
+                            >
+                              {cardTaskTitle}
+                            </span>
+                          )}
+                        </div>
                       </div>
                       <RunStatusBadge status={isStale ? 'stale' : run.status} />
                     </div>
@@ -512,12 +595,15 @@ export function CockpitView({
                       {isAdmin && (
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewRunId(null);
                             setRecoverTarget(run);
                             setRecoverNextStatus('ready');
                             setRecoverReason('租约异常或 Agent 无响应，管理员强制释放锁');
                             setRecoverError(null);
                           }}
+                          onKeyDown={(e) => e.stopPropagation()}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#0b0e14] hover:bg-amber-500/20 text-slate-300 hover:text-amber-200 border border-[#232c3d] hover:border-amber-500/40 transition cursor-pointer"
                         >
                           <Unlock className="w-3 h-3" />
@@ -532,6 +618,26 @@ export function CockpitView({
           )}
         </div>
       </section>
+
+      <ActiveRunPreviewPopover
+        run={previewRun}
+        anchorEl={previewRun ? (runCardRefs.current.get(previewRun.id) ?? null) : null}
+        taskFromList={previewRun ? tasksByKey.get(previewRun.task_key.toUpperCase()) : undefined}
+        isStale={
+          previewRun
+            ? staleIds.has(previewRun.id) ||
+              Boolean(previewRun.is_stale) ||
+              previewRun.status === 'stale' ||
+              formatRemainingSeconds(previewRun.lease_expires_at, nowMs).isExpired
+            : false
+        }
+        nowMs={nowMs}
+        onClose={handleClosePreview}
+        onOpenDetail={(key) => {
+          setPreviewRunId(null);
+          onSelectTask(key);
+        }}
+      />
 
       {/* Queue Tabs & Task Table */}
       <section className="bg-[#11161f] border border-[#232c3d] rounded-xl overflow-hidden">
