@@ -5,14 +5,16 @@ description: >-
   `agent-pm` state every 30 seconds (via self-rearming `schedule` one-shot
   timers with instant subagent wake-up, never shell `sleep`), dispatches worker
   subagents, performs non-code-review 3-axis evidence audits against
-  `transcript.jsonl`, recovers stale leases, and keeps loop state externalized
-  to survive context compaction. Trigger when the user asks to start a 30s
-  continuous monitoring/dispatch loop on `agent-pm` in a new conversation.
+  `transcript.jsonl`, recovers stale leases, triages Test Hub blocked runs /
+  unlinked failed executions into auto-fix tickets and triggers multi-round
+  reruns when new builds arrive, keeping loop state externalized to survive
+  context compaction. Trigger when the user asks to start a 30s continuous
+  monitoring/dispatch loop on `agent-pm` in a new conversation.
 ---
 
-# `agent-pm-loop` — 30 秒长期自治巡检与调度循环
+# `agent-pm-loop` — 30 秒长期自治巡检、研发调度与 Test Hub 自动修复循环
 
-本技能在 **`agent-pm`** 协议之上，驱动一个长期运行的 **Orchestrator 主控循环**：每 **30 秒**读取一次项目状态（子 Agent 完工时零延迟提前唤醒），自动完成「证据审计 → 僵死回收 → 领单派发 → 静默保洁 → 续挂下一轮定时器」。
+本技能在 **`agent-pm`** 协议之上，驱动一个长期运行的 **Orchestrator 主控循环**：每 **30 秒**读取一次项目状态（子 Agent 完工时零延迟提前唤醒），自动完成「证据审计 → 僵死租约回收（含研发 Run 与 Test Hub 跑测租约） → Test Hub 失败分诊建单与重出包多轮重测 → 领单派发 → 静默保洁 → 续挂下一轮定时器」。
 
 ---
 
@@ -20,9 +22,9 @@ description: >-
 
 首次启动循环时，必须按顺序完成以下步骤：
 
-1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md`），遵循其中的双角色 MCP 映射、渐进式上下文、角色隔离与脱敏红线：
-   - **主控循环自身固定调用 `ServerName: "agent-pm-orchestrator"`**（读取态势、录单、领单、审计、回收锁、维护上下文）；
-   - **派发出的所有 Worker 子 Agent 严格限定只能调用 `ServerName: "agent-pm-worker"`**，严禁子 Agent 调用 `agent-pm-orchestrator`。
+1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md` 及 `references/api-and-mcp.md`），遵循其中的双角色 MCP 映射、渐进式上下文、角色隔离与脱敏红线：
+   - **主控循环自身固定调用 `ServerName: "agent-pm-orchestrator"`**（读取态势、录单、领单、审计、回收锁、维护上下文、Test Hub 建修复单/关联/发起重测/查谱系）；
+   - **派发出的所有 Worker 子 Agent（含研发 Worker 与跑测 Worker）严格限定只能调用 `ServerName: "agent-pm-worker"`**，严禁子 Agent 调用 `agent-pm-orchestrator`。
 2. **解析运行参数**：
    - `project_id`：用户指定；未指定时调用 `list_projects`——若仅 1 个项目直接使用，若有多个则询问用户；
    - `interval_seconds`：默认 **`30`**；
@@ -40,16 +42,20 @@ description: >-
      "consecutive_idle_ticks": 0,
      "consecutive_errors": 0,
      "active_workers": {},
+     "active_test_runners": {},
      "stats": {
        "passed": 0,
        "retried": 0,
        "fabricated": 0,
        "blocked": 0,
-       "recovered": 0
+       "recovered": 0,
+       "test_fix_tickets_created": 0,
+       "test_reruns_triggered": 0
      }
    }
    ```
-   `active_workers` 以 `run_id` 为键，记录 `{ task_key, worker_conv_id, branch, dispatched_at, attempts }`。
+   - `active_workers` 以研发 `run_id` 为键，记录 `{ task_key, worker_conv_id, branch, dispatched_at, attempts }`；
+   - `active_test_runners`（可选，当本节点负责驱动跑测子 Agent 时）以 `test_task_id` 为键，记录 `{ worker_conv_ids, suite_key, round, version, dispatched_at }`。
 4. **先探活一次**：在挂起第一个定时器前，先通过 `agent-pm-orchestrator` 真实执行一次 `get_project_snapshot(project_id, capabilities, host)`。若服务不可达或 `401`/`403`，立刻汇报错误并中止启动，**严禁在未联通时盲目起循环**。
 
 ---
@@ -70,8 +76,8 @@ description: >-
 
 - **单轮唯一定时器规则**：每次续挂前确认没有多余的循环 timer 在运行（可用 `manage_task(action="list")` 核对），且调用 `schedule` 后**立刻结束当前回复（不再调用其他工具）**进入休眠等待唤醒。
 - **双路径唤醒优势**：
-  - 子 Agent 提前完工回信时，`TimerCondition: "any"` 会**自动取消未到期定时器并零延迟唤醒主控**进入审计；
-  - 无外部消息时，每 30 秒准时唤醒拉取快照，第一时间感知用户在 Web 控制台新建的任务、真机反馈回炉单或新提 Bug。
+  - 子 Agent 提前完工回信时，`TimerCondition: "any"` 会**自动取消未到期定时器并零延迟唤醒主控**进入审计或推进测试闭环；
+  - 无外部消息时，每 30 秒准时唤醒拉取快照，第一时间感知新建任务、真机反馈回炉单、新提问题或 Test Hub 阻断失败。
 
 ---
 
@@ -88,43 +94,51 @@ description: >-
    - 成功拉取后将 `consecutive_errors` 重置为 `0`。
 
 ### P1 — 优先处理回报与 `queues.pending_audit`（无代码审查三轴审计）
-若本轮收到子 Agent 完工消息，或 `snapshot.queues.pending_audit` 非空：
+若本轮收到研发子 Agent 完工消息，或 `snapshot.queues.pending_audit` 非空：
 1. 调用 `get_task_detail(task_key)` 获取最新 Run 的完整报告、证据附件与 `conversation_id`（若与本机 `active_workers[run_id].worker_conv_id` 不一致，以本机 `invoke_subagent` 返回的真实会话 ID 为准核查日志）。
 2. 严格按照 [audit-checklist.md](./references/audit-checklist.md) 执行**无代码审查的三轴证据审计**：
    - 必须真实读取 `<appDataDir>/brain/<worker_conv_id>/.system_generated/logs/transcript.jsonl`（输出截断时回读 `transcript_full.jsonl` 对应行）核对命令、退出码与测试结果，**不审业务代码风格、不拉其他 Review Agent**。
 3. 调用 `submit_audit_verdict`：
-   - **`pass`（自动放行）**：服务端自动将任务置为 `done` 且 `human_verification = "pending"`。从 `active_workers` 移除该 `run_id`，`stats.passed += 1`，向用户输出一条简洁的**完工与待真机试测卡片**（任务号、分支、实现差异摘要、L3 真机清单）。
-   - **`retry`（打回补做/补测）**：填写具体可执行的 `retry_instructions`。若服务端未超 `max_retries` 将任务退回 `ready`，从 `active_workers` 移除旧 `run_id`（`stats.retried += 1`），后续 P3 会立即重新派发（或若原 Worker 仍空闲且适合原地补测，可由本轮策略决定）；若已自动升级 `blocked`，则告警用户。
+   - **`pass`（自动放行）**：服务端自动将任务置为 `done` 且 `human_verification = "pending"`。从 `active_workers` 移除该 `run_id`，`stats.passed += 1`，向用户输出一条简洁的**完工与待真机试测卡片**（任务号、分支、实现差异摘要、L3 真机清单；若该单关联了 `linked_test_executions`，同时注明其修复的阻断测试用例）。
+   - **`retry`（打回补做/补测）**：填写具体可执行的 `retry_instructions`。若服务端未超 `max_retries` 将任务退回 `ready`，从 `active_workers` 移除旧 `run_id`（`stats.retried += 1`），后续 P3 会立即重新派发；若已自动升级 `blocked`，则告警用户。
    - **`reject_fabrication`（造假熔断）**：立刻 `manage_subagents(action="kill", ConversationIds=[worker_conv_id])` 终止造假子 Agent，移除 `active_workers`，`stats.fabricated += 1`，保留 `transcript.jsonl` 证据路径与造假摘要，**醒目告警用户**。
    - **`block`（阻塞挂起）**：`stats.blocked += 1`，移除 `active_workers`，简洁说明阻塞原因等待人工介入。
 
-### P2 — 僵死租约与异常子 Agent 回收
-对照 `snapshot.active_runs`、`snapshot.stale_runs`、`active_workers` 与 `manage_subagents(action="list")`：
-1. 若 `snapshot.stale_runs` 非空：
-   - 若该 `run_id` 对应的本机子 Agent **仍在正常运行**，先 `send_message` 提醒其立即上报进度或代调一次 `heartbeat_run` 续租；
-   - 若本机已无对应存活子 Agent（已崩溃/被杀/非本机失联），调用 `recover_stale_run(run_id, next_task_status, reason)`（首次偶发崩溃用 `ready`，同任务重复异常改用 `blocked`），`stats.recovered += 1` 并清理 `active_workers`。
-2. 若本机 `active_workers` 中某子 Agent 已终止（不在存活列表且未回复），但服务端该任务仍停在 `in_progress` 未交报告 → 同样执行 `recover_stale_run`。
+### P2 — 僵死租约回收（研发 Run + Test Hub 跑测租约）
+1. **研发 Run 僵死回收**：对照 `snapshot.active_runs`、`snapshot.stale_runs`、`active_workers` 与 `manage_subagents(action="list")`：
+   - 若 `snapshot.stale_runs` 非空：本机子 Agent 仍正常存活时先 `send_message` 提醒或代调一次 `heartbeat_run`；已无存活子 Agent 时调用 `recover_stale_run(run_id, next_task_status, reason)`（偶发崩溃用 `ready`，重复异常用 `blocked`），`stats.recovered += 1` 并清理 `active_workers`。
+   - 若本机 `active_workers` 中某子 Agent 已终止且未交报告，服务端仍停在 `in_progress` → 同样执行 `recover_stale_run`。
+2. **Test Hub 跑测过期租约回收**：检查 `snapshot.active_test_runs`：
+   - 若某活跃 Test Run 的 `stale_executions_count > 0`，且对应跑测 Worker 已失联，调用 `recover_stale_test_execution(test_task_id=..., action="requeue", reason="...")` 回收过期租约（服务端超过最大尝试次数 `3` 次会自动记为 `failed` 并按阶段 `failure_policy` 收敛）。
 
-### P3 — 领单与派发新子 Agent（仅当 `capacity.available_slots > 0`）
-当 `snapshot.capacity.available_slots > 0` 且 `snapshot.queues.dispatchable` 非空时（按槽位数依次派发，通常每次派发 1 个直至满槽位）：
-1. 取最高优先级的任务 `task_key`，调用 `get_task_detail(task_key)` 与按需调用 `get_project_context` 拉取该任务相关模块文档；
-2. **派发前可执行性预检**：
-   - 若需求描述过于含糊、缺少可验证的验收标准或存在明显矛盾无法安全实施 → 调用 `update_task(task_key, status="blocked", blocked_reason="...")`，通知用户补齐信息，**不要派子 Agent 盲猜**；
+### P2.5 — Test Hub 阻断失败分诊建单与多轮重测推进
+对照 `snapshot.unlinked_failed_executions` 与 `snapshot.blocked_test_runs`：
+1. **未关联失败用例自动建单 / 同根因归并**：
+   - 当 `snapshot.unlinked_failed_executions` 非空时，拉取对应 `get_test_run_status(test_task_id)`（或直接读取快照中的 `execution_id`、`case_key`、`summary`、`error_detail`、`artifact_urls`、`version`、`commits`）并检索既有未关闭 Bug 单查重：
+     - **独立新根因**：调用 `create_task(project_id, type="bug", priority=0|1, title=..., description=..., acceptance_criteria=[...], source_test_execution_id="<EXEC_ID>")` 自动入库正式修复单并双向写入 `linked_task_keys`（若收到 `409 DUPLICATE_TEST_FIX_TASK` 说明已被并发分诊绑定，直接跳过；成功则 `stats.test_fix_tickets_created += 1`）；
+     - **并行同根因或已有存量修复单**：调用 `link_test_execution_task(execution_id="<EXEC_ID>", task_key="<EXISTING_TASK_KEY>", note="...")` 将该失败执行项合并绑定到同一张修复 Ticket，避免为同一底层故障重复派发多个研发 Worker。
+2. **修复完成重出包后发起 Round N+1 重测**：
+   - 对 `snapshot.blocked_test_runs` 中 `unlinked_failed_count === 0`（全部失败项均已关联修复单）的阻断测试单，调用 `get_test_run_lineage(project_id, root_run_id)` 检查 `all_linked_tasks_resolved`；
+   - 当关联修复单均已 `done`，且新构建产物（新 `build_number` / `version` / `installer_url` / `commits`）已就绪（或用户/打包流水线已提供新包信息）时，调用 `rerun_test_run(parent_run_id="<TR-KEY>", rerun_mode="full"|"from_failed", ...)` 发起 Round N+1（快速验证阻断阶段可用 `from_failed`；最终封板签收用默认 `full`），`stats.test_reruns_triggered += 1`；若尚未出新包，则在状态卡片中简要提示等待重打包，**严禁拿未含修复代码的旧包盲目空跑重测**。
+   - 当最新轮次跑测完成并达成 `release_qualified === true`（`passed` 或 `passed_with_warnings`）时，输出发版门禁达成通知，并醒目列出 `warnings_summary` 供人工发版前最终确认。
+
+### P3 — 领单与派发新研发子 Agent（仅当 `capacity.available_slots > 0`）
+当 `snapshot.capacity.available_slots > 0` 且 `snapshot.queues.dispatchable` 非空时（包含常规任务与 P2.5 自动创建的测试修复单，按优先级依次派发直至满槽位）：
+1. 取最高优先级的任务 `task_key`，调用 `get_task_detail(task_key)`（若含 `linked_test_executions`，将失败用例复现摘要、报错堆栈与证据链接一并注入 Worker 指令）与按需调用 `get_project_context`；
+2. **派发前可执行性预检**：若需求含糊或缺少可验证验收标准 → `update_task(task_key, status="blocked", blocked_reason="...")` 并通知用户；
 3. **原子抢锁 + 异步派发（绝不阻塞等待）**：
-   - 先调用 `claim_task(task_key, host, agent_name="worker-" + task_key.toLowerCase(), conversation_id=<当前会话ID>, branch="agent/" + task_key)`；
-   - 若返回 `409`（已被其他节点抢占或槽位已满），跳过并记录；
-   - 拿到 `run_id` 后，套用 `agent-pm/references/worker-brief-template.md` 立即调用 `invoke_subagent(TypeName="self", Role="Worker " + task_key, Prompt=...)` 启动全新子 Agent；
-   - 将返回的 `conversationId` 登记到 `active_workers[run_id]`。
+   - 调用 `claim_task(task_key, host, agent_name="worker-" + task_key.toLowerCase(), conversation_id=<当前会话ID>, branch="agent/" + task_key)`（若 `409` 跳过）；
+   - 套用 `agent-pm/references/worker-brief-template.md` 调用 `invoke_subagent(TypeName="self", Role="Worker " + task_key, Prompt=...)` 启动全新子 Agent，将 `conversationId` 登记到 `active_workers[run_id]`；
    - **重要**：派发后**不要原地等待子 Agent 完成**，直接进入 P4 持久化状态并挂 30 秒 timer 结束本轮！
 
 ### P4 — 静默保洁输出 + 持久化状态 + 续挂下一轮
 1. 将最新状态写回 `<appDataDir>/brain/<conversation-id>/scratch/loop-state.json`。
 2. **静默心跳纪律（Quiet-Tick Rule，防爆上下文）**：
-   - 若本轮**无任何状态变化**（未审计、未派发、未回收、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表（其中 `pending_submissions` 取自 `snapshot.pending_submissions_count`）：
+   - 若本轮**无任何状态变化**（未审计、未派发、未回收、未建测试修复单/未触发重测、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表（其中 `test_active` / `test_blocked` / `test_unlinked` 分别取自 `snapshot.active_test_runs.length`、`snapshot.blocked_test_runs.length`、`snapshot.unlinked_failed_executions.length`）：
      ```text
-     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H> | pending_submissions=<S>
+     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H> | pending_submissions=<S> | test_runs=<TA>active/<TB>blocked(unlinked=<TU>)
      ```
-   - 若本轮**有动作**（审计结论、派发新单、回收锁、告警）：`consecutive_idle_ticks = 0`，输出简洁的动作摘要卡片。
+   - 若本轮**有动作**（审计结论、派发新单、回收锁、测试失败自动建单/重测、发版门禁达成、告警）：`consecutive_idle_ticks = 0`，输出简洁的动作摘要卡片。
    - 每当 `consecutive_idle_ticks` 达到 `60` 的整数倍（约 30 分钟连续空转）时，附带一行提示：“已连续空转较久，如需释放上下文可使用 `/compact`，循环状态已持久化在 `scratch/loop-state.json`。”
 3. 若未达到 `max_ticks` 且未触发暂停/熔断：调用 `schedule(DurationSeconds=<interval_seconds>, TimerCondition="any", Prompt="[agent-pm-loop] 30s tick — 读取 agent-pm 状态并决定下一步任务")` 并结束本轮。
 
@@ -134,9 +148,9 @@ description: >-
 
 - **用户指令“暂停 / 停止循环”**：
   1. 调用 `manage_task(action="list")` 找到循环 timer 任务并 `manage_task(action="kill", TaskId=...)`；
-  2. 更新 `scratch/loop-state.json` 并输出本轮运行汇总（总 tick 数、`passed` / `retried` / `fabricated` / `blocked` / `recovered`、当前待真机试测任务列表）；
+  2. 更新 `scratch/loop-state.json` 并输出本轮运行汇总（总 tick 数、`passed` / `retried` / `fabricated` / `blocked` / `recovered` / `test_fix_tickets_created` / `test_reruns_triggered`、当前待真机试测列表与活跃/阻断 Test Run 列表）；
   3. 列出仍在运行中的子 Agent，询问用户是**让它们继续做完**还是**立即终止**（未经确认不擅自 kill 正常干活的子 Agent）。
 - **用户指令“继续循环 / 恢复监控”**：
   - 读取 `scratch/loop-state.json` 确认 `project_id` 与存活子 Agent 状态，重新执行一次 P0→P4 并续挂 30 秒 timer。
-- **收到用户插话（如临时录入新需求）**：
-  - 优先响应用户请求（例如调用 `create_task`），随后检查是否仍需续挂 30 秒循环 timer，避免因插话导致循环意外中断。
+- **收到用户插话（如临时录入新需求或通知新测试包已出）**：
+  - 优先响应用户请求（例如调用 `create_task` 或 `rerun_test_run`），随后检查是否仍需续挂 30 秒循环 timer，避免因插话导致循环意外中断。
