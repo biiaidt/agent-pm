@@ -16,16 +16,26 @@ export interface ServerConfig {
   dataDir: string;
   dbPath: string;
   artifactsDir: string;
+  adminUsername: string;
+  adminDisplayName: string;
   adminPassword: string;
   cookieSecure: boolean;
+  trustProxy: boolean;
+  loginRateLimitWindowMs: number;
+  loginRateLimitMaxPerAccount: number;
+  loginRateLimitMaxPerIp: number;
   webDistDir: string;
   staleSweepIntervalMs: number;
 }
 
-function parsePort(raw: string | undefined, fallback: number): number {
+function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535) {
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > max) {
     return fallback;
   }
   return parsed;
@@ -53,12 +63,27 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
 
   return {
     host: overrides.host ?? process.env.HOST ?? '0.0.0.0',
-    port: overrides.port ?? parsePort(process.env.PORT, 3200),
+    port: overrides.port ?? parsePositiveInt(process.env.PORT, 3200, 65535),
     dataDir,
     dbPath: overrides.dbPath ?? path.join(dataDir, 'agent-pm.sqlite'),
     artifactsDir: overrides.artifactsDir ?? path.join(dataDir, 'artifacts'),
+    adminUsername:
+      (overrides.adminUsername ?? process.env.ADMIN_USERNAME ?? 'admin').trim().toLowerCase() ||
+      'admin',
+    adminDisplayName:
+      (overrides.adminDisplayName ?? process.env.ADMIN_DISPLAY_NAME ?? '管理员').trim() || '管理员',
     adminPassword: overrides.adminPassword ?? process.env.ADMIN_PASSWORD ?? 'agent-pm-dev',
     cookieSecure: overrides.cookieSecure ?? parseBool(process.env.COOKIE_SECURE, false),
+    trustProxy: overrides.trustProxy ?? parseBool(process.env.TRUST_PROXY, true),
+    loginRateLimitWindowMs:
+      overrides.loginRateLimitWindowMs ??
+      parsePositiveInt(process.env.LOGIN_RATE_LIMIT_WINDOW_MS, 15 * 60 * 1000),
+    loginRateLimitMaxPerAccount:
+      overrides.loginRateLimitMaxPerAccount ??
+      parsePositiveInt(process.env.LOGIN_RATE_LIMIT_MAX_PER_ACCOUNT, 5),
+    loginRateLimitMaxPerIp:
+      overrides.loginRateLimitMaxPerIp ??
+      parsePositiveInt(process.env.LOGIN_RATE_LIMIT_MAX_PER_IP, 15),
     webDistDir,
     staleSweepIntervalMs: overrides.staleSweepIntervalMs ?? 60_000,
   };

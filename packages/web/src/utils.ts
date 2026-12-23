@@ -6,6 +6,7 @@ import type {
   RunStatus,
   TaskStatus,
   TaskType,
+  UserRole,
 } from '@agent-pm/shared';
 
 export const CAPABILITY_PRESETS = [
@@ -251,6 +252,39 @@ export const ROLE_LABELS: Record<Role, string> = {
   orchestrator: '编排/审计 (orchestrator)',
   worker: '执行器 (worker)',
 };
+
+export const USER_ROLE_LABELS: Record<UserRole, string> = {
+  admin: '管理员 (admin)',
+  member: '普通成员 (member)',
+};
+
+export function generateClientRandomPassword(length = 16): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%^&*+-=';
+  const all = upper + lower + digits + symbols;
+
+  const pick = (charset: string) => {
+    const arr = new Uint32Array(1);
+    window.crypto.getRandomValues(arr);
+    return charset[arr[0] % charset.length];
+  };
+
+  const chars = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < length) {
+    chars.push(pick(all));
+  }
+  const rand = new Uint32Array(chars.length);
+  window.crypto.getRandomValues(rand);
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = rand[i] % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
 
 export function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return '-';

@@ -37,6 +37,31 @@ CREATE TABLE IF NOT EXISTS project_contexts (
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  role TEXT NOT NULL,
+  project_ids_json TEXT NOT NULL DEFAULT '[]',
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS user_sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  revoked_at TEXT,
+  ip_address TEXT,
+  user_agent TEXT,
+  FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   key TEXT NOT NULL UNIQUE,
@@ -59,6 +84,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   retry_count INTEGER NOT NULL DEFAULT 0,
   max_retries INTEGER,
   blocked_reason TEXT,
+  created_by_user_id TEXT,
+  created_by_name TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   completed_at TEXT,
@@ -148,11 +175,21 @@ CREATE TABLE IF NOT EXISTS events (
   run_id TEXT,
   actor_role TEXT NOT NULL,
   actor_name TEXT NOT NULL,
+  actor_user_id TEXT,
   event_type TEXT NOT NULL,
   payload_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+  ON users(LOWER(username));
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id
+  ON user_sessions(user_id);
+
+CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at
+  ON user_sessions(expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_tasks_project_status
   ON tasks(project_id, status);
@@ -170,6 +207,19 @@ CREATE INDEX IF NOT EXISTS idx_events_task_id
   ON events(task_id, id);
 `;
 
+function ensureColumn(db: Db, table: string, column: string, columnSql: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnSql};`);
+  }
+}
+
+function runAdditiveMigrations(db: Db): void {
+  ensureColumn(db, 'tasks', 'created_by_user_id', 'created_by_user_id TEXT');
+  ensureColumn(db, 'tasks', 'created_by_name', 'created_by_name TEXT');
+  ensureColumn(db, 'events', 'actor_user_id', 'actor_user_id TEXT');
+}
+
 export function openDatabase(dbPath: string): Db {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -177,6 +227,7 @@ export function openDatabase(dbPath: string): Db {
   db.exec('PRAGMA foreign_keys = ON;');
   db.exec('PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA_SQL);
+  runAdditiveMigrations(db);
   return db;
 }
 

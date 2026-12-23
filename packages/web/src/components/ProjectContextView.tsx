@@ -22,6 +22,7 @@ import { CONTEXT_CATEGORY_LABELS, formatRelativeTime } from '../utils';
 
 interface ProjectContextViewProps {
   project: ProjectDTO;
+  isAdmin: boolean;
   onProjectUpdated: (project: ProjectDTO) => void;
   onProjectDeleted: (projectId: string) => void;
 }
@@ -30,6 +31,7 @@ type SubTab = 'config' | 'contexts';
 
 export function ProjectContextView({
   project,
+  isAdmin,
   onProjectUpdated,
   onProjectDeleted,
 }: ProjectContextViewProps) {
@@ -336,6 +338,12 @@ export function ProjectContextView({
         </span>
       </div>
 
+      {!isAdmin && (
+        <div className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85">
+          只读模式：普通成员仅可查看授权项目的配置与上下文文档。
+        </div>
+      )}
+
       {subTab === 'config' ? (
         <div className="space-y-4">
           {projectMsg && (
@@ -617,48 +625,50 @@ export function ProjectContextView({
             )}
           </section>
 
-          <div className="flex items-center justify-between pt-2">
-            <div>
-              {!confirmDeleteProject ? (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteProject(true)}
-                  className="px-3 py-2 rounded-lg text-xs text-red-400/80 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
-                >
-                  删除项目
-                </button>
-              ) : (
-                <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-500/12 border border-red-500/35 text-xs">
-                  <span className="text-red-200">
-                    确认删除 {project.name}？此操作不可撤销
-                  </span>
+          {isAdmin && (
+            <div className="flex items-center justify-between pt-2">
+              <div>
+                {!confirmDeleteProject ? (
                   <button
                     type="button"
-                    onClick={handleDeleteProject}
-                    className="font-semibold text-red-300 hover:underline cursor-pointer"
+                    onClick={() => setConfirmDeleteProject(true)}
+                    className="px-3 py-2 rounded-lg text-xs text-red-400/80 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
                   >
-                    确认删除
+                    删除项目
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteProject(false)}
-                    className="text-slate-400 hover:text-slate-200 cursor-pointer"
-                  >
-                    取消
-                  </button>
-                </div>
-              )}
+                ) : (
+                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-500/12 border border-red-500/35 text-xs">
+                    <span className="text-red-200">
+                      确认删除 {project.name}？此操作不可撤销
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleDeleteProject}
+                      className="font-semibold text-red-300 hover:underline cursor-pointer"
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteProject(false)}
+                      className="text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={savingProject}
+                onClick={handleSaveProject}
+                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingProject ? '保存中...' : '保存项目配置'}
+              </button>
             </div>
-            <button
-              type="button"
-              disabled={savingProject}
-              onClick={handleSaveProject}
-              className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
-            >
-              <Save className="w-3.5 h-3.5" />
-              {savingProject ? '保存中...' : '保存项目配置'}
-            </button>
-          </div>
+          )}
         </div>
       ) : (
         /* Context Blocks Split Editor */
@@ -680,14 +690,16 @@ export function ProjectContextView({
                   ),
                 )}
               </select>
-              <button
-                type="button"
-                onClick={startNewBlock}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                新建
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={startNewBlock}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  新建
+                </button>
+              )}
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-[#232c3d]/70">
@@ -764,7 +776,7 @@ export function ProjectContextView({
                   <h3 className="text-sm font-semibold text-slate-100">
                     {isNewBlock ? '新建上下文块' : `编辑 ${selectedSlug}`}
                   </h3>
-                  {!isNewBlock && selectedSlug && (
+                  {isAdmin && !isNewBlock && selectedSlug && (
                     <button
                       type="button"
                       disabled={deletingBlock}
@@ -872,17 +884,19 @@ export function ProjectContextView({
                   />
                 </div>
 
-                <div className="flex justify-end pt-1">
-                  <button
-                    type="button"
-                    disabled={savingBlock}
-                    onClick={handleSaveBlock}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    {savingBlock ? '保存中...' : '保存上下文块'}
-                  </button>
-                </div>
+                {isAdmin && (
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      disabled={savingBlock}
+                      onClick={handleSaveBlock}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {savingBlock ? '保存中...' : '保存上下文块'}
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </div>

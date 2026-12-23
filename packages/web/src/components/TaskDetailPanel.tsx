@@ -56,6 +56,7 @@ import {
 interface TaskDetailPanelProps {
   taskKey: string | null;
   project: ProjectDTO;
+  isAdmin: boolean;
   onClose: () => void;
   onSelectTask: (key: string) => void;
   onTaskChanged: () => void;
@@ -66,6 +67,7 @@ type FeedbackMode = 'none' | 'reopen' | 'file_bug';
 export function TaskDetailPanel({
   taskKey,
   project,
+  isAdmin,
   onClose,
   onSelectTask,
   onTaskChanged,
@@ -357,7 +359,7 @@ export function TaskDetailPanel({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
-            {task && !confirmDelete && (
+            {task && isAdmin && !confirmDelete && (
               <button
                 type="button"
                 onClick={() => setConfirmDelete(true)}
@@ -367,7 +369,7 @@ export function TaskDetailPanel({
                 <Trash2 className="w-4 h-4" />
               </button>
             )}
-            {confirmDelete && (
+            {isAdmin && confirmDelete && (
               <div className="flex items-center gap-1.5 bg-red-500/10 border border-red-500/35 rounded-lg px-2 py-1">
                 <span className="text-[11px] text-red-300">确认删除?</span>
                 <button
@@ -456,35 +458,57 @@ export function TaskDetailPanel({
                   {task.title}
                 </h2>
                 <div className="flex flex-wrap items-center gap-3 text-xs">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-slate-500">状态:</span>
-                    <select
-                      disabled={updatingMeta}
-                      value={task.status}
-                      onChange={(e) => handleStatusChange(e.target.value as TaskStatus)}
-                      className="px-2 py-1 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
-                    >
-                      {(Object.keys(TASK_STATUS_META) as TaskStatus[]).map((s) => (
-                        <option key={s} value={s}>
-                          {TASK_STATUS_META[s].label} ({s})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  {isAdmin ? (
+                    <>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-500">状态:</span>
+                        <select
+                          disabled={updatingMeta}
+                          value={task.status}
+                          onChange={(e) => handleStatusChange(e.target.value as TaskStatus)}
+                          className="px-2 py-1 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                        >
+                          {(Object.keys(TASK_STATUS_META) as TaskStatus[]).map((s) => (
+                            <option key={s} value={s}>
+                              {TASK_STATUS_META[s].label} ({s})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
 
-                  <button
-                    type="button"
-                    disabled={updatingMeta}
-                    onClick={handleToggleAutoDispatch}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-xs transition cursor-pointer ${
-                      task.auto_dispatch
-                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
-                        : 'bg-[#11161f] border-[#232c3d] text-slate-400'
-                    }`}
-                  >
-                    <Zap className="w-3 h-3" />
-                    自动派发: {task.auto_dispatch ? '开启' : '暂停'}
-                  </button>
+                      <button
+                        type="button"
+                        disabled={updatingMeta}
+                        onClick={handleToggleAutoDispatch}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-xs transition cursor-pointer ${
+                          task.auto_dispatch
+                            ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                            : 'bg-[#11161f] border-[#232c3d] text-slate-400'
+                        }`}
+                      >
+                        <Zap className="w-3 h-3" />
+                        自动派发: {task.auto_dispatch ? '开启' : '暂停'}
+                      </button>
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#11161f] border border-[#232c3d] text-[11px] text-slate-400">
+                      自动派发: {task.auto_dispatch ? '开启' : '暂停'}
+                    </span>
+                  )}
+
+                  {task.created_by_name && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+                      <span>提交人:</span>
+                      <span className="text-slate-200 font-medium">
+                        {task.created_by_name}
+                      </span>
+                      {task.created_by_deleted && (
+                        <span className="px-1.5 py-0.2 rounded bg-zinc-500/20 border border-zinc-600/40 text-[10px] text-zinc-400">
+                          已删除
+                        </span>
+                      )}
+                    </span>
+                  )}
 
                   <span className="text-slate-500 font-mono text-[11px]">
                     重试 {task.retry_count}/{task.max_retries ?? project.max_retries}
@@ -534,54 +558,60 @@ export function TaskDetailPanel({
                     </div>
                   )}
 
-                  {/* 3 Action Buttons */}
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      disabled={submittingFeedback}
-                      onClick={handleVerifyPass}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      真机实测通过
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFeedbackMode(feedbackMode === 'reopen' ? 'none' : 'reopen');
-                        setFeedbackPriority(task.priority);
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
-                        feedbackMode === 'reopen'
-                          ? 'bg-amber-500/25 border-amber-400 text-amber-100'
-                          : 'bg-[#11161f] hover:bg-amber-500/15 border-amber-500/40 text-amber-200'
-                      }`}
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      有问题：回炉重做
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFeedbackMode(
-                          feedbackMode === 'file_bug' ? 'none' : 'file_bug',
-                        );
-                        setFeedbackPriority(Math.min(task.priority, 1));
-                        if (!bugTitle) setBugTitle(`[真机反馈] ${task.title}`);
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
-                        feedbackMode === 'file_bug'
-                          ? 'bg-rose-500/25 border-rose-400 text-rose-100'
-                          : 'bg-[#11161f] hover:bg-rose-500/15 border-rose-500/40 text-rose-200'
-                      }`}
-                    >
-                      <Bug className="w-3.5 h-3.5" />
-                      有问题：提关联 Bug
-                    </button>
-                  </div>
+                  {/* 3 Action Buttons (admin only) */}
+                  {isAdmin ? (
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={submittingFeedback}
+                        onClick={handleVerifyPass}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        真机实测通过
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFeedbackMode(feedbackMode === 'reopen' ? 'none' : 'reopen');
+                          setFeedbackPriority(task.priority);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                          feedbackMode === 'reopen'
+                            ? 'bg-amber-500/25 border-amber-400 text-amber-100'
+                            : 'bg-[#11161f] hover:bg-amber-500/15 border-amber-500/40 text-amber-200'
+                        }`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        有问题：回炉重做
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFeedbackMode(
+                            feedbackMode === 'file_bug' ? 'none' : 'file_bug',
+                          );
+                          setFeedbackPriority(Math.min(task.priority, 1));
+                          if (!bugTitle) setBugTitle(`[真机反馈] ${task.title}`);
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium transition cursor-pointer ${
+                          feedbackMode === 'file_bug'
+                            ? 'bg-rose-500/25 border-rose-400 text-rose-100'
+                            : 'bg-[#11161f] hover:bg-rose-500/15 border-rose-500/40 text-rose-200'
+                        }`}
+                      >
+                        <Bug className="w-3.5 h-3.5" />
+                        有问题：提关联 Bug
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-amber-200/75 pt-1">
+                      仅管理员可提交真机验收反馈（verified / reopen / file_bug）。
+                    </div>
+                  )}
 
                   {/* Expandable Feedback Form */}
-                  {feedbackMode !== 'none' && (
+                  {isAdmin && feedbackMode !== 'none' && (
                     <div className="rounded-xl bg-[#0b0e14] border border-[#232c3d] p-4 space-y-3 mt-2">
                       {feedbackMode === 'file_bug' && (
                         <div>
@@ -913,8 +943,15 @@ export function TaskDetailPanel({
                           <span className="font-mono text-[11px] text-slate-200 font-medium">
                             {ev.event_type}
                           </span>
-                          <span className="px-1.5 py-0.5 rounded text-[10px] bg-[#161c28] border border-[#232c3d] text-slate-400">
-                            {ev.actor_name} ({ev.actor_role})
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] bg-[#161c28] border border-[#232c3d] text-slate-400">
+                            <span>
+                              {ev.actor_name} ({ev.actor_role})
+                            </span>
+                            {ev.actor_deleted && (
+                              <span className="text-[9px] px-1 rounded bg-zinc-500/20 text-zinc-400">
+                                已删除
+                              </span>
+                            )}
                           </span>
                           <span className="text-[11px] text-slate-500 font-mono">
                             {formatDateTime(ev.created_at)}

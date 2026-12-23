@@ -5,6 +5,12 @@ import { z } from 'zod';
 export const RoleSchema = z.enum(['admin', 'orchestrator', 'worker']);
 export type Role = z.infer<typeof RoleSchema>;
 
+export const UserRoleSchema = z.enum(['admin', 'member']);
+export type UserRole = z.infer<typeof UserRoleSchema>;
+
+export const ActorRoleSchema = z.enum(['admin', 'member', 'orchestrator', 'worker']);
+export type ActorRole = z.infer<typeof ActorRoleSchema>;
+
 export const TaskTypeSchema = z.enum(['feature', 'improvement', 'bug', 'chore']);
 export type TaskType = z.infer<typeof TaskTypeSchema>;
 
@@ -370,9 +376,48 @@ export const CreateTokenSchema = z.object({
 export type CreateTokenInput = z.infer<typeof CreateTokenSchema>;
 
 export const LoginSchema = z.object({
+  username: z.string().trim().min(1).max(64).optional(),
   password: z.string().min(1).max(500),
 });
 export type LoginInput = z.infer<typeof LoginSchema>;
+
+export const UsernameSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    /^[a-z0-9][a-z0-9._-]{1,31}$/,
+    'username must be 2-32 chars, starting with a lowercase letter or digit, containing only a-z, 0-9, ., _, -',
+  );
+
+export const CreateUserSchema = z.object({
+  username: UsernameSchema,
+  display_name: z.string().trim().min(1).max(80),
+  role: UserRoleSchema.default('member'),
+  project_ids: z.array(z.string().min(1).max(60)).default([]),
+  password: z.string().min(6).max(200).optional(),
+  generate_password: z.boolean().optional(),
+});
+export type CreateUserInput = z.infer<typeof CreateUserSchema>;
+
+export const UpdateUserSchema = z.object({
+  display_name: z.string().trim().min(1).max(80).optional(),
+  role: UserRoleSchema.optional(),
+  project_ids: z.array(z.string().min(1).max(60)).optional(),
+});
+export type UpdateUserInput = z.infer<typeof UpdateUserSchema>;
+
+export const ResetUserPasswordSchema = z.object({
+  new_password: z.string().min(6).max(200).optional(),
+  generate_password: z.boolean().optional(),
+});
+export type ResetUserPasswordInput = z.infer<typeof ResetUserPasswordSchema>;
+
+export const ChangePasswordSchema = z.object({
+  current_password: z.string().min(1).max(500),
+  new_password: z.string().min(6).max(200),
+});
+export type ChangePasswordInput = z.infer<typeof ChangePasswordSchema>;
 
 // --- Response Entity Types ---
 
@@ -429,6 +474,9 @@ export interface TaskDTO {
   retry_count: number;
   max_retries: number | null;
   blocked_reason: string | null;
+  created_by_user_id: string | null;
+  created_by_name: string | null;
+  created_by_deleted: boolean;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -497,9 +545,23 @@ export interface EventDTO {
   run_id: string | null;
   actor_role: string;
   actor_name: string;
+  actor_user_id: string | null;
+  actor_deleted: boolean;
   event_type: string;
   payload: Record<string, unknown>;
   created_at: string;
+}
+
+export interface UserDTO {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  project_ids: string[];
+  active_sessions_count: number;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
 }
 
 export interface ApiTokenDTO {

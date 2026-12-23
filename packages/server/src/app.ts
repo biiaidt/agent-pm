@@ -4,21 +4,25 @@ import {
   ArtifactKindSchema,
   LoginSchema,
   type ArtifactKind,
+  type UserRole,
 } from '@agent-pm/shared';
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import {
+  LoginRateLimiter,
   SESSION_COOKIE_NAME,
   SESSION_TTL_MS,
   authenticateBearer,
-  loadOrCreateSessionSecret,
-  signSessionCookie,
-  verifyAdminPassword,
-  verifySessionCookie,
+  authenticateSession,
+  bootstrapDefaultAdminUser,
+  createSession,
+  revokeSessionByRawToken,
+  verifyPassword,
+  verifyPasswordDummy,
   type AuthActor,
 } from './auth.js';
 import { loadConfig, type ServerConfig } from './config.js';
-import { bootstrapDefaultTokens, openDatabase, type Db } from './db.js';
+import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
 import { HttpError, isHttpError } from './errors.js';
 import { handleMcpRequest } from './mcp.js';
 import { AgentPmService, MAX_ARTIFACT_BYTES } from './service.js';
@@ -71,6 +75,39 @@ async function readJsonBody(c: Context): Promise<unknown> {
   }
 }
 
+function isSecureRequest(c: Context, config: ServerConfig): boolean {
+  if (config.cookieSecure) return true;
+  if (c.req.url.toLowerCase().startsWith('https://')) return true;
+  if (config.trustProxy) {
+    const xfp = c.req.header('x-forwarded-proto');
+    if (xfp) {
+      const firstProto = xfp.split(',')[0]?.trim().toLowerCase();
+      if (firstProto === 'https') return true;
+    }
+    const forwarded = c.req.header('forwarded');
+    if (forwarded && /\bproto=https\b/i.test(forwarded)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractClientIp(c: Context, trustProxy: boolean): string {
+  if (trustProxy) {
+    const xff = c.req.header('x-forwarded-for');
+    if (xff) {
+      const first = xff.split(',')[0]?.trim();
+      if (first) return first;
+    }
+    const xRealIp = c.req.header('x-real-ip')?.trim();
+    if (xRealIp) return xRealIp;
+  }
+  const env = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
+  const remote = env?.incoming?.socket?.remoteAddress;
+  if (remote) return remote;
+  return 'unknown';
+}
+
 export interface CreateAppOptions extends Partial<ServerConfig> {
   silentBootstrap?: boolean;
 }
@@ -80,7 +117,7 @@ export interface AppInstance {
   config: ServerConfig;
   db: Db;
   service: AgentPmService;
-  sessionSecret: Buffer;
+  loginRateLimiter: LoginRateLimiter;
   close: () => void;
 }
 
@@ -91,9 +128,20 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   fs.mkdirSync(config.artifactsDir, { recursive: true });
 
   const db = openDatabase(config.dbPath);
-  const sessionSecret = loadOrCreateSessionSecret(config.dataDir);
   bootstrapDefaultTokens(db, config.dataDir, { silent: silentBootstrap });
+  bootstrapDefaultAdminUser(db, {
+    username: config.adminUsername,
+    displayName: config.adminDisplayName,
+    password: config.adminPassword,
+    silent: silentBootstrap,
+  });
+
   const service = new AgentPmService(db, config.artifactsDir);
+  const loginRateLimiter = new LoginRateLimiter({
+    windowMs: config.loginRateLimitWindowMs,
+    maxPerAccount: config.loginRateLimitMaxPerAccount,
+    maxPerIp: config.loginRateLimitMaxPerIp,
+  });
 
   const app = new Hono<{ Variables: Variables }>();
 
@@ -105,7 +153,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
           message: err.message,
           ...(err.details !== undefined ? { details: err.details } : {}),
         },
-        err.status as 400 | 401 | 403 | 404 | 409 | 413 | 422 | 500,
+        err.status as 400 | 401 | 403 | 404 | 409 | 413 | 415 | 422 | 429 | 500,
       );
     }
     console.error('[agent-pm] Unhandled error:', err);
@@ -125,7 +173,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     }
     const cookieVal = getCookie(c, SESSION_COOKIE_NAME);
     if (cookieVal) {
-      return verifySessionCookie(cookieVal, sessionSecret);
+      return authenticateSession(db, cookieVal);
     }
     return null;
   };
@@ -156,31 +204,100 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     const body = await readJsonBody(c);
     const parsed = LoginSchema.safeParse(body);
     if (!parsed.success) {
-      throw new HttpError(400, 'VALIDATION_ERROR', 'Password is required', {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Username and password are required', {
         issues: parsed.error.issues,
       });
     }
-    if (!verifyAdminPassword(parsed.data.password, config.adminPassword)) {
-      throw new HttpError(401, 'INVALID_CREDENTIALS', 'Invalid admin password');
+
+    const username = (parsed.data.username ?? config.adminUsername).trim().toLowerCase();
+    const clientIp = extractClientIp(c, config.trustProxy);
+
+    const rateCheck = loginRateLimiter.check(clientIp, username);
+    if (!rateCheck.allowed) {
+      c.header('Retry-After', String(rateCheck.retryAfterSeconds));
+      return c.json(
+        {
+          error: 'TOO_MANY_ATTEMPTS',
+          message: '登录尝试过于频繁，请稍后再试',
+          retry_after_seconds: rateCheck.retryAfterSeconds,
+          dimension: rateCheck.dimension,
+        },
+        429,
+      );
     }
-    const cookieValue = signSessionCookie(sessionSecret, SESSION_TTL_MS);
-    setCookie(c, SESSION_COOKIE_NAME, cookieValue, {
+
+    const userRow = db
+      .prepare(
+        `SELECT id, username, display_name, role, project_ids_json, password_hash, deleted_at
+         FROM users
+         WHERE LOWER(username) = LOWER(?)`,
+      )
+      .get(username) as
+      | {
+          id: string;
+          username: string;
+          display_name: string;
+          role: UserRole;
+          project_ids_json: string;
+          password_hash: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    let valid = false;
+    if (!userRow || userRow.deleted_at !== null) {
+      verifyPasswordDummy(parsed.data.password);
+    } else {
+      valid = verifyPassword(parsed.data.password, userRow.password_hash);
+    }
+
+    if (!valid || !userRow || userRow.deleted_at !== null) {
+      loginRateLimiter.recordFailure(clientIp, username);
+      throw new HttpError(401, 'INVALID_CREDENTIALS', '用户名或密码错误');
+    }
+
+    loginRateLimiter.recordSuccess(username);
+
+    const session = createSession(db, userRow.id, {
+      ttlMs: SESSION_TTL_MS,
+      ipAddress: clientIp,
+      userAgent: c.req.header('user-agent') ?? null,
+    });
+
+    setCookie(c, SESSION_COOKIE_NAME, session.rawToken, {
       httpOnly: true,
       sameSite: 'Lax',
-      secure: config.cookieSecure,
+      secure: isSecureRequest(c, config),
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     });
+
+    const rawProjectIds = parseJson<string[]>(userRow.project_ids_json, []);
+    const effectiveProjectIds = rawProjectIds.length === 0 ? ['*'] : rawProjectIds;
+
     return c.json({
       ok: true,
-      role: 'admin',
-      name: 'web-admin',
-      project_ids: ['*'],
+      user_id: userRow.id,
+      username: userRow.username,
+      display_name: userRow.display_name,
+      role: userRow.role,
+      name: userRow.display_name,
+      project_ids: effectiveProjectIds,
+      user_project_ids: rawProjectIds,
     });
   });
 
   app.post('/api/auth/logout', (c) => {
-    deleteCookie(c, SESSION_COOKIE_NAME, { path: '/' });
+    const cookieVal = getCookie(c, SESSION_COOKIE_NAME);
+    if (cookieVal) {
+      revokeSessionByRawToken(db, cookieVal);
+    }
+    deleteCookie(c, SESSION_COOKIE_NAME, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: isSecureRequest(c, config),
+    });
     return c.json({ ok: true });
   });
 
@@ -190,10 +307,67 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       authenticated: true,
       kind: actor.kind,
       token_id: actor.token_id,
+      user_id: actor.user_id,
+      username: actor.username,
+      display_name: actor.display_name,
       role: actor.role,
       name: actor.name,
       project_ids: actor.project_ids,
+      user_project_ids: actor.user_project_ids,
     });
+  });
+
+  app.post('/api/auth/change-password', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = service.changeOwnPassword(body, c.get('actor'), {
+      ipAddress: extractClientIp(c, config.trustProxy),
+      userAgent: c.req.header('user-agent') ?? null,
+    });
+
+    setCookie(c, SESSION_COOKIE_NAME, result.new_session_token, {
+      httpOnly: true,
+      sameSite: 'Lax',
+      secure: isSecureRequest(c, config),
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+    });
+
+    return c.json({
+      ok: true,
+      revoked_sessions: result.revoked_sessions,
+    });
+  });
+
+  // --- Users (admin only) ---
+  app.get('/api/users', requireAuth, (c) => {
+    return c.json({ users: service.listUsers(c.get('actor')) });
+  });
+
+  app.post('/api/users', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const created = service.createUser(body, c.get('actor'));
+    return c.json(created, 201);
+  });
+
+  app.patch('/api/users/:id', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const user = service.updateUser(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json({ user });
+  });
+
+  app.post('/api/users/:id/reset-password', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    const result = service.resetUserPassword(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(result);
+  });
+
+  app.delete('/api/users/:id', requireAuth, (c) => {
+    const result = service.deleteUser(requireParam(c, 'id'), c.get('actor'));
+    return c.json(result);
   });
 
   // --- Projects ---
@@ -445,7 +619,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json({ record: service.revokeToken(requireParam(c, 'id'), c.get('actor')) });
   });
 
-  // --- MCP (Bearer token required) ---
+  // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
     const actor = authenticateBearer(db, c.req.header('authorization'));
     if (!actor) {
@@ -508,7 +682,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     config,
     db,
     service,
-    sessionSecret,
+    loginRateLimiter,
     close: () => {
       db.close();
     },

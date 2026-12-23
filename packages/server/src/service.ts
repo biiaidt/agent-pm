@@ -3,16 +3,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   ACTIVE_RUN_STATUSES,
+  ChangePasswordSchema,
   CreateProjectSchema,
   CreateTaskSchema,
   CreateTokenSchema,
+  CreateUserSchema,
   HeartbeatRunSchema,
   RecoverStaleRunSchema,
+  ResetUserPasswordSchema,
   SubmitAuditVerdictSchema,
   SubmitRunReportSchema,
   TaskFeedbackSchema,
   UpdateProjectSchema,
   UpdateTaskSchema,
+  UpdateUserSchema,
   UpsertContextBlockSchema,
   ClaimTaskSchema,
   canTransitionTask,
@@ -40,9 +44,21 @@ import {
   type TaskDetailResponse,
   type TaskStatus,
   type TaskType,
+  type UserDTO,
+  type UserRole,
 } from '@agent-pm/shared';
 import type { z } from 'zod';
-import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
+import {
+  assertProjectAccess,
+  assertRole,
+  createSession,
+  generateRandomPassword,
+  hashPassword,
+  hasProjectAccess,
+  revokeAllUserSessions,
+  verifyPassword,
+  type AuthActor,
+} from './auth.js';
 import {
   boolToInt,
   generateRawToken,
@@ -127,7 +143,16 @@ function toContextBlockDTO(row: Row): ContextBlockDTO {
   };
 }
 
-function toTaskDTO(row: Row): TaskDTO {
+function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
+  const createdByUserId =
+    row.created_by_user_id === null || row.created_by_user_id === undefined
+      ? null
+      : String(row.created_by_user_id);
+  const createdByName =
+    row.created_by_name === null || row.created_by_name === undefined
+      ? null
+      : String(row.created_by_name);
+
   return {
     id: String(row.id),
     key: String(row.key),
@@ -150,6 +175,9 @@ function toTaskDTO(row: Row): TaskDTO {
     retry_count: Number(row.retry_count),
     max_retries: row.max_retries === null ? null : Number(row.max_retries),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
+    created_by_user_id: createdByUserId,
+    created_by_name: createdByName,
+    created_by_deleted: Boolean(createdByUserId && deletedUserIds?.has(createdByUserId)),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at === null ? null : String(row.completed_at),
@@ -229,7 +257,12 @@ function toArtifactDTO(row: Row): ArtifactDTO {
   };
 }
 
-function toEventDTO(row: Row): EventDTO {
+function toEventDTO(row: Row, deletedUserIds?: Set<string>): EventDTO {
+  const actorUserId =
+    row.actor_user_id === null || row.actor_user_id === undefined
+      ? null
+      : String(row.actor_user_id);
+
   return {
     id: Number(row.id),
     project_id: String(row.project_id),
@@ -238,9 +271,25 @@ function toEventDTO(row: Row): EventDTO {
     run_id: row.run_id === null ? null : String(row.run_id),
     actor_role: String(row.actor_role),
     actor_name: String(row.actor_name),
+    actor_user_id: actorUserId,
+    actor_deleted: Boolean(actorUserId && deletedUserIds?.has(actorUserId)),
     event_type: String(row.event_type),
     payload: parseJson<Record<string, unknown>>(row.payload_json, {}),
     created_at: String(row.created_at),
+  };
+}
+
+function toUserDTO(row: Row, activeSessionsCount = 0): UserDTO {
+  return {
+    id: String(row.id),
+    username: String(row.username),
+    display_name: String(row.display_name),
+    role: String(row.role) as UserRole,
+    project_ids: parseJson<string[]>(row.project_ids_json, []),
+    active_sessions_count: activeSessionsCount,
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    deleted_at: row.deleted_at === null || row.deleted_at === undefined ? null : String(row.deleted_at),
   };
 }
 
@@ -273,6 +322,7 @@ function recordEvent(
     run_id?: string | null;
     actor_role: string;
     actor_name: string;
+    actor_user_id?: string | null;
     event_type: string;
     payload?: Record<string, unknown>;
     created_at?: string;
@@ -280,8 +330,8 @@ function recordEvent(
 ): void {
   db.prepare(
     `INSERT INTO events
-      (project_id, task_id, task_key, run_id, actor_role, actor_name, event_type, payload_json, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (project_id, task_id, task_key, run_id, actor_role, actor_name, actor_user_id, event_type, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     params.project_id,
     params.task_id ?? null,
@@ -289,6 +339,7 @@ function recordEvent(
     params.run_id ?? null,
     params.actor_role,
     params.actor_name,
+    params.actor_user_id ?? null,
     params.event_type,
     JSON.stringify(params.payload ?? {}),
     params.created_at ?? nowIso(),
@@ -337,6 +388,67 @@ export class AgentPmService {
       throw new HttpError(404, 'RUN_NOT_FOUND', `Run "${runId}" not found`);
     }
     return row;
+  }
+
+  private getDeletedUserIdSet(ids: Iterable<string | null | undefined>): Set<string> {
+    const unique = new Set<string>();
+    for (const id of ids) {
+      if (id && id.length > 0) unique.add(id);
+    }
+    if (unique.size === 0) return new Set();
+    const arr = Array.from(unique);
+    const placeholders = arr.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id FROM users WHERE deleted_at IS NOT NULL AND id IN (${placeholders})`)
+      .all(...arr) as Array<{ id: string }>;
+    return new Set(rows.map((r) => String(r.id)));
+  }
+
+  private requireUserRow(userId: string): Row {
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Row | undefined;
+    if (!row) {
+      throw new HttpError(404, 'USER_NOT_FOUND', `User "${userId}" not found`);
+    }
+    return row;
+  }
+
+  private countActiveAdmins(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin' AND deleted_at IS NULL")
+      .get() as { cnt: number } | undefined;
+    return row ? Number(row.cnt) : 0;
+  }
+
+  private countUserActiveSessions(userId: string, now = nowIso()): number {
+    const row = this.db
+      .prepare(
+        'SELECT COUNT(*) AS cnt FROM user_sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?',
+      )
+      .get(userId, now) as { cnt: number } | undefined;
+    return row ? Number(row.cnt) : 0;
+  }
+
+  private normalizeUserProjectIds(projectIds: string[]): string[] {
+    const cleaned = Array.from(
+      new Set(projectIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    if (cleaned.length === 0 || cleaned.includes('*')) {
+      return [];
+    }
+    const placeholders = cleaned.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id FROM projects WHERE id IN (${placeholders})`)
+      .all(...cleaned) as Array<{ id: string }>;
+    const existing = new Set(rows.map((r) => String(r.id)));
+    const unknown = cleaned.filter((id) => !existing.has(id));
+    if (unknown.length > 0) {
+      throw new HttpError(
+        400,
+        'INVALID_PROJECT_ID',
+        `Unknown project_id(s): ${unknown.join(', ')}`,
+      );
+    }
+    return cleaned;
   }
 
   private getTaskStatusMap(projectId: string, keys: string[]): Map<string, { key: string; title: string; status: TaskStatus; type: TaskType }> {
@@ -438,6 +550,7 @@ export class AgentPmService {
         project_id: data.id,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'project_created',
         payload: { key_prefix: data.key_prefix, name: data.name },
         created_at: now,
@@ -485,6 +598,7 @@ export class AgentPmService {
       project_id: projectId,
       actor_role: actor.role,
       actor_name: actor.name,
+      actor_user_id: actor.user_id,
       event_type: 'project_updated',
       payload: { fields: Object.keys(data) },
       created_at: now,
@@ -608,6 +722,7 @@ export class AgentPmService {
       project_id: projectId,
       actor_role: actor.role,
       actor_name: actor.name,
+      actor_user_id: actor.user_id,
       event_type: existing ? 'context_updated' : 'context_created',
       payload: { slug: data.slug, category: data.category },
       created_at: now,
@@ -655,7 +770,10 @@ export class AgentPmService {
     const taskRows = this.db
       .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY priority ASC, created_at ASC')
       .all(projectId) as Row[];
-    const tasks = taskRows.map(toTaskDTO);
+    const deletedUserIds = this.getDeletedUserIdSet(
+      taskRows.map((r) => (r.created_by_user_id ? String(r.created_by_user_id) : null)),
+    );
+    const tasks = taskRows.map((r) => toTaskDTO(r, deletedUserIds));
 
     const taskStatusByKey = new Map<string, TaskStatus>();
     const activeRunIds = new Set<string>();
@@ -789,8 +907,11 @@ export class AgentPmService {
     const rows = this.db
       .prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY priority ASC, seq ASC')
       .all(projectId) as Row[];
+    const deletedUserIds = this.getDeletedUserIdSet(
+      rows.map((r) => (r.created_by_user_id ? String(r.created_by_user_id) : null)),
+    );
 
-    let tasks = rows.map(toTaskDTO);
+    let tasks = rows.map((r) => toTaskDTO(r, deletedUserIds));
     if (filters.status) {
       const wanted = new Set(filters.status.split(',').map((s) => s.trim()).filter(Boolean));
       tasks = tasks.filter((t) => wanted.has(t.status));
@@ -819,11 +940,11 @@ export class AgentPmService {
 
   getTaskDetail(taskKeyOrId: string, actor: AuthActor): TaskDetailResponse {
     const row = this.requireTaskRow(taskKeyOrId);
-    const task = toTaskDTO(row);
-    assertProjectAccess(actor, task.project_id);
+    const baseTask = toTaskDTO(row);
+    assertProjectAccess(actor, baseTask.project_id);
 
-    const blockingMap = this.getTaskStatusMap(task.project_id, task.blocked_by);
-    const blockingTasks = task.blocked_by.map((k) => {
+    const blockingMap = this.getTaskStatusMap(baseTask.project_id, baseTask.blocked_by);
+    const blockingTasks = baseTask.blocked_by.map((k) => {
       const found = blockingMap.get(k.toUpperCase());
       return {
         key: found?.key ?? k,
@@ -831,22 +952,22 @@ export class AgentPmService {
         status: found?.status ?? ('blocked' as TaskStatus),
       };
     });
-    const blockersResolved = task.blocked_by.every(
+    const blockersResolved = baseTask.blocked_by.every(
       (k) => blockingMap.get(k.toUpperCase())?.status === 'done',
     );
 
-    const relatedMap = this.getTaskStatusMap(task.project_id, task.related_to);
-    const relatedTasks = task.related_to
+    const relatedMap = this.getTaskStatusMap(baseTask.project_id, baseTask.related_to);
+    const relatedTasks = baseTask.related_to
       .map((k) => relatedMap.get(k.toUpperCase()))
       .filter((x): x is { key: string; title: string; status: TaskStatus; type: TaskType } => Boolean(x));
 
     const runRows = this.db
       .prepare('SELECT * FROM agent_runs WHERE task_id = ? ORDER BY attempt DESC, started_at DESC')
-      .all(task.id) as Row[];
+      .all(baseTask.id) as Row[];
 
     const nowMs = Date.now();
     const runs: RunDetailBundle[] = runRows.map((rr) => {
-      const run = toRunDTO(rr, nowMs, task.active_run_id === String(rr.id));
+      const run = toRunDTO(rr, nowMs, baseTask.active_run_id === String(rr.id));
       const reportRow = this.db
         .prepare('SELECT * FROM run_reports WHERE run_id = ?')
         .get(run.id) as Row | undefined;
@@ -867,7 +988,13 @@ export class AgentPmService {
 
     const eventRows = this.db
       .prepare('SELECT * FROM events WHERE task_id = ? ORDER BY id DESC LIMIT 200')
-      .all(task.id) as Row[];
+      .all(baseTask.id) as Row[];
+
+    const deletedUserIds = this.getDeletedUserIdSet([
+      baseTask.created_by_user_id,
+      ...eventRows.map((e) => (e.actor_user_id ? String(e.actor_user_id) : null)),
+    ]);
+    const task = toTaskDTO(row, deletedUserIds);
 
     return {
       task,
@@ -875,7 +1002,7 @@ export class AgentPmService {
       blocking_tasks: blockingTasks,
       related_tasks: relatedTasks,
       runs,
-      events: eventRows.map(toEventDTO),
+      events: eventRows.map((e) => toEventDTO(e, deletedUserIds)),
     };
   }
 
@@ -903,8 +1030,8 @@ export class AgentPmService {
           `INSERT INTO tasks
             (id, key, project_id, seq, title, description, type, priority, status, auto_dispatch,
              human_verification, acceptance_criteria_json, required_capabilities_json, target_repos_json,
-             blocked_by_json, related_to_json, max_retries, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?)`,
+             blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           createdId,
@@ -923,6 +1050,8 @@ export class AgentPmService {
           JSON.stringify(data.blocked_by),
           JSON.stringify(data.related_to),
           data.max_retries ?? null,
+          actor.user_id,
+          actor.display_name ?? actor.name,
           now,
           now,
         );
@@ -933,6 +1062,7 @@ export class AgentPmService {
         task_key: key,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'task_created',
         payload: { title: data.title, type: data.type, status: data.status, priority: data.priority },
         created_at: now,
@@ -952,6 +1082,7 @@ export class AgentPmService {
       }
       throw new HttpError(403, 'FORBIDDEN', 'Worker role cannot directly modify task fields');
     }
+    assertRole(actor, ['admin', 'orchestrator']);
 
     const currentRow = this.requireTaskRow(taskKeyOrId);
     const current = toTaskDTO(currentRow);
@@ -1029,6 +1160,7 @@ export class AgentPmService {
       task_key: current.key,
       actor_role: actor.role,
       actor_name: actor.name,
+      actor_user_id: actor.user_id,
       event_type: 'task_updated',
       payload: {
         from_status: current.status,
@@ -1038,7 +1170,11 @@ export class AgentPmService {
       created_at: now,
     });
 
-    return toTaskDTO(this.requireTaskRow(current.id));
+    const updatedRow = this.requireTaskRow(current.id);
+    const deletedSet = this.getDeletedUserIdSet([
+      updatedRow.created_by_user_id ? String(updatedRow.created_by_user_id) : null,
+    ]);
+    return toTaskDTO(updatedRow, deletedSet);
   }
 
   deleteTask(taskKeyOrId: string, actor: AuthActor): { deleted: true; id: string; key: string } {
@@ -1058,6 +1194,7 @@ export class AgentPmService {
     input: unknown,
     actor: AuthActor,
   ): { task: TaskDTO; run: AgentRunDTO } {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
     const data = parseOrThrow(ClaimTaskSchema, input);
     assertNoSecrets(data, 'claim');
 
@@ -1156,6 +1293,7 @@ export class AgentPmService {
         run_id: runId,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'task_claimed',
         payload: {
           attempt,
@@ -1174,6 +1312,7 @@ export class AgentPmService {
   }
 
   heartbeatRun(runId: string, input: unknown, actor: AuthActor): AgentRunDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
     const data = parseOrThrow(HeartbeatRunSchema, input);
     assertNoSecrets(data, 'heartbeat');
 
@@ -1217,6 +1356,7 @@ export class AgentPmService {
         run_id: runId,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'run_heartbeat',
         payload: { phase: data.phase, note: data.note ?? null, lease_expires_at: newLease },
         created_at: now,
@@ -1302,6 +1442,7 @@ export class AgentPmService {
         run_id: runId,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'run_recovered',
         payload: {
           previous_run_status: currentStatus,
@@ -1324,6 +1465,7 @@ export class AgentPmService {
     input: unknown,
     actor: AuthActor,
   ): { run: AgentRunDTO; task: TaskDTO; report: RunReportDTO } {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
     const data = parseOrThrow(SubmitRunReportSchema, input);
     assertNoSecrets(data, 'run report');
 
@@ -1384,6 +1526,7 @@ export class AgentPmService {
         run_id: runId,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'run_report_submitted',
         payload: {
           report_id: reportId,
@@ -1529,6 +1672,7 @@ export class AgentPmService {
         run_id: runId,
         actor_role: actor.role,
         actor_name: actor.name,
+        actor_user_id: actor.user_id,
         event_type: 'audit_submitted',
         payload: {
           audit_id: auditId,
@@ -1595,6 +1739,7 @@ export class AgentPmService {
           task_key: task.key,
           actor_role: actor.role,
           actor_name: actor.name,
+          actor_user_id: actor.user_id,
           event_type: 'human_feedback_verified',
           payload: { note: data.note ?? null },
           created_at: now,
@@ -1623,6 +1768,7 @@ export class AgentPmService {
           task_key: task.key,
           actor_role: actor.role,
           actor_name: actor.name,
+          actor_user_id: actor.user_id,
           event_type: 'human_feedback_reopen',
           payload: { feedback: data.feedback, priority: data.priority ?? task.priority },
           created_at: now,
@@ -1642,8 +1788,8 @@ export class AgentPmService {
             `INSERT INTO tasks
               (id, key, project_id, seq, title, description, type, priority, status, auto_dispatch,
                human_verification, acceptance_criteria_json, required_capabilities_json, target_repos_json,
-               blocked_by_json, related_to_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'bug', ?, 'ready', 1, 'none', '[]', ?, ?, '[]', ?, ?, ?)`,
+               blocked_by_json, related_to_json, created_by_user_id, created_by_name, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'bug', ?, 'ready', 1, 'none', '[]', ?, ?, '[]', ?, ?, ?, ?, ?)`,
           )
           .run(
             createdBugId,
@@ -1656,6 +1802,8 @@ export class AgentPmService {
             JSON.stringify(data.required_capabilities ?? task.required_capabilities),
             JSON.stringify(data.target_repos ?? task.target_repos),
             JSON.stringify([task.key]),
+            actor.user_id,
+            actor.display_name ?? actor.name,
             now,
             now,
           );
@@ -1678,6 +1826,7 @@ export class AgentPmService {
           task_key: task.key,
           actor_role: actor.role,
           actor_name: actor.name,
+          actor_user_id: actor.user_id,
           event_type: 'human_feedback_bug_filed',
           payload: { bug_key: bugKey, title: data.title },
           created_at: now,
@@ -1689,6 +1838,7 @@ export class AgentPmService {
           task_key: bugKey,
           actor_role: actor.role,
           actor_name: actor.name,
+          actor_user_id: actor.user_id,
           event_type: 'task_created',
           payload: { title: data.title, type: 'bug', related_to: [task.key] },
           created_at: now,
@@ -1717,6 +1867,7 @@ export class AgentPmService {
     },
     actor: AuthActor,
   ): ArtifactDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
     if (payload.buffer.byteLength > MAX_ARTIFACT_BYTES) {
       throw new HttpError(
         413,
@@ -1774,6 +1925,7 @@ export class AgentPmService {
       run_id: runId,
       actor_role: actor.role,
       actor_name: actor.name,
+      actor_user_id: actor.user_id,
       event_type: 'artifact_uploaded',
       payload: {
         artifact_id: id,
@@ -1863,6 +2015,248 @@ export class AgentPmService {
       .run(now, tokenId);
     const updated = this.db.prepare('SELECT * FROM api_tokens WHERE id = ?').get(tokenId) as Row;
     return toTokenDTO(updated);
+  }
+
+  // --- Users & Account Governance ---
+
+  listUsers(actor: AuthActor): UserDTO[] {
+    assertRole(actor, ['admin'], 'Only admin can manage users');
+    const now = nowIso();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM users
+         ORDER BY CASE WHEN deleted_at IS NULL THEN 0 ELSE 1 END ASC, created_at ASC`,
+      )
+      .all() as Row[];
+
+    const sessionRows = this.db
+      .prepare(
+        `SELECT user_id, COUNT(*) AS cnt
+         FROM user_sessions
+         WHERE revoked_at IS NULL AND expires_at > ?
+         GROUP BY user_id`,
+      )
+      .all(now) as Array<{ user_id: string; cnt: number }>;
+    const countMap = new Map(sessionRows.map((r) => [String(r.user_id), Number(r.cnt)]));
+
+    return rows.map((r) => toUserDTO(r, countMap.get(String(r.id)) ?? 0));
+  }
+
+  createUser(
+    input: unknown,
+    actor: AuthActor,
+  ): { user: UserDTO; generated_password?: string } {
+    assertRole(actor, ['admin'], 'Only admin can create users');
+    const data = parseOrThrow(CreateUserSchema, input);
+    assertNoSecrets(
+      { username: data.username, display_name: data.display_name },
+      'user metadata',
+    );
+
+    const projectIds = this.normalizeUserProjectIds(data.project_ids);
+    const shouldGenerate = data.generate_password === true || !data.password;
+    const rawPassword = shouldGenerate ? generateRandomPassword(16) : data.password!;
+    const passwordHash = hashPassword(rawPassword);
+
+    const id = crypto.randomUUID();
+    const now = nowIso();
+
+    withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)')
+        .get(data.username);
+      if (existing) {
+        throw new HttpError(
+          409,
+          'USERNAME_EXISTS',
+          `Username "${data.username}" is already in use`,
+        );
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO users
+            (id, username, display_name, role, project_ids_json, password_hash, created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        )
+        .run(
+          id,
+          data.username,
+          data.display_name,
+          data.role,
+          JSON.stringify(projectIds),
+          passwordHash,
+          now,
+          now,
+        );
+    });
+
+    const user = toUserDTO(this.requireUserRow(id), 0);
+    return shouldGenerate ? { user, generated_password: rawPassword } : { user };
+  }
+
+  updateUser(userId: string, input: unknown, actor: AuthActor): UserDTO {
+    assertRole(actor, ['admin'], 'Only admin can update users');
+    const data = parseOrThrow(UpdateUserSchema, input);
+    assertNoSecrets({ display_name: data.display_name }, 'user update');
+
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      const current = this.requireUserRow(userId);
+      if (current.deleted_at !== null) {
+        throw new HttpError(409, 'USER_DELETED', 'Cannot update a deleted user');
+      }
+
+      const currentRole = String(current.role) as UserRole;
+      const nextRole = data.role ?? currentRole;
+      if (currentRole === 'admin' && nextRole !== 'admin') {
+        if (this.countActiveAdmins() <= 1) {
+          throw new HttpError(
+            409,
+            'LAST_ADMIN_PROTECTED',
+            '禁止降级最后一个有效管理员',
+          );
+        }
+      }
+
+      const nextProjectIds =
+        data.project_ids !== undefined
+          ? this.normalizeUserProjectIds(data.project_ids)
+          : parseJson<string[]>(current.project_ids_json, []);
+
+      this.db
+        .prepare(
+          `UPDATE users
+           SET display_name = ?, role = ?, project_ids_json = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          data.display_name ?? String(current.display_name),
+          nextRole,
+          JSON.stringify(nextProjectIds),
+          now,
+          userId,
+        );
+    });
+
+    return toUserDTO(this.requireUserRow(userId), this.countUserActiveSessions(userId, now));
+  }
+
+  resetUserPassword(
+    userId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { user: UserDTO; revoked_sessions: number; generated_password?: string } {
+    assertRole(actor, ['admin'], 'Only admin can reset user passwords');
+    const data = parseOrThrow(ResetUserPasswordSchema, input ?? {});
+
+    const shouldGenerate = data.generate_password === true || !data.new_password;
+    const rawPassword = shouldGenerate ? generateRandomPassword(16) : data.new_password!;
+    const passwordHash = hashPassword(rawPassword);
+
+    const now = nowIso();
+    let revokedSessions = 0;
+
+    withImmediateTransaction(this.db, () => {
+      const target = this.requireUserRow(userId);
+      if (target.deleted_at !== null) {
+        throw new HttpError(409, 'USER_DELETED', 'Cannot reset password for a deleted user');
+      }
+
+      this.db
+        .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+        .run(passwordHash, now, userId);
+
+      revokedSessions = revokeAllUserSessions(this.db, userId, now);
+    });
+
+    const user = toUserDTO(this.requireUserRow(userId), 0);
+    return shouldGenerate
+      ? { user, revoked_sessions: revokedSessions, generated_password: rawPassword }
+      : { user, revoked_sessions: revokedSessions };
+  }
+
+  deleteUser(
+    userId: string,
+    actor: AuthActor,
+  ): { user: UserDTO; revoked_sessions: number } {
+    assertRole(actor, ['admin'], 'Only admin can delete users');
+    const now = nowIso();
+    let revokedSessions = 0;
+
+    withImmediateTransaction(this.db, () => {
+      const target = this.requireUserRow(userId);
+      if (actor.user_id && actor.user_id === userId) {
+        throw new HttpError(409, 'CANNOT_DELETE_SELF', '禁止管理员删除自己的账号');
+      }
+      if (target.deleted_at !== null) {
+        throw new HttpError(409, 'USER_ALREADY_DELETED', '该用户已被删除');
+      }
+      if (String(target.role) === 'admin' && this.countActiveAdmins() <= 1) {
+        throw new HttpError(
+          409,
+          'LAST_ADMIN_PROTECTED',
+          '禁止删除最后一个有效管理员',
+        );
+      }
+
+      this.db
+        .prepare('UPDATE users SET deleted_at = ?, updated_at = ? WHERE id = ?')
+        .run(now, now, userId);
+
+      revokedSessions = revokeAllUserSessions(this.db, userId, now);
+    });
+
+    return {
+      user: toUserDTO(this.requireUserRow(userId), 0),
+      revoked_sessions: revokedSessions,
+    };
+  }
+
+  changeOwnPassword(
+    input: unknown,
+    actor: AuthActor,
+    meta: { ipAddress?: string | null; userAgent?: string | null } = {},
+  ): { revoked_sessions: number; new_session_token: string } {
+    if (actor.kind !== 'cookie' || !actor.user_id) {
+      throw new HttpError(
+        403,
+        'USER_SESSION_REQUIRED',
+        'Only logged-in web users can change their own password',
+      );
+    }
+    const data = parseOrThrow(ChangePasswordSchema, input);
+    const now = nowIso();
+    let revokedSessions = 0;
+    let newSessionToken = '';
+
+    withImmediateTransaction(this.db, () => {
+      const userRow = this.requireUserRow(actor.user_id!);
+      if (userRow.deleted_at !== null) {
+        throw new HttpError(401, 'UNAUTHORIZED', 'User account is deleted');
+      }
+      if (!verifyPassword(data.current_password, String(userRow.password_hash))) {
+        throw new HttpError(400, 'INVALID_CURRENT_PASSWORD', '当前密码不正确');
+      }
+
+      const nextHash = hashPassword(data.new_password);
+      this.db
+        .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+        .run(nextHash, now, actor.user_id);
+
+      revokedSessions = revokeAllUserSessions(this.db, actor.user_id!, now);
+      const created = createSession(this.db, actor.user_id!, {
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+        nowIso: now,
+      });
+      newSessionToken = created.rawToken;
+    });
+
+    return {
+      revoked_sessions: revokedSessions,
+      new_session_token: newSessionToken,
+    };
   }
 }
 

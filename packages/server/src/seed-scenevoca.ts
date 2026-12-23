@@ -175,9 +175,14 @@ export function seedSceneVoca(service: AgentPmService): {
   const actor: AuthActor = {
     kind: 'bearer',
     token_id: null,
+    session_id: null,
+    user_id: null,
+    username: null,
+    display_name: null,
     name: 'seed-scenevoca',
     role: 'admin',
     project_ids: ['*'],
+    user_project_ids: null,
   };
 
   let projectCreated = false;

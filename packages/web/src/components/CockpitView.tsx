@@ -47,6 +47,7 @@ interface CockpitViewProps {
   snapshot: ProjectSnapshot | null;
   tasks: TaskDTO[];
   loading: boolean;
+  isAdmin: boolean;
   activeTab: QueueTab;
   onTabChange: (tab: QueueTab) => void;
   onSelectTask: (key: string) => void;
@@ -59,6 +60,7 @@ export function CockpitView({
   snapshot,
   tasks,
   loading,
+  isAdmin,
   activeTab,
   onTabChange,
   onSelectTask,
@@ -470,19 +472,21 @@ export function CockpitView({
                         <Clock className="w-3 h-3" />
                         <span>{rem.text}</span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRecoverTarget(run);
-                          setRecoverNextStatus('ready');
-                          setRecoverReason('租约异常或 Agent 无响应，管理员强制释放锁');
-                          setRecoverError(null);
-                        }}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#0b0e14] hover:bg-amber-500/20 text-slate-300 hover:text-amber-200 border border-[#232c3d] hover:border-amber-500/40 transition cursor-pointer"
-                      >
-                        <Unlock className="w-3 h-3" />
-                        强制释放锁
-                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRecoverTarget(run);
+                            setRecoverNextStatus('ready');
+                            setRecoverReason('租约异常或 Agent 无响应，管理员强制释放锁');
+                            setRecoverError(null);
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium bg-[#0b0e14] hover:bg-amber-500/20 text-slate-300 hover:text-amber-200 border border-[#232c3d] hover:border-amber-500/40 transition cursor-pointer"
+                        >
+                          <Unlock className="w-3 h-3" />
+                          强制释放锁
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -571,7 +575,7 @@ export function CockpitView({
                 <tr>
                   <td colSpan={9} className="py-12 text-center">
                     <p className="text-xs text-slate-400">当前筛选条件下暂无任务</p>
-                    {tasks.length === 0 && (
+                    {tasks.length === 0 && isAdmin && (
                       <button
                         type="button"
                         onClick={onOpenCreateTask}
@@ -645,14 +649,28 @@ export function CockpitView({
                       <td className="py-2.5 px-3 text-center">
                         <button
                           type="button"
-                          disabled={togglingKey === task.key}
-                          onClick={(e) => handleToggleAutoDispatch(e, task)}
-                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition cursor-pointer disabled:opacity-50 ${
+                          disabled={!isAdmin || togglingKey === task.key}
+                          onClick={(e) => {
+                            if (!isAdmin) {
+                              e.stopPropagation();
+                              return;
+                            }
+                            void handleToggleAutoDispatch(e, task);
+                          }}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition disabled:opacity-50 ${
+                            isAdmin ? 'cursor-pointer' : 'cursor-not-allowed'
+                          } ${
                             task.auto_dispatch
                               ? 'bg-emerald-500/30 border-emerald-500/60'
                               : 'bg-[#0b0e14] border-[#232c3d]'
                           }`}
-                          title={task.auto_dispatch ? '点击暂停自动派发' : '点击开启自动派发'}
+                          title={
+                            !isAdmin
+                              ? '仅管理员可切换自动派发'
+                              : task.auto_dispatch
+                                ? '点击暂停自动派发'
+                                : '点击开启自动派发'
+                          }
                         >
                           <span
                             className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${

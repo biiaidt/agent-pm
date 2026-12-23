@@ -1,44 +1,68 @@
 import type {
+  ActorRole,
   AgentRunDTO,
   ApiTokenDTO,
+  ChangePasswordInput,
   ContextBlockDTO,
   CreateProjectInput,
   CreateTaskInput,
   CreateTokenInput,
+  CreateUserInput,
   ProjectDTO,
   ProjectSnapshot,
-  Role,
+  ResetUserPasswordInput,
   TaskDTO,
   TaskDetailResponse,
   TaskFeedbackInput,
   UpdateProjectInput,
   UpdateTaskInput,
+  UpdateUserInput,
   UpsertContextBlockInput,
+  UserDTO,
 } from '@agent-pm/shared';
 
 export class ApiError extends Error {
   status: number;
+  code?: string;
   details?: unknown;
+  retryAfterSeconds?: number;
 
-  constructor(status: number, message: string, details?: unknown) {
+  constructor(
+    status: number,
+    message: string,
+    options: { code?: string; details?: unknown; retryAfterSeconds?: number } = {},
+  ) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
-    this.details = details;
+    this.code = options.code;
+    this.details = options.details;
+    this.retryAfterSeconds = options.retryAfterSeconds;
   }
 }
 
 export interface AuthMeResponse {
   authenticated: true;
-  role: Role;
+  kind: 'cookie' | 'bearer';
+  token_id: string | null;
+  user_id: string | null;
+  username: string | null;
+  display_name: string | null;
+  role: ActorRole;
   name: string;
   project_ids: string[];
+  user_project_ids: string[] | null;
 }
 
 export interface LoginResponse {
   ok: true;
-  role: Role;
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: ActorRole;
   name: string;
+  project_ids: string[];
+  user_project_ids: string[];
 }
 
 type UnauthorizedHandler = () => void;
@@ -87,21 +111,29 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     }
 
     let message = `请求失败 (${res.status})`;
+    let code: string | undefined;
     let details: unknown = undefined;
+    let retryAfterSeconds: number | undefined;
 
     if (payload && typeof payload === 'object') {
       const obj = payload as Record<string, unknown>;
       if (typeof obj.error === 'string') {
-        message = obj.error;
-      } else if (typeof obj.message === 'string') {
+        code = obj.error;
+      }
+      if (typeof obj.message === 'string' && obj.message.trim().length > 0) {
         message = obj.message;
+      } else if (typeof obj.error === 'string') {
+        message = obj.error;
       }
       details = obj.details ?? obj.issues;
+      if (typeof obj.retry_after_seconds === 'number') {
+        retryAfterSeconds = obj.retry_after_seconds;
+      }
     } else if (typeof payload === 'string' && payload.trim().length > 0) {
       message = payload.trim().slice(0, 200);
     }
 
-    throw new ApiError(res.status, message, details);
+    throw new ApiError(res.status, message, { code, details, retryAfterSeconds });
   }
 
   return payload as T;
@@ -126,10 +158,10 @@ export const api = {
 
   auth: {
     me: () => request<AuthMeResponse>('/api/auth/me', { skipAuthRedirect: true }),
-    login: (password: string) =>
+    login: (username: string, password: string) =>
       request<LoginResponse>('/api/auth/login', {
         method: 'POST',
-        body: { password },
+        body: { username, password },
         skipAuthRedirect: true,
       }),
     logout: () =>
@@ -137,6 +169,40 @@ export const api = {
         method: 'POST',
         skipAuthRedirect: true,
       }),
+    changePassword: (input: ChangePasswordInput) =>
+      request<{ ok: true; revoked_sessions: number }>('/api/auth/change-password', {
+        method: 'POST',
+        body: input,
+      }),
+  },
+
+  users: {
+    list: () => request<{ users: UserDTO[] }>('/api/users'),
+    create: (input: CreateUserInput) =>
+      request<{ user: UserDTO; generated_password?: string }>('/api/users', {
+        method: 'POST',
+        body: input,
+      }),
+    update: (id: string, input: UpdateUserInput) =>
+      request<{ user: UserDTO }>(`/api/users/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: input,
+      }),
+    resetPassword: (id: string, input: ResetUserPasswordInput) =>
+      request<{ user: UserDTO; revoked_sessions: number; generated_password?: string }>(
+        `/api/users/${encodeURIComponent(id)}/reset-password`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    delete: (id: string) =>
+      request<{ user: UserDTO; revoked_sessions: number }>(
+        `/api/users/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+        },
+      ),
   },
 
   projects: {

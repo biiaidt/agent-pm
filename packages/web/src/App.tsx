@@ -4,13 +4,15 @@ import {
   CheckSquare,
   BookOpen,
   KeyRound,
+  Users,
   Plus,
   LogOut,
   Terminal,
   FolderPlus,
   Loader2,
+  Lock,
 } from 'lucide-react';
-import type { ProjectDTO, ProjectSnapshot, TaskDTO } from '@agent-pm/shared';
+import type { ActorRole, ProjectDTO, ProjectSnapshot, TaskDTO } from '@agent-pm/shared';
 import { api, setUnauthorizedHandler } from './api';
 import { isTypingTarget } from './utils';
 import { LoginView } from './components/LoginView';
@@ -20,15 +22,19 @@ import { CockpitView, type QueueTab } from './components/CockpitView';
 import { TaskDetailPanel } from './components/TaskDetailPanel';
 import { ProjectContextView } from './components/ProjectContextView';
 import { TokensMcpView } from './components/TokensMcpView';
+import { UsersView } from './components/UsersView';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 
-type NavView = 'cockpit' | 'device_test' | 'context' | 'tokens';
+type NavView = 'cockpit' | 'device_test' | 'context' | 'users' | 'tokens';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
 export default function App() {
   const [authState, setAuthState] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [currentUsername, setCurrentUsername] = useState<string | null>(null);
   const [userName, setUserName] = useState('');
-  const [userRole, setUserRole] = useState('');
+  const [userRole, setUserRole] = useState<ActorRole | ''>('');
 
   const [projects, setProjects] = useState<ProjectDTO[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
@@ -50,10 +56,17 @@ export default function App() {
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
   const [showCreateTask, setShowCreateTask] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
+  const isAdmin = userRole === 'admin';
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAuthState('unauthenticated');
+      setCurrentUserId(null);
+      setCurrentUsername(null);
+      setUserName('');
+      setUserRole('');
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -61,9 +74,14 @@ export default function App() {
   const checkAuth = useCallback(async () => {
     try {
       const me = await api.auth.me();
-      setUserName(me.name);
+      setCurrentUserId(me.user_id);
+      setCurrentUsername(me.username);
+      setUserName(me.display_name || me.name);
       setUserRole(me.role);
       setAuthState('authenticated');
+      if (me.role !== 'admin') {
+        setNav((prev) => (prev === 'users' || prev === 'tokens' ? 'cockpit' : prev));
+      }
     } catch {
       setAuthState('unauthenticated');
     }
@@ -137,11 +155,11 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [authState, activeProjectId, loadProjectData]);
 
-  // Global shortcut: N to quick-capture task
+  // Global shortcut: N to quick-capture task (admin only)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   useEffect(() => {
-    if (authState !== 'authenticated' || !activeProject) return;
+    if (authState !== 'authenticated' || !activeProject || !isAdmin) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
@@ -152,7 +170,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authState, activeProject]);
+  }, [authState, activeProject, isAdmin]);
 
   async function handleLogout() {
     try {
@@ -161,7 +179,15 @@ export default function App() {
       // ignore
     }
     setAuthState('unauthenticated');
+    setCurrentUserId(null);
+    setCurrentUsername(null);
+    setUserName('');
+    setUserRole('');
+    setProjects([]);
+    setSnapshot(null);
+    setTasks([]);
     setSelectedTaskKey(null);
+    setNav('cockpit');
   }
 
   function handleNavClick(next: NavView) {
@@ -223,18 +249,21 @@ export default function App() {
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               当前项目
             </span>
-            <button
-              type="button"
-              onClick={() => setShowCreateProject(true)}
-              className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
-              title="新建项目"
-            >
-              <Plus className="w-3 h-3" />
-              新建
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setShowCreateProject(true)}
+                className="inline-flex items-center gap-0.5 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                title="新建项目"
+              >
+                <Plus className="w-3 h-3" />
+                新建
+              </button>
+            )}
           </div>
           {projects.length > 0 ? (
             <select
+              aria-label="选择项目"
               value={activeProjectId ?? ''}
               onChange={(e) => {
                 setActiveProjectId(e.target.value);
@@ -248,7 +277,7 @@ export default function App() {
                 </option>
               ))}
             </select>
-          ) : (
+          ) : isAdmin ? (
             <button
               type="button"
               onClick={() => setShowCreateProject(true)}
@@ -256,11 +285,15 @@ export default function App() {
             >
               + 创建首个项目
             </button>
+          ) : (
+            <div className="px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-[11px] text-slate-500">
+              暂无授权项目
+            </div>
           )}
         </div>
 
-        {/* Quick Capture */}
-        {activeProject && (
+        {/* Quick Capture (admin only) */}
+        {activeProject && isAdmin && (
           <div className="px-3 pt-3">
             <button
               type="button"
@@ -334,38 +367,73 @@ export default function App() {
             项目上下文
           </button>
 
-          <button
-            type="button"
-            onClick={() => handleNavClick('tokens')}
-            className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
-              nav === 'tokens'
-                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-            }`}
-          >
-            <KeyRound className="w-4 h-4 text-cyan-400" />
-            接入与 Token
-          </button>
+          {isAdmin && (
+            <>
+              <div className="pt-2 pb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
+                系统管理
+              </div>
+              <button
+                type="button"
+                onClick={() => handleNavClick('users')}
+                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  nav === 'users'
+                    ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                }`}
+              >
+                <Users className="w-4 h-4 text-emerald-400" />
+                用户管理
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleNavClick('tokens')}
+                className={`w-full flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                  nav === 'tokens'
+                    ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                }`}
+              >
+                <KeyRound className="w-4 h-4 text-cyan-400" />
+                接入与 Token
+              </button>
+            </>
+          )}
         </nav>
 
-        {/* User Footer */}
-        <div className="p-3 border-t border-[#232c3d] flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-slate-200 truncate">
-              {userName || '管理员'}
+        {/* User Footer / Personal Menu */}
+        <div className="p-3 border-t border-[#232c3d] space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-slate-200 truncate">
+                {userName || '管理员'}
+              </div>
+              <div className="text-[10px] font-mono text-slate-500 truncate">
+                {currentUsername ? `@${currentUsername} · ` : ''}
+                {userRole === 'admin' ? '管理员' : userRole === 'member' ? '普通成员' : userRole}
+              </div>
             </div>
-            <div className="text-[10px] font-mono text-slate-500 truncate">
-              {userRole || 'admin'}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowChangePassword(true)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-sky-300 hover:bg-sky-500/10 transition cursor-pointer"
+                title="修改密码"
+                aria-label="修改密码"
+              >
+                <Lock className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
+                title="退出登录"
+                aria-label="退出登录"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+              </button>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer shrink-0"
-            title="退出登录"
-          >
-            <LogOut className="w-4 h-4" />
-          </button>
         </div>
       </aside>
 
@@ -375,15 +443,17 @@ export default function App() {
         <header className="h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] flex items-center justify-between gap-4">
           <div className="min-w-0 flex items-center gap-3">
             <h1 className="text-sm font-semibold text-slate-100 truncate">
-              {nav === 'tokens'
-                ? '接入与 Token 管理'
-                : nav === 'context'
-                  ? `${activeProject?.name ?? '项目'} · 配置与上下文`
-                  : nav === 'device_test'
-                    ? `${activeProject?.name ?? '项目'} · 待真机试测`
-                    : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
+              {nav === 'users'
+                ? '用户与权限管理'
+                : nav === 'tokens'
+                  ? '接入与 Token 管理'
+                  : nav === 'context'
+                    ? `${activeProject?.name ?? '项目'} · 配置与上下文`
+                    : nav === 'device_test'
+                      ? `${activeProject?.name ?? '项目'} · 待真机试测`
+                      : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
             </h1>
-            {activeProject && nav !== 'tokens' && (
+            {activeProject && nav !== 'tokens' && nav !== 'users' && (
               <span className="hidden sm:inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
                 {activeProject.key_prefix}
               </span>
@@ -391,7 +461,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {activeProject && (
+            {activeProject && isAdmin && nav !== 'users' && nav !== 'tokens' && (
               <button
                 type="button"
                 onClick={() => setShowCreateTask(true)}
@@ -407,7 +477,9 @@ export default function App() {
         {/* Scrollable Workspace */}
         <div className="flex-1 overflow-y-auto p-6">
           <div className="max-w-[1440px] mx-auto">
-            {nav === 'tokens' ? (
+            {nav === 'users' && isAdmin ? (
+              <UsersView projects={projects} currentUserId={currentUserId} />
+            ) : nav === 'tokens' && isAdmin ? (
               <TokensMcpView
                 projects={projects}
                 activeProjectId={activeProjectId}
@@ -423,23 +495,28 @@ export default function App() {
                   <FolderPlus className="w-7 h-7 text-sky-400" />
                 </div>
                 <h2 className="text-base font-semibold text-slate-100">
-                  还没有任何项目
+                  {isAdmin ? '还没有任何项目' : '暂无可见项目'}
                 </h2>
                 <p className="text-xs text-slate-400 mt-1.5 max-w-sm leading-relaxed">
-                  创建首个项目以配置任务前缀、并发槽位、红线约束及跨平台仓库路径，随后即可通过 MCP 接入多个 Agent。
+                  {isAdmin
+                    ? '创建首个项目以配置任务前缀、并发槽位、红线约束及跨平台仓库路径，随后即可通过 MCP 接入多个 Agent。'
+                    : '当前账号尚未分配可访问的项目，请联系管理员在用户管理中配置可见项目范围。'}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setShowCreateProject(true)}
-                  className="mt-5 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  创建首个项目
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCreateProject(true)}
+                    className="mt-5 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    创建首个项目
+                  </button>
+                )}
               </div>
             ) : nav === 'context' ? (
               <ProjectContextView
                 project={activeProject}
+                isAdmin={isAdmin}
                 onProjectUpdated={(updated) => {
                   setProjects((prev) =>
                     prev.map((p) => (p.id === updated.id ? updated : p)),
@@ -458,6 +535,7 @@ export default function App() {
                 snapshot={snapshot}
                 tasks={tasks}
                 loading={loadingData}
+                isAdmin={isAdmin}
                 activeTab={queueTab}
                 onTabChange={(tab) => {
                   setQueueTab(tab);
@@ -485,18 +563,20 @@ export default function App() {
       </main>
 
       {/* Modals & Drawer */}
-      <CreateProjectModal
-        open={showCreateProject}
-        onClose={() => setShowCreateProject(false)}
-        onCreated={(created) => {
-          setProjects((prev) => [...prev, created]);
-          setActiveProjectId(created.id);
-          setNav('cockpit');
-          setQueueTab('all');
-        }}
-      />
+      {isAdmin && (
+        <CreateProjectModal
+          open={showCreateProject}
+          onClose={() => setShowCreateProject(false)}
+          onCreated={(created) => {
+            setProjects((prev) => [...prev, created]);
+            setActiveProjectId(created.id);
+            setNav('cockpit');
+            setQueueTab('all');
+          }}
+        />
+      )}
 
-      {activeProject && (
+      {activeProject && isAdmin && (
         <CreateTaskModal
           open={showCreateTask}
           project={activeProject}
@@ -513,6 +593,7 @@ export default function App() {
         <TaskDetailPanel
           taskKey={selectedTaskKey}
           project={activeProject}
+          isAdmin={isAdmin}
           onClose={() => setSelectedTaskKey(null)}
           onSelectTask={(key) => setSelectedTaskKey(key)}
           onTaskChanged={() => {
@@ -520,6 +601,12 @@ export default function App() {
           }}
         />
       )}
+
+      <ChangePasswordModal
+        open={showChangePassword}
+        username={currentUsername}
+        onClose={() => setShowChangePassword(false)}
+      />
     </div>
   );
 }
