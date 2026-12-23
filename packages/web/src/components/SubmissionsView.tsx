@@ -35,7 +35,7 @@ import {
   SUBMISSION_STATUS_META,
 } from '../utils';
 import { SubmissionCategoryBadge, SubmissionStatusBadge } from './Badges';
-import { FormattedText } from './FormattedText';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { ImageLightbox } from './ImageLightbox';
 
 interface SubmissionsViewProps {
@@ -703,14 +703,13 @@ export function SubmissionsView({
 
               {/* Description */}
               <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-2 min-w-0">
-                <h3 className="text-xs font-semibold text-slate-300 uppercase tracking-wider">
-                  详细描述
-                </h3>
-                {selectedSubmission.description ? (
-                  <FormattedText text={selectedSubmission.description} />
-                ) : (
-                  <p className="text-xs text-slate-500">暂无详细描述</p>
-                )}
+                <MarkdownRenderer
+                  content={selectedSubmission.description}
+                  title="详细描述"
+                  showToggle
+                  resetKey={selectedSubmission.id}
+                  emptyText="暂无详细描述"
+                />
               </section>
 
               {/* Attachments */}
