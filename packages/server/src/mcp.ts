@@ -19,9 +19,13 @@ import {
   CreateTestRunSchema,
   HeartbeatTestExecutionSchema,
   ImportTestSuiteSchema,
+  LinkTestExecutionTaskSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
+  RerunTestRunSchema,
   TestArtifactKindSchema,
+  TestBuildArtifactOverrideSchema,
+  TestRerunModeSchema,
   TestRunStatusSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
@@ -87,7 +91,7 @@ export function createMcpServer(
     'get_project_snapshot',
     {
       description:
-        'Return compact orchestrator snapshot: capacity, active/stale runs, dispatchable/pending_audit/awaiting_device_test/blocked/draft queues, counts, pending_submissions_count, and context_index.',
+        'Return compact orchestrator snapshot: capacity, active/stale runs, dispatchable/pending_audit/awaiting_device_test/blocked/draft queues, counts, pending_submissions_count, context_index, plus Test Hub active_test_runs, blocked_test_runs, and unlinked_failed_executions.',
       inputSchema: {
         project_id: z.string().min(1),
         capabilities: z.array(z.string()).optional(),
@@ -135,7 +139,8 @@ export function createMcpServer(
   server.registerTool(
     'create_task',
     {
-      description: 'Create a new task in a project with atomic key sequence allocation (admin/orchestrator only).',
+      description:
+        'Create a new task in a project with atomic key sequence allocation (admin/orchestrator only). Passing source_test_execution_id (or source_test_run_id + source_test_case_key) automatically links the new task key back to test_executions.linked_task_keys and rejects duplicate active fix tickets with 409 DUPLICATE_TEST_FIX_TASK unless allow_duplicate_test_ticket=true.',
       inputSchema: {
         project_id: z.string().min(1),
         title: z.string().min(1).max(200),
@@ -152,6 +157,10 @@ export function createMcpServer(
         max_retries: z.number().int().min(0).max(10).optional(),
         source_submission_id: z.string().trim().min(1).max(80).optional(),
         reporter_name: z.string().trim().min(1).max(120).optional(),
+        source_test_run_id: z.string().trim().min(1).max(120).optional(),
+        source_test_execution_id: z.string().trim().min(1).max(120).optional(),
+        source_test_case_key: z.string().trim().min(1).max(80).optional(),
+        allow_duplicate_test_ticket: z.boolean().optional(),
       },
     },
     async ({ project_id, ...taskInput }) =>
@@ -520,6 +529,67 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
           ),
         };
       }),
+  );
+
+  // APM-7 Test Hub闭环 MCP tools (3)
+  server.registerTool(
+    'link_test_execution_task',
+    {
+      description:
+        'Manually link an existing fix Ticket (by task_key) to a failed test execution with bidirectional sync of linked_task_keys (supports multiple parallel failures sharing one root-cause fix ticket). Admin/orchestrator only.',
+      inputSchema: {
+        execution_id: z.string().min(1),
+        ...LinkTestExecutionTaskSchema.shape,
+      },
+    },
+    async ({ execution_id, ...input }) =>
+      runTool(() => testHub.linkTestExecutionTask(execution_id, input, actor)),
+  );
+
+  server.registerTool(
+    'rerun_test_run',
+    {
+      description:
+        'Start Round N+1 rerun from an existing Test Run (parent_run_id accepts run UUID or TR-<PREFIX>-<SEQ>): inherits suite_id and root_run_id, auto-increments round, defaults rerun_mode="full", supports rerun_mode="from_failed" (inherits upstream passed/warning stages read-only from a blocked parent), and accepts new build artifact metadata. Admin/orchestrator only.',
+      inputSchema: {
+        project_id: z.string().min(1).optional(),
+        parent_run_id: z.string().min(1),
+        rerun_mode: TestRerunModeSchema.optional(),
+        round: z.number().int().min(1).max(10000).optional(),
+        note: z.string().max(5000).optional(),
+        artifact: TestBuildArtifactOverrideSchema.optional(),
+        version: z.string().trim().min(1).max(80).optional(),
+        build_number: z.string().trim().max(80).optional(),
+        channel: z.string().trim().max(80).optional(),
+        installer_url: z.string().trim().max(2000).optional(),
+        sha256: z
+          .string()
+          .trim()
+          .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
+          .optional(),
+        commits: RerunTestRunSchema.shape.commits,
+      },
+    },
+    async ({ project_id, parent_run_id, ...input }) =>
+      runTool(() =>
+        testHub.rerunTestRun({ projectId: project_id, parentRunId: parent_run_id }, input, actor),
+      ),
+  );
+
+  server.registerTool(
+    'get_test_run_lineage',
+    {
+      description:
+        'Query version or root_run_id test lineage chaining R1 failures, real-time linked fix Ticket statuses (key, title, status, human_verification), R2/RN rerun outcomes, warnings_summary, and release_qualified release gate status. Admin/orchestrator only (workers 403).',
+      inputSchema: {
+        project_id: z.string().min(1),
+        root_run_id: z.string().trim().min(1).max(120).optional(),
+        version: z.string().trim().min(1).max(80).optional(),
+        suite_id: z.string().trim().min(1).max(120).optional(),
+      },
+    },
+    async ({ project_id, ...query }) =>
+      runTool(() => testHub.getTestRunLineage(project_id, query, actor)),
   );
 }
 

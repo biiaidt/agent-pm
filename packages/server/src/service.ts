@@ -37,6 +37,7 @@ import {
   type ContextIndexItemDTO,
   type EventDTO,
   type HumanVerification,
+  type LinkedTestExecutionSummaryDTO,
   type ProjectDTO,
   type ProjectSnapshot,
   type Role,
@@ -54,6 +55,7 @@ import {
   type TaskDetailResponse,
   type TaskStatus,
   type TaskType,
+  type TestExecutionStatus,
   type UserDTO,
   type UserRole,
 } from '@agent-pm/shared';
@@ -80,6 +82,7 @@ import {
   type Db,
 } from './db.js';
 import { HttpError } from './errors.js';
+import { buildTestHubProjectSnapshot } from './test-hub.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
 export const MAX_SUBMISSION_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -200,6 +203,18 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     row.source_submission_id === null || row.source_submission_id === undefined
       ? null
       : String(row.source_submission_id);
+  const sourceTestRunId =
+    row.source_test_run_id === null || row.source_test_run_id === undefined
+      ? null
+      : String(row.source_test_run_id);
+  const sourceTestExecutionId =
+    row.source_test_execution_id === null || row.source_test_execution_id === undefined
+      ? null
+      : String(row.source_test_execution_id);
+  const sourceTestCaseKey =
+    row.source_test_case_key === null || row.source_test_case_key === undefined
+      ? null
+      : String(row.source_test_case_key);
   const reporterUserId =
     row.reporter_user_id === null || row.reporter_user_id === undefined
       ? createdByUserId
@@ -235,6 +250,9 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     created_by_name: createdByName,
     created_by_deleted: Boolean(createdByUserId && deletedUserIds?.has(createdByUserId)),
     source_submission_id: sourceSubmissionId,
+    source_test_run_id: sourceTestRunId,
+    source_test_execution_id: sourceTestExecutionId,
+    source_test_case_key: sourceTestCaseKey,
     reporter_user_id: reporterUserId,
     reporter_name: reporterName,
     reporter_deleted: Boolean(reporterUserId && deletedUserIds?.has(reporterUserId)),
@@ -1021,6 +1039,7 @@ export class AgentPmService {
       )
       .get(projectId) as { cnt: number } | undefined;
     const pendingSubmissionsCount = pendingSubRow ? Number(pendingSubRow.cnt) : 0;
+    const testHubSnapshot = buildTestHubProjectSnapshot(this.db, projectId, nowMs);
 
     return {
       generated_at: now,
@@ -1042,6 +1061,7 @@ export class AgentPmService {
       counts,
       pending_submissions_count: pendingSubmissionsCount,
       context_index: contextIndex,
+      ...testHubSnapshot,
     };
   }
 
@@ -1176,11 +1196,46 @@ export class AgentPmService {
     ]);
     const task = toTaskDTO(row, deletedUserIds);
 
+    const linkedExecRows = this.db
+      .prepare(
+        `SELECT e.id, e.run_id, e.stage_key, e.case_key, e.title, e.status, e.summary, e.error_detail,
+                r.test_task_id, r.round
+         FROM test_executions e
+         JOIN test_runs r ON r.id = e.run_id
+         WHERE e.project_id = ?
+           AND (
+             e.id = ?
+             OR EXISTS (
+               SELECT 1 FROM json_each(e.linked_task_keys_json)
+               WHERE UPPER(CAST(value AS TEXT)) = UPPER(?)
+             )
+           )
+         ORDER BY r.seq DESC, e.stage_order ASC, e.case_order ASC`,
+      )
+      .all(
+        baseTask.project_id,
+        baseTask.source_test_execution_id ?? '',
+        baseTask.key,
+      ) as Row[];
+    const linkedTestExecutions: LinkedTestExecutionSummaryDTO[] = linkedExecRows.map((er) => ({
+      execution_id: String(er.id),
+      test_run_id: String(er.run_id),
+      test_task_id: String(er.test_task_id),
+      round: Number(er.round),
+      stage_key: String(er.stage_key),
+      case_key: String(er.case_key),
+      title: String(er.title),
+      status: String(er.status) as TestExecutionStatus,
+      summary: er.summary === null ? null : String(er.summary),
+      error_detail: er.error_detail === null ? null : String(er.error_detail),
+    }));
+
     return {
       task,
       blockers_resolved: blockersResolved,
       blocking_tasks: blockingTasks,
       related_tasks: relatedTasks,
+      linked_test_executions: linkedTestExecutions,
       runs,
       events: eventRows.map((e) => toEventDTO(e, deletedUserIds)),
     };
@@ -1234,6 +1289,157 @@ export class AgentPmService {
         reporterName = data.reporter_name;
       }
 
+      // APM-7 AC-2: Resolve and validate source_test_* linkage + duplicate prevention
+      let sourceTestRunId: string | null = null;
+      let sourceTestExecutionId: string | null = null;
+      let sourceTestCaseKey: string | null = data.source_test_case_key ?? null;
+      let targetExecRow: Row | null = null;
+      let targetRunRow: Row | null = null;
+
+      if (data.source_test_execution_id) {
+        const execRow = this.db
+          .prepare('SELECT * FROM test_executions WHERE id = ?')
+          .get(data.source_test_execution_id) as Row | undefined;
+        if (!execRow) {
+          throw new HttpError(
+            404,
+            'TEST_EXECUTION_NOT_FOUND',
+            `Source test execution "${data.source_test_execution_id}" not found`,
+          );
+        }
+        const execProjectId = String(execRow.project_id);
+        assertProjectAccess(actor, execProjectId);
+        if (execProjectId !== projectId) {
+          throw new HttpError(
+            400,
+            'TEST_EXECUTION_PROJECT_MISMATCH',
+            `Source test execution "${data.source_test_execution_id}" belongs to project "${execProjectId}", not "${projectId}"`,
+          );
+        }
+        const runRow = this.db
+          .prepare('SELECT * FROM test_runs WHERE id = ?')
+          .get(String(execRow.run_id)) as Row | undefined;
+        if (!runRow) {
+          throw new HttpError(
+            404,
+            'TEST_RUN_NOT_FOUND',
+            `Source test run "${String(execRow.run_id)}" not found`,
+          );
+        }
+        if (
+          data.source_test_run_id &&
+          data.source_test_run_id !== String(runRow.id) &&
+          data.source_test_run_id.toUpperCase() !== String(runRow.test_task_id).toUpperCase()
+        ) {
+          throw new HttpError(
+            400,
+            'SOURCE_TEST_MISMATCH',
+            `source_test_execution_id "${data.source_test_execution_id}" does not belong to source_test_run_id "${data.source_test_run_id}"`,
+          );
+        }
+        if (
+          data.source_test_case_key &&
+          data.source_test_case_key !== String(execRow.case_key)
+        ) {
+          throw new HttpError(
+            400,
+            'SOURCE_TEST_MISMATCH',
+            `source_test_case_key "${data.source_test_case_key}" does not match execution case_key "${String(execRow.case_key)}"`,
+          );
+        }
+        targetExecRow = execRow;
+        targetRunRow = runRow;
+      } else if (data.source_test_run_id) {
+        const runRow = this.db
+          .prepare(
+            'SELECT * FROM test_runs WHERE id = ? OR UPPER(test_task_id) = UPPER(?)',
+          )
+          .get(data.source_test_run_id, data.source_test_run_id) as Row | undefined;
+        if (!runRow) {
+          throw new HttpError(
+            404,
+            'TEST_RUN_NOT_FOUND',
+            `Source test run "${data.source_test_run_id}" not found`,
+          );
+        }
+        const runProjectId = String(runRow.project_id);
+        assertProjectAccess(actor, runProjectId);
+        if (runProjectId !== projectId) {
+          throw new HttpError(
+            400,
+            'TEST_RUN_PROJECT_MISMATCH',
+            `Source test run "${data.source_test_run_id}" belongs to project "${runProjectId}", not "${projectId}"`,
+          );
+        }
+        targetRunRow = runRow;
+        sourceTestRunId = String(runRow.id);
+        if (data.source_test_case_key) {
+          const execRow = this.db
+            .prepare('SELECT * FROM test_executions WHERE run_id = ? AND case_key = ?')
+            .get(String(runRow.id), data.source_test_case_key) as Row | undefined;
+          if (!execRow) {
+            throw new HttpError(
+              404,
+              'TEST_EXECUTION_NOT_FOUND',
+              `Case "${data.source_test_case_key}" not found in test run "${String(runRow.test_task_id)}"`,
+            );
+          }
+          targetExecRow = execRow;
+        }
+      }
+
+      if (targetExecRow && targetRunRow) {
+        if (String(targetExecRow.status) !== 'failed') {
+          throw new HttpError(
+            409,
+            'EXECUTION_NOT_FAILED',
+            `Source test execution "${String(targetExecRow.id)}" is in status "${String(targetExecRow.status)}" (must be "failed")`,
+          );
+        }
+        sourceTestRunId = String(targetRunRow.id);
+        sourceTestExecutionId = String(targetExecRow.id);
+        sourceTestCaseKey = String(targetExecRow.case_key);
+
+        if (!data.allow_duplicate_test_ticket) {
+          const linkedKeys = parseJson<string[]>(targetExecRow.linked_task_keys_json, []);
+          const byExecRows = this.db
+            .prepare(
+              "SELECT key, status FROM tasks WHERE project_id = ? AND source_test_execution_id = ? AND status != 'canceled'",
+            )
+            .all(projectId, sourceTestExecutionId) as Array<{ key: string; status: string }>;
+          let linkedActiveRows: Array<{ key: string; status: string }> = [];
+          if (linkedKeys.length > 0) {
+            const ph = linkedKeys.map(() => '?').join(',');
+            linkedActiveRows = this.db
+              .prepare(
+                `SELECT key, status FROM tasks WHERE project_id = ? AND status != 'canceled' AND UPPER(key) IN (${ph})`,
+              )
+              .all(projectId, ...linkedKeys.map((k) => k.toUpperCase())) as Array<{
+              key: string;
+              status: string;
+            }>;
+          }
+          const activeKeys = Array.from(
+            new Set([
+              ...byExecRows.map((r) => String(r.key)),
+              ...linkedActiveRows.map((r) => String(r.key)),
+            ]),
+          );
+          if (activeKeys.length > 0) {
+            throw new HttpError(
+              409,
+              'DUPLICATE_TEST_FIX_TASK',
+              `Failed test execution "${sourceTestExecutionId}" (${sourceTestCaseKey}) is already linked to active fix task(s): ${activeKeys.join(', ')}`,
+              {
+                execution_id: sourceTestExecutionId,
+                case_key: sourceTestCaseKey,
+                existing_task_keys: activeKeys,
+              },
+            );
+          }
+        }
+      }
+
       this.db
         .prepare('UPDATE projects SET next_task_seq = ?, updated_at = ? WHERE id = ?')
         .run(seq + 1, now, projectId);
@@ -1244,8 +1450,9 @@ export class AgentPmService {
             (id, key, project_id, seq, title, description, type, priority, status, auto_dispatch,
              human_verification, acceptance_criteria_json, required_capabilities_json, target_repos_json,
              blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name,
-             source_submission_id, reporter_user_id, reporter_name, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             source_submission_id, source_test_run_id, source_test_execution_id, source_test_case_key,
+             reporter_user_id, reporter_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           createdId,
@@ -1267,6 +1474,9 @@ export class AgentPmService {
           actor.user_id,
           actor.display_name ?? actor.name,
           sourceSubmissionId,
+          sourceTestRunId,
+          sourceTestExecutionId,
+          sourceTestCaseKey,
           reporterUserId,
           reporterName,
           now,
@@ -1287,10 +1497,45 @@ export class AgentPmService {
           status: data.status,
           priority: data.priority,
           ...(sourceSubmissionId ? { source_submission_id: sourceSubmissionId } : {}),
+          ...(sourceTestRunId ? { source_test_run_id: sourceTestRunId } : {}),
+          ...(sourceTestExecutionId ? { source_test_execution_id: sourceTestExecutionId } : {}),
+          ...(sourceTestCaseKey ? { source_test_case_key: sourceTestCaseKey } : {}),
           ...(reporterName ? { reporter_name: reporterName } : {}),
         },
         created_at: now,
       });
+
+      if (targetExecRow && targetRunRow && sourceTestExecutionId) {
+        const existingKeys = parseJson<string[]>(targetExecRow.linked_task_keys_json, []);
+        const nextLinkedKeys = existingKeys.some((k) => k.toUpperCase() === key.toUpperCase())
+          ? existingKeys
+          : [...existingKeys, key];
+        this.db
+          .prepare(
+            'UPDATE test_executions SET linked_task_keys_json = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(JSON.stringify(nextLinkedKeys), now, sourceTestExecutionId);
+
+        recordEvent(this.db, {
+          project_id: projectId,
+          task_id: createdId,
+          task_key: key,
+          actor_role: actor.role,
+          actor_name: actor.name,
+          actor_user_id: actor.user_id,
+          event_type: 'test_execution_task_linked',
+          payload: {
+            test_run_id: sourceTestRunId,
+            test_task_id: String(targetRunRow.test_task_id),
+            execution_id: sourceTestExecutionId,
+            stage_key: String(targetExecRow.stage_key),
+            case_key: sourceTestCaseKey,
+            linked_task_keys: nextLinkedKeys,
+            via: 'create_task',
+          },
+          created_at: now,
+        });
+      }
     });
 
     const createdRow = this.requireTaskRow(createdId);

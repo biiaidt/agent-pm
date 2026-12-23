@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { HumanVerification, TaskStatus, TaskType } from './schemas.js';
 
 // =====================================================================
 // Test Hub (APM-6): suites / stages / cases templates, frozen test runs,
@@ -183,6 +184,15 @@ export type ImportTestSuitesInput = z.infer<typeof ImportTestSuitesSchema>;
 
 // --- Test runs & executions ---
 
+const TestCommitItemSchema = z.union([
+  z.string().trim().min(1).max(200),
+  z.object({
+    repo: z.string().trim().max(120).optional(),
+    sha: z.string().trim().min(1).max(80),
+    message: z.string().max(500).optional(),
+  }),
+]);
+
 export const TestBuildArtifactSchema = z.object({
   version: z.string().trim().min(1).max(80),
   build_number: z.string().trim().max(80).optional(),
@@ -193,21 +203,23 @@ export const TestBuildArtifactSchema = z.object({
     .trim()
     .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
     .optional(),
-  commits: z
-    .array(
-      z.union([
-        z.string().trim().min(1).max(200),
-        z.object({
-          repo: z.string().trim().max(120).optional(),
-          sha: z.string().trim().min(1).max(80),
-          message: z.string().max(500).optional(),
-        }),
-      ]),
-    )
-    .max(200)
-    .default([]),
+  commits: z.array(TestCommitItemSchema).max(200).default([]),
 });
 export type TestBuildArtifact = z.infer<typeof TestBuildArtifactSchema>;
+
+export const TestBuildArtifactOverrideSchema = z.object({
+  version: z.string().trim().min(1).max(80).optional(),
+  build_number: z.string().trim().max(80).optional(),
+  channel: z.string().trim().max(80).optional(),
+  installer_url: z.string().trim().max(2000).optional(),
+  sha256: z
+    .string()
+    .trim()
+    .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
+    .optional(),
+  commits: z.array(TestCommitItemSchema).max(200).optional(),
+});
+export type TestBuildArtifactOverride = z.infer<typeof TestBuildArtifactOverrideSchema>;
 
 export const CreateTestRunSchema = z.object({
   suite_id: z.string().trim().min(1).max(120),
@@ -250,6 +262,50 @@ export const RecoverStaleTestExecutionSchema = z.object({
   reason: z.string().trim().min(1).max(1000),
 });
 export type RecoverStaleTestExecutionInput = z.infer<typeof RecoverStaleTestExecutionSchema>;
+
+// --- APM-7: failure ticket linking, multi-round rerun & version lineage ---
+
+export const LinkTestExecutionTaskSchema = z.object({
+  task_key: z.string().trim().min(1).max(80),
+  note: z.string().max(2000).optional(),
+});
+export type LinkTestExecutionTaskInput = z.infer<typeof LinkTestExecutionTaskSchema>;
+
+export const RerunTestRunSchema = z.object({
+  parent_run_id: z.string().trim().min(1).max(120).optional(),
+  rerun_mode: TestRerunModeSchema.default('full'),
+  round: z.number().int().min(1).max(10000).optional(),
+  note: z.string().max(5000).optional(),
+  artifact: TestBuildArtifactOverrideSchema.optional(),
+  version: z.string().trim().min(1).max(80).optional(),
+  build_number: z.string().trim().max(80).optional(),
+  channel: z.string().trim().max(80).optional(),
+  installer_url: z.string().trim().max(2000).optional(),
+  sha256: z
+    .string()
+    .trim()
+    .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
+    .optional(),
+  commits: z.array(TestCommitItemSchema).max(200).optional(),
+});
+export type RerunTestRunInput = z.infer<typeof RerunTestRunSchema>;
+
+export const TestRunLineageQuerySchema = z
+  .object({
+    root_run_id: z.string().trim().min(1).max(120).optional(),
+    version: z.string().trim().min(1).max(80).optional(),
+    suite_id: z.string().trim().min(1).max(120).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (!data.root_run_id && !data.version) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['root_run_id'],
+        message: 'At least one of "root_run_id" or "version" is required',
+      });
+    }
+  });
+export type TestRunLineageQueryInput = z.infer<typeof TestRunLineageQuerySchema>;
 
 // --- DTOs ---
 
@@ -303,6 +359,16 @@ export interface TestSuiteDTO {
   stages?: TestStageDTO[];
 }
 
+export interface TestWarningSummaryItem {
+  execution_id: string;
+  stage_key: string;
+  stage_name?: string;
+  case_key: string;
+  title: string;
+  summary: string | null;
+  inherited: boolean;
+}
+
 export interface TestRunDTO {
   id: string;
   test_task_id: string;
@@ -312,10 +378,14 @@ export interface TestRunDTO {
   suite_name: string;
   seq: number;
   round: number;
+  root_run_id: string;
+  root_test_task_id: string;
   parent_run_id: string | null;
   parent_test_task_id: string | null;
   rerun_mode: TestRerunMode;
   status: TestRunStatus;
+  release_qualified: boolean;
+  warnings_summary: TestWarningSummaryItem[];
   artifact: TestBuildArtifact;
   note: string | null;
   blocked_reason: string | null;
@@ -384,6 +454,7 @@ export interface TestExecutionDTO {
   error_detail: string | null;
   metrics: Record<string, unknown> | null;
   artifact_ids: string[];
+  linked_task_keys: string[];
   skip_reason: string | null;
   is_stale?: boolean;
   lease_remaining_seconds?: number | null;
@@ -418,6 +489,8 @@ export interface TestStageProgress {
 export interface TestRunStatusResponse {
   generated_at: string;
   run: TestRunDTO;
+  release_qualified: boolean;
+  warnings_summary: TestWarningSummaryItem[];
   progress: {
     total: number;
     finished: number;
@@ -426,14 +499,7 @@ export interface TestRunStatusResponse {
   };
   current_stage_key: string | null;
   stages: TestStageProgress[];
-  warnings: Array<{
-    execution_id: string;
-    stage_key: string;
-    case_key: string;
-    title: string;
-    summary: string | null;
-    inherited: boolean;
-  }>;
+  warnings: TestWarningSummaryItem[];
   failures: Array<{
     execution_id: string;
     stage_key: string;
@@ -441,6 +507,8 @@ export interface TestRunStatusResponse {
     title: string;
     summary: string | null;
     error_detail: string | null;
+    artifact_urls: string[];
+    linked_task_keys: string[];
   }>;
   pending_block: {
     stage_key: string;
@@ -463,4 +531,163 @@ export interface ClaimTestCaseResponse {
   artifact?: TestBuildArtifact;
   waiting_on?: Array<{ case_key: string; status: TestExecutionStatus; reason: string }>;
   blocked?: TestRunBlockedDetail | null;
+}
+
+// --- APM-7: Snapshot & Lineage DTOs ---
+
+export interface ActiveTestRunSnapshotDTO {
+  test_run_id: string;
+  test_task_id: string;
+  root_run_id: string;
+  suite_id: string;
+  suite_key: string;
+  suite_name: string;
+  status: TestRunStatus;
+  round: number;
+  rerun_mode: TestRerunMode;
+  version: string;
+  build_number: string | null;
+  channel: string | null;
+  current_stage: string | null;
+  current_stage_name: string | null;
+  progress: {
+    total: number;
+    finished: number;
+    percent: number;
+    counts: Record<TestExecutionStatus, number> & { inherited: number };
+  };
+  stale_executions_count: number;
+  pending_block: boolean;
+  started_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BlockedTestRunSnapshotDTO {
+  test_run_id: string;
+  test_task_id: string;
+  root_run_id: string;
+  parent_run_id: string | null;
+  suite_id: string;
+  suite_key: string;
+  suite_name: string;
+  round: number;
+  rerun_mode: TestRerunMode;
+  version: string;
+  build_number: string | null;
+  channel: string | null;
+  blocked_stage_key: string | null;
+  blocked_stage_name: string | null;
+  mode: TestStageMode | null;
+  failure_policy: TestFailurePolicy | null;
+  blocked_reason: string | null;
+  failed_count: number;
+  unlinked_failed_count: number;
+  failed_case_keys: string[];
+  linked_task_keys: string[];
+  child_test_task_ids: string[];
+  blocked_at: string | null;
+}
+
+export interface UnlinkedFailedExecutionSnapshotDTO {
+  test_run_id: string;
+  test_task_id: string;
+  root_run_id: string;
+  round: number;
+  run_status: TestRunStatus;
+  suite_id: string;
+  suite_key: string;
+  execution_id: string;
+  case_key: string;
+  case_title: string;
+  stage_key: string;
+  stage_name: string;
+  summary: string | null;
+  error_detail: string | null;
+  artifact_ids: string[];
+  artifact_urls: string[];
+  version: string;
+  build_number: string | null;
+  channel: string | null;
+  commits: TestBuildArtifact['commits'];
+  finished_at: string | null;
+}
+
+export interface LineageLinkedTaskDTO {
+  id: string;
+  key: string;
+  title: string;
+  type: TaskType;
+  priority: number;
+  status: TaskStatus;
+  human_verification: HumanVerification;
+  active_run_id: string | null;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface TestRunLineageFailedExecutionDTO {
+  execution_id: string;
+  stage_key: string;
+  stage_name: string;
+  case_key: string;
+  case_title: string;
+  summary: string | null;
+  error_detail: string | null;
+  artifact_urls: string[];
+  linked_task_keys: string[];
+  linked_tasks: LineageLinkedTaskDTO[];
+}
+
+export interface TestRunLineageRoundDTO {
+  round: number;
+  run: TestRunDTO;
+  progress: {
+    total: number;
+    finished: number;
+    percent: number;
+    counts: Record<TestExecutionStatus, number> & { inherited: number };
+  };
+  failed_count: number;
+  warning_count: number;
+  release_qualified: boolean;
+  failed_executions: TestRunLineageFailedExecutionDTO[];
+  warnings_summary: TestWarningSummaryItem[];
+}
+
+export interface TestRunLineageChainDTO {
+  root_run_id: string;
+  root_test_task_id: string;
+  suite_id: string;
+  suite_key: string;
+  suite_name: string;
+  total_rounds: number;
+  latest_round: number;
+  latest_test_task_id: string;
+  latest_status: TestRunStatus;
+  latest_artifact: TestBuildArtifact;
+  release_qualified: boolean;
+  warnings_summary: TestWarningSummaryItem[];
+  linked_tasks: LineageLinkedTaskDTO[];
+  all_linked_tasks_resolved: boolean;
+  unlinked_failed_count: number;
+  rounds: TestRunLineageRoundDTO[];
+}
+
+export interface TestRunLineageResponse {
+  generated_at: string;
+  project_id: string;
+  query: {
+    root_run_id?: string;
+    version?: string;
+    suite_id?: string;
+  };
+  root_run_id: string | null;
+  root_test_task_id: string | null;
+  latest_status: TestRunStatus | null;
+  release_qualified: boolean;
+  warnings_summary: TestWarningSummaryItem[];
+  linked_tasks: LineageLinkedTaskDTO[];
+  rounds: TestRunLineageRoundDTO[];
+  lineages: TestRunLineageChainDTO[];
 }

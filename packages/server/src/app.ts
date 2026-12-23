@@ -875,6 +875,28 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   // Runs
+  app.get('/api/projects/:id/test-runs/lineage', requireAuth, (c) => {
+    return c.json(
+      testHub.getTestRunLineage(
+        requireParam(c, 'id'),
+        {
+          root_run_id: c.req.query('root_run_id') || undefined,
+          version: c.req.query('version') || undefined,
+          suite_id: c.req.query('suite_id') || undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/test-runs/rerun', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.rerunTestRun({ projectId: requireParam(c, 'id') }, body, c.get('actor')),
+      201,
+    );
+  });
+
   app.get('/api/projects/:id/test-runs', requireAuth, (c) => {
     const limitRaw = c.req.query('limit');
     return c.json({
@@ -901,6 +923,22 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.get('/api/test-runs/:testTaskId/status', requireAuth, (c) => {
     return c.json(testHub.getTestRunStatus(requireParam(c, 'testTaskId'), c.get('actor')));
+  });
+
+  app.get('/api/test-runs/:testTaskId/lineage', requireAuth, (c) => {
+    return c.json(testHub.getTestRunLineageByRun(requireParam(c, 'testTaskId'), c.get('actor')));
+  });
+
+  app.post('/api/test-runs/:testTaskId/rerun', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      testHub.rerunTestRun({ parentRunId: requireParam(c, 'testTaskId') }, body, c.get('actor')),
+      201,
+    );
   });
 
   app.post('/api/test-runs/:testTaskId/claim', requireAuth, async (c) => {
@@ -940,6 +978,13 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         body,
         c.get('actor'),
       ),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/link-task', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.linkTestExecutionTask(requireParam(c, 'executionId'), body, c.get('actor')),
     );
   });
 

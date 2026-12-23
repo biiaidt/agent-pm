@@ -9,14 +9,24 @@ import {
   CreateTestSuiteSchema,
   HeartbeatTestExecutionSchema,
   ImportTestSuitesSchema,
+  LinkTestExecutionTaskSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
+  RerunTestRunSchema,
+  TestBuildArtifactSchema,
+  TestRunLineageQuerySchema,
   UpdateTestCaseSchema,
   UpdateTestStageSchema,
   UpdateTestSuiteSchema,
+  type ActiveTestRunSnapshotDTO,
   type ActorRole,
+  type BlockedTestRunSnapshotDTO,
   type ClaimTestCaseResponse,
+  type HumanVerification,
   type ImportTestSuiteInput,
+  type LineageLinkedTaskDTO,
+  type TaskStatus,
+  type TaskType,
   type TestArtifactDTO,
   type TestArtifactKind,
   type TestBuildArtifact,
@@ -29,6 +39,10 @@ import {
   type TestRerunMode,
   type TestRunBlockedDetail,
   type TestRunDTO,
+  type TestRunLineageChainDTO,
+  type TestRunLineageFailedExecutionDTO,
+  type TestRunLineageResponse,
+  type TestRunLineageRoundDTO,
   type TestRunStatus,
   type TestRunStatusResponse,
   type TestStageDTO,
@@ -36,6 +50,8 @@ import {
   type TestStageProgress,
   type TestStageStatus,
   type TestSuiteDTO,
+  type TestWarningSummaryItem,
+  type UnlinkedFailedExecutionSnapshotDTO,
 } from '@agent-pm/shared';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
@@ -223,23 +239,37 @@ function toCaseDTO(row: Row): TestCaseDTO {
   };
 }
 
-function toTestRunDTO(row: Row): TestRunDTO {
+function toTestRunDTO(row: Row, warningsOverride?: TestWarningSummaryItem[]): TestRunDTO {
+  const id = String(row.id);
+  const testTaskId = String(row.test_task_id);
+  const status = String(row.status) as TestRunStatus;
+  const qualifiedStatus = status === 'passed' || status === 'passed_with_warnings';
+  const storedWarnings = parseJson<TestWarningSummaryItem[]>(row.warnings_summary_json, []);
   return {
-    id: String(row.id),
-    test_task_id: String(row.test_task_id),
+    id,
+    test_task_id: testTaskId,
     project_id: String(row.project_id),
     suite_id: String(row.suite_id),
     suite_key: String(row.suite_key),
     suite_name: String(row.suite_name),
     seq: Number(row.seq),
     round: Number(row.round),
+    root_run_id:
+      row.root_run_id === null || row.root_run_id === undefined ? id : String(row.root_run_id),
+    root_test_task_id:
+      row.root_test_task_id === null || row.root_test_task_id === undefined
+        ? testTaskId
+        : String(row.root_test_task_id),
     parent_run_id: row.parent_run_id === null ? null : String(row.parent_run_id),
     parent_test_task_id:
       row.parent_test_task_id === null || row.parent_test_task_id === undefined
         ? null
         : String(row.parent_test_task_id),
     rerun_mode: String(row.rerun_mode) as TestRerunMode,
-    status: String(row.status) as TestRunStatus,
+    status,
+    release_qualified: qualifiedStatus && intToBool(row.release_qualified),
+    warnings_summary:
+      warningsOverride && warningsOverride.length > 0 ? warningsOverride : storedWarnings,
     artifact: parseJson<TestBuildArtifact>(row.artifact_json, { version: '', commits: [] }),
     note: row.note === null ? null : String(row.note),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
@@ -299,6 +329,7 @@ function toExecutionDTO(row: Row, testTaskId: string, nowMs: number): TestExecut
     error_detail: row.error_detail === null ? null : String(row.error_detail),
     metrics: parseJson<Record<string, unknown> | null>(row.metrics_json, null),
     artifact_ids: parseJson<string[]>(row.artifact_ids_json, []),
+    linked_task_keys: parseJson<string[]>(row.linked_task_keys_json, []),
     skip_reason: row.skip_reason === null ? null : String(row.skip_reason),
     is_stale: running && lease !== null && leaseMs < nowMs,
     lease_remaining_seconds:
@@ -476,8 +507,10 @@ export class TestHubService {
   private findRunRow(idOrTestTaskId: string): Row | undefined {
     return this.db
       .prepare(
-        `SELECT r.*, p.test_task_id AS parent_test_task_id
-         FROM test_runs r LEFT JOIN test_runs p ON p.id = r.parent_run_id
+        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+         FROM test_runs r
+         LEFT JOIN test_runs p ON p.id = r.parent_run_id
+         LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
          WHERE r.id = ? OR UPPER(r.test_task_id) = UPPER(?)`,
       )
       .get(idOrTestTaskId, idOrTestTaskId) as Row | undefined;
@@ -1226,13 +1259,19 @@ export class TestHubService {
         dropped_dependencies: graph.dropped,
       };
 
+      const rootRunId = parent
+        ? parent.root_run_id
+          ? String(parent.root_run_id)
+          : String(parent.id)
+        : runId;
+
       this.db
         .prepare(
           `INSERT INTO test_runs
-            (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, parent_run_id, rerun_mode, status,
-             artifact_json, snapshot_json, note, blocked_reason, blocked_detail_json, created_by_role, created_by_name,
-             created_by_user_id, created_at, updated_at, started_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
+            (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, root_run_id, parent_run_id, rerun_mode,
+             status, release_qualified, warnings_summary_json, artifact_json, snapshot_json, note, blocked_reason,
+             blocked_detail_json, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
         )
         .run(
           runId,
@@ -1243,6 +1282,7 @@ export class TestHubService {
           String(suite.name),
           seq,
           round,
+          rootRunId,
           parent ? String(parent.id) : null,
           rerunMode,
           JSON.stringify(data.artifact),
@@ -1370,6 +1410,7 @@ export class TestHubService {
         payload: {
           test_task_id: testTaskId,
           run_id: runId,
+          root_run_id: rootRunId,
           suite_key: String(suite.suite_key),
           round,
           rerun_mode: rerunMode,
@@ -1408,12 +1449,473 @@ export class TestHubService {
     const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
     const rows = this.db
       .prepare(
-        `SELECT r.*, p.test_task_id AS parent_test_task_id
-         FROM test_runs r LEFT JOIN test_runs p ON p.id = r.parent_run_id
+        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+         FROM test_runs r
+         LEFT JOIN test_runs p ON p.id = r.parent_run_id
+         LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
          WHERE ${where.join(' AND ')} ORDER BY r.seq DESC LIMIT ${limit}`,
       )
       .all(...params) as Row[];
-    return rows.map(toTestRunDTO);
+    return rows.map((r) => toTestRunDTO(r));
+  }
+
+  /**
+   * APM-7 AC-3: Shortcut multi-round rerun inheriting suite_id and root_run_id,
+   * auto-incrementing round (parent.round + 1), defaulting rerun_mode="full"
+   * and supporting rerun_mode="from_failed" plus new build artifact metadata.
+   */
+  rerunTestRun(
+    target: { parentRunId?: string; projectId?: string },
+    input: unknown,
+    actor: AuthActor,
+  ): TestRunStatusResponse {
+    assertRole(actor, RUN_CREATE_ROLES, 'Only admin or orchestrator can rerun test runs');
+    const data = parseOrThrow(RerunTestRunSchema, input);
+    assertNoSecrets(data, 'test rerun');
+
+    const parentRef = target.parentRunId ?? data.parent_run_id;
+    if (!parentRef) {
+      throw new HttpError(
+        400,
+        'PARENT_RUN_REQUIRED',
+        '"parent_run_id" is required to start a rerun',
+      );
+    }
+
+    const parent = this.requireRunRow(parentRef);
+    const parentProjectId = String(parent.project_id);
+    assertProjectAccess(actor, parentProjectId);
+    if (target.projectId && target.projectId !== parentProjectId) {
+      throw new HttpError(403, 'PROJECT_SCOPE_DENIED', 'parent_run_id belongs to another project');
+    }
+    if (
+      target.parentRunId &&
+      data.parent_run_id &&
+      data.parent_run_id !== String(parent.id) &&
+      data.parent_run_id.toUpperCase() !== String(parent.test_task_id).toUpperCase()
+    ) {
+      throw new HttpError(
+        400,
+        'PARENT_RUN_MISMATCH',
+        'Body parent_run_id does not match route testTaskId',
+      );
+    }
+
+    const parentArtifact = parseJson<TestBuildArtifact>(parent.artifact_json, {
+      version: '',
+      commits: [],
+    });
+    const ov = data.artifact;
+    const hasOverride =
+      ov !== undefined ||
+      data.version !== undefined ||
+      data.build_number !== undefined ||
+      data.channel !== undefined ||
+      data.installer_url !== undefined ||
+      data.sha256 !== undefined ||
+      data.commits !== undefined;
+
+    const rawArtifact = hasOverride
+      ? {
+          version: ov?.version ?? data.version ?? parentArtifact.version,
+          build_number:
+            ov?.build_number ??
+            data.build_number ??
+            (ov === undefined ? parentArtifact.build_number : undefined),
+          channel: ov?.channel ?? data.channel ?? parentArtifact.channel,
+          installer_url:
+            ov?.installer_url ??
+            data.installer_url ??
+            (ov === undefined ? parentArtifact.installer_url : undefined),
+          sha256:
+            ov?.sha256 ?? data.sha256 ?? (ov === undefined ? parentArtifact.sha256 : undefined),
+          commits:
+            ov?.commits ?? data.commits ?? (ov === undefined ? parentArtifact.commits : []),
+        }
+      : parentArtifact;
+    const mergedArtifact = parseOrThrow(TestBuildArtifactSchema, rawArtifact);
+
+    return this.createTestRun(
+      parentProjectId,
+      {
+        suite_id: String(parent.suite_id),
+        parent_run_id: String(parent.id),
+        round: data.round ?? Number(parent.round) + 1,
+        rerun_mode: data.rerun_mode ?? 'full',
+        artifact: mergedArtifact,
+        note: data.note,
+      },
+      actor,
+    );
+  }
+
+  /**
+   * APM-7 AC-2: Manually link an existing fix Ticket to a failed execution
+   * (supports multiple parallel failures sharing a single root-cause fix ticket).
+   */
+  linkTestExecutionTask(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): {
+    execution: TestExecutionDTO;
+    task_key: string;
+    linked_task_keys: string[];
+    already_linked: boolean;
+  } {
+    assertRole(
+      actor,
+      RUN_CREATE_ROLES,
+      'Only admin or orchestrator can link fix tasks to test executions',
+    );
+    const data = parseOrThrow(LinkTestExecutionTaskSchema, input);
+    assertNoSecrets(data, 'link test execution task');
+
+    const initialExec = this.requireExecutionRow(executionId);
+    const projectId = String(initialExec.project_id);
+    assertProjectAccess(actor, projectId);
+
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const execRow = this.requireExecutionRow(executionId);
+      const taskRow = (this.db
+        .prepare('SELECT * FROM tasks WHERE UPPER(key) = UPPER(?)')
+        .get(data.task_key) ??
+        this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(data.task_key)) as
+        | Row
+        | undefined;
+      if (!taskRow) {
+        throw new HttpError(404, 'TASK_NOT_FOUND', `Task "${data.task_key}" not found`);
+      }
+      const taskProjectId = String(taskRow.project_id);
+      assertProjectAccess(actor, taskProjectId);
+      if (taskProjectId !== projectId) {
+        throw new HttpError(
+          400,
+          'TASK_PROJECT_MISMATCH',
+          `Task "${String(taskRow.key)}" belongs to project "${taskProjectId}", not "${projectId}"`,
+        );
+      }
+      if (String(execRow.status) !== 'failed') {
+        throw new HttpError(
+          409,
+          'EXECUTION_NOT_FAILED',
+          `Cannot link fix task to execution in status "${String(execRow.status)}" (must be "failed")`,
+        );
+      }
+      if (String(taskRow.status) === 'canceled') {
+        throw new HttpError(
+          409,
+          'TASK_CANCELED',
+          `Cannot link canceled task "${String(taskRow.key)}" to failed execution`,
+        );
+      }
+
+      const canonicalKey = String(taskRow.key);
+      const existingKeys = parseJson<string[]>(execRow.linked_task_keys_json, []);
+      const alreadyLinked = existingKeys.some(
+        (k) => k.toUpperCase() === canonicalKey.toUpperCase(),
+      );
+      const nextKeys = alreadyLinked ? existingKeys : [...existingKeys, canonicalKey];
+      const runRow = this.requireRunRow(String(execRow.run_id));
+
+      if (!alreadyLinked) {
+        this.db
+          .prepare(
+            'UPDATE test_executions SET linked_task_keys_json = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(JSON.stringify(nextKeys), now, executionId);
+      }
+
+      if (
+        taskRow.source_test_execution_id === null ||
+        taskRow.source_test_execution_id === undefined
+      ) {
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET source_test_run_id = COALESCE(source_test_run_id, ?),
+                 source_test_execution_id = ?,
+                 source_test_case_key = COALESCE(source_test_case_key, ?),
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            String(runRow.id),
+            executionId,
+            String(execRow.case_key),
+            now,
+            String(taskRow.id),
+          );
+      }
+
+      if (!alreadyLinked) {
+        recordEvent(this.db, {
+          project_id: projectId,
+          task_id: String(taskRow.id),
+          task_key: canonicalKey,
+          ...this.actorEvent(actor),
+          event_type: 'test_execution_task_linked',
+          payload: {
+            test_run_id: String(runRow.id),
+            test_task_id: String(runRow.test_task_id),
+            execution_id: executionId,
+            stage_key: String(execRow.stage_key),
+            case_key: String(execRow.case_key),
+            linked_task_keys: nextKeys,
+            via: 'manual_link',
+            note: data.note ?? null,
+          },
+          created_at: now,
+        });
+      }
+
+      return {
+        execution: toExecutionDTO(
+          this.requireExecutionRow(executionId),
+          String(runRow.test_task_id),
+          Date.parse(now),
+        ),
+        task_key: canonicalKey,
+        linked_task_keys: nextKeys,
+        already_linked: alreadyLinked,
+      };
+    });
+  }
+
+  /**
+   * APM-7 AC-4: Query version / root_run_id test lineage chaining R1 failures,
+   * real-time linked fix ticket statuses, R2/RN reruns, warnings_summary, and
+   * release_qualified status.
+   */
+  getTestRunLineage(
+    projectId: string,
+    queryInput: unknown,
+    actor: AuthActor,
+  ): TestRunLineageResponse {
+    assertRole(actor, RUN_LIST_ROLES, 'Worker role cannot query test run lineage');
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    const query = parseOrThrow(TestRunLineageQuerySchema, queryInput);
+
+    let rootIds: string[] = [];
+    if (query.root_run_id) {
+      const target = this.findRunRow(query.root_run_id);
+      if (!target) {
+        throw new HttpError(
+          404,
+          'TEST_RUN_NOT_FOUND',
+          `Test run "${query.root_run_id}" not found`,
+        );
+      }
+      const targetProjectId = String(target.project_id);
+      if (targetProjectId !== projectId) {
+        if (!hasProjectAccess(actor, targetProjectId)) {
+          throw new HttpError(
+            403,
+            'PROJECT_SCOPE_DENIED',
+            `Actor is not authorized to access project "${targetProjectId}"`,
+          );
+        }
+        throw new HttpError(
+          400,
+          'TEST_RUN_PROJECT_MISMATCH',
+          `Test run "${query.root_run_id}" belongs to project "${targetProjectId}", not "${projectId}"`,
+        );
+      }
+      const resolvedRoot = target.root_run_id ? String(target.root_run_id) : String(target.id);
+      rootIds = [resolvedRoot];
+    } else if (query.version) {
+      const where: string[] = ["r.project_id = ?", "json_extract(r.artifact_json, '$.version') = ?"];
+      const params: string[] = [projectId, query.version];
+      if (query.suite_id) {
+        where.push('(r.suite_id = ? OR r.suite_key = ?)');
+        params.push(query.suite_id, query.suite_id);
+      }
+      const matched = this.db
+        .prepare(
+          `SELECT COALESCE(r.root_run_id, r.id) AS root_id, MIN(r.seq) AS first_seq
+           FROM test_runs r
+           WHERE ${where.join(' AND ')}
+           GROUP BY COALESCE(r.root_run_id, r.id)
+           ORDER BY first_seq ASC`,
+        )
+        .all(...params) as Array<{ root_id: string }>;
+      rootIds = matched.map((m) => String(m.root_id));
+    }
+
+    const nowMs = Date.now();
+    const taskRows = this.db
+      .prepare(
+        `SELECT id, key, title, type, priority, status, human_verification, active_run_id,
+                source_test_run_id, source_test_execution_id, updated_at, completed_at
+         FROM tasks WHERE project_id = ?`,
+      )
+      .all(projectId) as Row[];
+    const taskByKeyUpper = new Map<string, LineageLinkedTaskDTO>();
+    const tasksByExecId = new Map<string, string[]>();
+    for (const tr of taskRows) {
+      const dto: LineageLinkedTaskDTO = {
+        id: String(tr.id),
+        key: String(tr.key),
+        title: String(tr.title),
+        type: String(tr.type) as TaskType,
+        priority: Number(tr.priority),
+        status: String(tr.status) as TaskStatus,
+        human_verification: String(tr.human_verification) as HumanVerification,
+        active_run_id: tr.active_run_id === null ? null : String(tr.active_run_id),
+        updated_at: String(tr.updated_at),
+        completed_at: tr.completed_at === null ? null : String(tr.completed_at),
+      };
+      taskByKeyUpper.set(dto.key.toUpperCase(), dto);
+      if (tr.source_test_execution_id) {
+        const eid = String(tr.source_test_execution_id);
+        const list = tasksByExecId.get(eid) ?? [];
+        list.push(dto.key);
+        tasksByExecId.set(eid, list);
+      }
+    }
+
+    const lineages: TestRunLineageChainDTO[] = [];
+    for (const rootId of rootIds) {
+      const runRows = this.db
+        .prepare(
+          `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+           FROM test_runs r
+           LEFT JOIN test_runs p ON p.id = r.parent_run_id
+           LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+           WHERE r.project_id = ? AND (r.root_run_id = ? OR r.id = ?)
+           ORDER BY r.round ASC, r.seq ASC`,
+        )
+        .all(projectId, rootId, rootId) as Row[];
+      if (runRows.length === 0) continue;
+      if (query.suite_id) {
+        const first = runRows[0];
+        if (String(first.suite_id) !== query.suite_id && String(first.suite_key) !== query.suite_id) {
+          continue;
+        }
+      }
+
+      const chainTaskMap = new Map<string, LineageLinkedTaskDTO>();
+      let unlinkedFailedCount = 0;
+
+      const rounds: TestRunLineageRoundDTO[] = runRows.map((rr) => {
+        const st = this.buildStatus(rr);
+        const artByExec = new Map<string, string[]>();
+        for (const a of st.artifacts) {
+          if (a.execution_id) {
+            const arr = artByExec.get(a.execution_id) ?? [];
+            arr.push(a.download_url);
+            artByExec.set(a.execution_id, arr);
+          }
+        }
+        const failedExecutions: TestRunLineageFailedExecutionDTO[] = [];
+        for (const stage of st.stages) {
+          for (const e of stage.executions) {
+            if (e.status !== 'failed') continue;
+            const mergedKeys = Array.from(
+              new Set([...e.linked_task_keys, ...(tasksByExecId.get(e.id) ?? [])]),
+            );
+            const linkedTasks = mergedKeys
+              .map((k) => taskByKeyUpper.get(k.toUpperCase()))
+              .filter((x): x is LineageLinkedTaskDTO => Boolean(x));
+            for (const lt of linkedTasks) {
+              chainTaskMap.set(lt.key.toUpperCase(), lt);
+            }
+            if (mergedKeys.length === 0) {
+              unlinkedFailedCount += 1;
+            }
+            const urls = Array.from(
+              new Set([
+                ...e.artifact_ids.map((id) => `/api/test-artifacts/${id}`),
+                ...(artByExec.get(e.id) ?? []),
+              ]),
+            );
+            failedExecutions.push({
+              execution_id: e.id,
+              stage_key: e.stage_key,
+              stage_name: stage.name,
+              case_key: e.case_key,
+              case_title: e.title,
+              summary: e.summary,
+              error_detail: e.error_detail,
+              artifact_urls: urls,
+              linked_task_keys: mergedKeys,
+              linked_tasks: linkedTasks,
+            });
+          }
+        }
+
+        return {
+          round: st.run.round,
+          run: st.run,
+          progress: st.progress,
+          failed_count: st.progress.counts.failed,
+          warning_count: st.warnings_summary.length,
+          release_qualified: st.release_qualified,
+          failed_executions: failedExecutions,
+          warnings_summary: st.warnings_summary,
+        };
+      });
+
+      const firstRun = rounds[0].run;
+      const latestRoundNode = rounds[rounds.length - 1];
+      const chainLinkedTasks = Array.from(chainTaskMap.values());
+
+      lineages.push({
+        root_run_id: firstRun.root_run_id,
+        root_test_task_id: firstRun.root_test_task_id,
+        suite_id: firstRun.suite_id,
+        suite_key: firstRun.suite_key,
+        suite_name: firstRun.suite_name,
+        total_rounds: rounds.length,
+        latest_round: latestRoundNode.round,
+        latest_test_task_id: latestRoundNode.run.test_task_id,
+        latest_status: latestRoundNode.run.status,
+        latest_artifact: latestRoundNode.run.artifact,
+        release_qualified: latestRoundNode.release_qualified,
+        warnings_summary: latestRoundNode.warnings_summary,
+        linked_tasks: chainLinkedTasks,
+        all_linked_tasks_resolved: chainLinkedTasks.every((t) => t.status === 'done'),
+        unlinked_failed_count: unlinkedFailedCount,
+        rounds,
+      });
+    }
+
+    const primary = lineages.length > 0 ? lineages[lineages.length - 1] : null;
+    const allTasksMap = new Map<string, LineageLinkedTaskDTO>();
+    for (const l of lineages) {
+      for (const t of l.linked_tasks) {
+        allTasksMap.set(t.key.toUpperCase(), t);
+      }
+    }
+
+    return {
+      generated_at: new Date(nowMs).toISOString(),
+      project_id: projectId,
+      query: {
+        ...(query.root_run_id ? { root_run_id: query.root_run_id } : {}),
+        ...(query.version ? { version: query.version } : {}),
+        ...(query.suite_id ? { suite_id: query.suite_id } : {}),
+      },
+      root_run_id: primary?.root_run_id ?? null,
+      root_test_task_id: primary?.root_test_task_id ?? null,
+      latest_status: primary?.latest_status ?? null,
+      release_qualified: lineages.length > 0 && lineages.every((l) => l.release_qualified),
+      warnings_summary: lineages.flatMap((l) => l.warnings_summary),
+      linked_tasks: Array.from(allTasksMap.values()),
+      rounds: primary?.rounds ?? [],
+      lineages,
+    };
+  }
+
+  getTestRunLineageByRun(testTaskIdOrId: string, actor: AuthActor): TestRunLineageResponse {
+    assertRole(actor, RUN_LIST_ROLES, 'Worker role cannot query test run lineage');
+    const run = this.requireRunRow(testTaskIdOrId);
+    const projectId = String(run.project_id);
+    assertProjectAccess(actor, projectId);
+    const rootId = run.root_run_id ? String(run.root_run_id) : String(run.id);
+    return this.getTestRunLineage(projectId, { root_run_id: rootId }, actor);
   }
 
   getTestRunStatus(testTaskId: string, actor: AuthActor): TestRunStatusResponse {
@@ -1425,17 +1927,30 @@ export class TestHubService {
 
   private buildStatus(runRow: Row): TestRunStatusResponse {
     const nowMs = Date.now();
-    const run = toTestRunDTO(runRow);
-    const bundles = this.loadStageBundles(run.id);
+    const baseRun = toTestRunDTO(runRow);
+    const bundles = this.loadStageBundles(baseRun.id);
+    const artifacts = (this.db
+      .prepare('SELECT * FROM test_artifacts WHERE run_id = ? ORDER BY created_at ASC')
+      .all(baseRun.id) as Row[]).map(toTestArtifactDTO);
+    const artifactUrlsByExecId = new Map<string, string[]>();
+    for (const art of artifacts) {
+      if (art.execution_id) {
+        const list = artifactUrlsByExecId.get(art.execution_id) ?? [];
+        list.push(art.download_url);
+        artifactUrlsByExecId.set(art.execution_id, list);
+      }
+    }
+
     const totals: Record<TestExecutionStatus, number> & { inherited: number } = { ...emptyCounts(), inherited: 0 };
-    const warnings: TestRunStatusResponse['warnings'] = [];
+    const warnings: TestWarningSummaryItem[] = [];
     const failures: TestRunStatusResponse['failures'] = [];
     const stale: TestExecutionDTO[] = [];
     let currentStageKey: string | null = null;
     let pendingBlock: TestRunStatusResponse['pending_block'] = null;
 
     const stages: TestStageProgress[] = bundles.map((b) => {
-      const execs = b.execs.map((e) => toExecutionDTO(e, run.test_task_id, nowMs));
+      const stageName = String(b.stage.name);
+      const execs = b.execs.map((e) => toExecutionDTO(e, baseRun.test_task_id, nowMs));
       const counts: TestStageProgress['counts'] = { ...emptyCounts(), total: execs.length, inherited: 0 };
       for (const e of execs) {
         counts[e.status] += 1;
@@ -1448,6 +1963,7 @@ export class TestHubService {
           warnings.push({
             execution_id: e.id,
             stage_key: e.stage_key,
+            stage_name: stageName,
             case_key: e.case_key,
             title: e.title,
             summary: e.summary,
@@ -1455,6 +1971,12 @@ export class TestHubService {
           });
         }
         if (e.status === 'failed') {
+          const urls = Array.from(
+            new Set([
+              ...e.artifact_ids.map((id) => `/api/test-artifacts/${id}`),
+              ...(artifactUrlsByExecId.get(e.id) ?? []),
+            ]),
+          );
           failures.push({
             execution_id: e.id,
             stage_key: e.stage_key,
@@ -1462,6 +1984,8 @@ export class TestHubService {
             title: e.title,
             summary: e.summary,
             error_detail: e.error_detail,
+            artifact_urls: urls,
+            linked_task_keys: e.linked_task_keys,
           });
         }
         if (e.is_stale) stale.push(e);
@@ -1469,7 +1993,7 @@ export class TestHubService {
       const nonTerminal = counts.pending + counts.running;
       let status: TestStageStatus;
       if (counts.failed > 0) {
-        status = nonTerminal > 0 && run.status !== 'blocked' ? 'converging_to_block' : 'failed';
+        status = nonTerminal > 0 && baseRun.status !== 'blocked' ? 'converging_to_block' : 'failed';
       } else if (counts.skipped === counts.total) {
         status = 'skipped';
       } else if (nonTerminal === 0) {
@@ -1482,7 +2006,7 @@ export class TestHubService {
       if (currentStageKey === null && (nonTerminal > 0 || counts.failed > 0)) currentStageKey = b.stage_key;
       if (
         pendingBlock === null &&
-        run.status !== 'blocked' &&
+        baseRun.status !== 'blocked' &&
         counts.failed > 0 &&
         nonTerminal > 0 &&
         b.failure_policy === 'finish_stage_then_block'
@@ -1496,7 +2020,7 @@ export class TestHubService {
       }
       return {
         stage_key: b.stage_key,
-        name: String(b.stage.name),
+        name: stageName,
         stage_order: b.stage_order,
         mode: b.mode,
         failure_policy: b.failure_policy,
@@ -1507,14 +2031,14 @@ export class TestHubService {
       };
     });
 
+    const run = toTestRunDTO(runRow, warnings);
     const total = stages.reduce((n, s) => n + s.counts.total, 0);
     const finished = totals.passed + totals.warning + totals.failed + totals.skipped;
-    const artifacts = (this.db
-      .prepare('SELECT * FROM test_artifacts WHERE run_id = ? ORDER BY created_at ASC')
-      .all(run.id) as Row[]).map(toTestArtifactDTO);
     return {
       generated_at: new Date(nowMs).toISOString(),
       run,
+      release_qualified: run.release_qualified,
+      warnings_summary: run.warnings_summary,
       progress: {
         total,
         finished,
@@ -1561,22 +2085,49 @@ export class TestHubService {
       if (nonTerminal.length > 0) return;
     }
 
-    const anyWarning = bundles.some((b) => b.execs.some((e) => String(e.status) === 'warning'));
-    const finalStatus: TestRunStatus = anyWarning ? 'passed_with_warnings' : 'passed';
+    const allExecs = bundles.flatMap((b) => b.execs);
+    if (allExecs.length === 0 || !allExecs.every((e) => isSuccessExec(String(e.status)))) {
+      return;
+    }
+
+    const warningsSummary: TestWarningSummaryItem[] = [];
+    for (const b of bundles) {
+      const stageName = String(b.stage.name);
+      for (const e of b.execs) {
+        if (String(e.status) === 'warning') {
+          warningsSummary.push({
+            execution_id: String(e.id),
+            stage_key: b.stage_key,
+            stage_name: stageName,
+            case_key: String(e.case_key),
+            title: String(e.title),
+            summary: e.summary === null ? null : String(e.summary),
+            inherited: intToBool(e.inherited),
+          });
+        }
+      }
+    }
+
+    const finalStatus: TestRunStatus =
+      warningsSummary.length > 0 ? 'passed_with_warnings' : 'passed';
     this.db
       .prepare(
-        `UPDATE test_runs SET status = ?, completed_at = ?, started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`,
+        `UPDATE test_runs
+         SET status = ?, release_qualified = 1, warnings_summary_json = ?,
+             completed_at = ?, started_at = COALESCE(started_at, ?), updated_at = ?
+         WHERE id = ?`,
       )
-      .run(finalStatus, now, now, now, runId);
-    const warningCount = bundles.reduce(
-      (n, b) => n + b.execs.filter((e) => String(e.status) === 'warning').length,
-      0,
-    );
+      .run(finalStatus, JSON.stringify(warningsSummary), now, now, now, runId);
     recordEvent(this.db, {
       project_id: String(run.project_id),
       ...this.actorEvent(actor),
       event_type: 'test_run_completed',
-      payload: { test_task_id: String(run.test_task_id), status: finalStatus, warning_count: warningCount },
+      payload: {
+        test_task_id: String(run.test_task_id),
+        status: finalStatus,
+        release_qualified: true,
+        warning_count: warningsSummary.length,
+      },
       created_at: now,
     });
   }
@@ -1637,7 +2188,7 @@ export class TestHubService {
       .join(', ')}`;
     this.db
       .prepare(
-        `UPDATE test_runs SET status = 'blocked', blocked_reason = ?, blocked_detail_json = ?, completed_at = ?,
+        `UPDATE test_runs SET status = 'blocked', release_qualified = 0, blocked_reason = ?, blocked_detail_json = ?, completed_at = ?,
            started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?`,
       )
       .run(reason.slice(0, 2000), JSON.stringify(detail), now, now, now, String(run.id));
@@ -2271,4 +2822,275 @@ export class TestHubService {
     if (!fs.existsSync(abs)) throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
     return { meta, buffer: fs.readFileSync(abs) };
   }
+}
+
+/**
+ * APM-7 AC-1: Lightweight Test Hub situational awareness blocks embedded inside
+ * `get_project_snapshot` (`active_test_runs`, `blocked_test_runs`, and
+ * `unlinked_failed_executions`).
+ */
+export function buildTestHubProjectSnapshot(
+  db: Db,
+  projectId: string,
+  nowMs: number,
+): {
+  active_test_runs: ActiveTestRunSnapshotDTO[];
+  blocked_test_runs: BlockedTestRunSnapshotDTO[];
+  unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
+} {
+  const runRows = db
+    .prepare('SELECT * FROM test_runs WHERE project_id = ? ORDER BY seq DESC')
+    .all(projectId) as Row[];
+  if (runRows.length === 0) {
+    return {
+      active_test_runs: [],
+      blocked_test_runs: [],
+      unlinked_failed_executions: [],
+    };
+  }
+
+  const childrenByParentId = new Map<string, string[]>();
+  const qualifiedRootIds = new Set<string>();
+  for (const r of runRows) {
+    const id = String(r.id);
+    const rootId = r.root_run_id ? String(r.root_run_id) : id;
+    const st = String(r.status);
+    if ((st === 'passed' || st === 'passed_with_warnings') && intToBool(r.release_qualified)) {
+      qualifiedRootIds.add(rootId);
+    }
+    if (r.parent_run_id) {
+      const pid = String(r.parent_run_id);
+      const list = childrenByParentId.get(pid) ?? [];
+      list.push(String(r.test_task_id));
+      childrenByParentId.set(pid, list);
+    }
+  }
+
+  const stageRows = db
+    .prepare(
+      'SELECT * FROM test_run_stages WHERE project_id = ? ORDER BY stage_order ASC, stage_key ASC',
+    )
+    .all(projectId) as Row[];
+  const stagesByRunId = new Map<string, Row[]>();
+  const stageNameByRunAndKey = new Map<string, string>();
+  for (const s of stageRows) {
+    const rid = String(s.run_id);
+    const list = stagesByRunId.get(rid) ?? [];
+    list.push(s);
+    stagesByRunId.set(rid, list);
+    stageNameByRunAndKey.set(`${rid}::${String(s.stage_key)}`, String(s.name));
+  }
+
+  const execRows = db
+    .prepare(
+      'SELECT * FROM test_executions WHERE project_id = ? ORDER BY stage_order ASC, case_order ASC, case_key ASC',
+    )
+    .all(projectId) as Row[];
+  const execsByRunId = new Map<string, Row[]>();
+  for (const e of execRows) {
+    const rid = String(e.run_id);
+    const list = execsByRunId.get(rid) ?? [];
+    list.push(e);
+    execsByRunId.set(rid, list);
+  }
+
+  const artifactRows = db
+    .prepare('SELECT id, execution_id FROM test_artifacts WHERE project_id = ? ORDER BY created_at ASC')
+    .all(projectId) as Row[];
+  const artIdsByExecId = new Map<string, string[]>();
+  for (const a of artifactRows) {
+    if (a.execution_id) {
+      const eid = String(a.execution_id);
+      const list = artIdsByExecId.get(eid) ?? [];
+      list.push(String(a.id));
+      artIdsByExecId.set(eid, list);
+    }
+  }
+
+  const taskRows = db
+    .prepare(
+      'SELECT key, source_test_execution_id FROM tasks WHERE project_id = ? AND source_test_execution_id IS NOT NULL',
+    )
+    .all(projectId) as Row[];
+  const taskKeysByExecId = new Map<string, string[]>();
+  for (const t of taskRows) {
+    const eid = String(t.source_test_execution_id);
+    const list = taskKeysByExecId.get(eid) ?? [];
+    list.push(String(t.key));
+    taskKeysByExecId.set(eid, list);
+  }
+
+  const activeTestRuns: ActiveTestRunSnapshotDTO[] = [];
+  const blockedTestRuns: BlockedTestRunSnapshotDTO[] = [];
+  const unlinkedFailedExecutions: UnlinkedFailedExecutionSnapshotDTO[] = [];
+
+  for (const r of runRows) {
+    const runId = String(r.id);
+    const testTaskId = String(r.test_task_id);
+    const rootRunId = r.root_run_id ? String(r.root_run_id) : runId;
+    const status = String(r.status) as TestRunStatus;
+    const artifact = parseJson<TestBuildArtifact>(r.artifact_json, { version: '', commits: [] });
+    const runExecs = execsByRunId.get(runId) ?? [];
+    const runStages = stagesByRunId.get(runId) ?? [];
+
+    if (status === 'queued' || status === 'running') {
+      const counts: Record<TestExecutionStatus, number> & { inherited: number } = {
+        ...emptyCounts(),
+        inherited: 0,
+      };
+      let staleCount = 0;
+      for (const e of runExecs) {
+        const es = String(e.status) as TestExecutionStatus;
+        counts[es] += 1;
+        if (intToBool(e.inherited)) counts.inherited += 1;
+        if (es === 'running' && e.lease_expires_at !== null && Date.parse(String(e.lease_expires_at)) < nowMs) {
+          staleCount += 1;
+        }
+      }
+      let currentStage: string | null = null;
+      let currentStageName: string | null = null;
+      let pendingBlock = false;
+      for (const st of runStages) {
+        const sk = String(st.stage_key);
+        const stExecs = runExecs.filter((e) => String(e.stage_key) === sk);
+        const nonTerm = stExecs.filter((e) => isNonTerminalExec(String(e.status))).length;
+        const failedCnt = stExecs.filter((e) => String(e.status) === 'failed').length;
+        if (currentStage === null && (nonTerm > 0 || failedCnt > 0)) {
+          currentStage = sk;
+          currentStageName = String(st.name);
+        }
+        if (
+          failedCnt > 0 &&
+          nonTerm > 0 &&
+          String(st.failure_policy) === 'finish_stage_then_block'
+        ) {
+          pendingBlock = true;
+        }
+      }
+      const total = runExecs.length;
+      const finished = counts.passed + counts.warning + counts.failed + counts.skipped;
+      activeTestRuns.push({
+        test_run_id: runId,
+        test_task_id: testTaskId,
+        root_run_id: rootRunId,
+        suite_id: String(r.suite_id),
+        suite_key: String(r.suite_key),
+        suite_name: String(r.suite_name),
+        status,
+        round: Number(r.round),
+        rerun_mode: String(r.rerun_mode) as TestRerunMode,
+        version: artifact.version,
+        build_number: artifact.build_number ?? null,
+        channel: artifact.channel ?? null,
+        current_stage: currentStage,
+        current_stage_name: currentStageName,
+        progress: {
+          total,
+          finished,
+          percent: total === 0 ? 100 : Math.round((finished / total) * 1000) / 10,
+          counts,
+        },
+        stale_executions_count: staleCount,
+        pending_block: pendingBlock,
+        started_at: r.started_at === null ? null : String(r.started_at),
+        created_at: String(r.created_at),
+        updated_at: String(r.updated_at),
+      });
+    }
+
+    const childTestTaskIds = childrenByParentId.get(runId) ?? [];
+    if (status === 'blocked' && childTestTaskIds.length === 0) {
+      const detail = parseJson<TestRunBlockedDetail | null>(r.blocked_detail_json, null);
+      const failedExecs = runExecs.filter((e) => String(e.status) === 'failed');
+      const runLinkedKeys = new Set<string>();
+      let unlinkedCnt = 0;
+      for (const fe of failedExecs) {
+        const eid = String(fe.id);
+        const keys = Array.from(
+          new Set([
+            ...parseJson<string[]>(fe.linked_task_keys_json, []),
+            ...(taskKeysByExecId.get(eid) ?? []),
+          ]),
+        );
+        if (keys.length === 0) unlinkedCnt += 1;
+        for (const k of keys) runLinkedKeys.add(k);
+      }
+      blockedTestRuns.push({
+        test_run_id: runId,
+        test_task_id: testTaskId,
+        root_run_id: rootRunId,
+        parent_run_id: r.parent_run_id === null ? null : String(r.parent_run_id),
+        suite_id: String(r.suite_id),
+        suite_key: String(r.suite_key),
+        suite_name: String(r.suite_name),
+        round: Number(r.round),
+        rerun_mode: String(r.rerun_mode) as TestRerunMode,
+        version: artifact.version,
+        build_number: artifact.build_number ?? null,
+        channel: artifact.channel ?? null,
+        blocked_stage_key: detail?.stage_key ?? null,
+        blocked_stage_name: detail?.stage_name ?? null,
+        mode: detail?.mode ?? null,
+        failure_policy: detail?.failure_policy ?? null,
+        blocked_reason: r.blocked_reason === null ? null : String(r.blocked_reason),
+        failed_count: failedExecs.length,
+        unlinked_failed_count: unlinkedCnt,
+        failed_case_keys: failedExecs.map((e) => String(e.case_key)),
+        linked_task_keys: Array.from(runLinkedKeys),
+        child_test_task_ids: childTestTaskIds,
+        blocked_at: detail?.blocked_at ?? (r.completed_at === null ? null : String(r.completed_at)),
+      });
+    }
+
+    if (!qualifiedRootIds.has(rootRunId)) {
+      for (const e of runExecs) {
+        if (String(e.status) !== 'failed') continue;
+        const eid = String(e.id);
+        const linkedKeys = Array.from(
+          new Set([
+            ...parseJson<string[]>(e.linked_task_keys_json, []),
+            ...(taskKeysByExecId.get(eid) ?? []),
+          ]),
+        );
+        if (linkedKeys.length > 0) continue;
+        const stageKey = String(e.stage_key);
+        const stageName = stageNameByRunAndKey.get(`${runId}::${stageKey}`) ?? stageKey;
+        const artIds = Array.from(
+          new Set([
+            ...parseJson<string[]>(e.artifact_ids_json, []),
+            ...(artIdsByExecId.get(eid) ?? []),
+          ]),
+        );
+        unlinkedFailedExecutions.push({
+          test_run_id: runId,
+          test_task_id: testTaskId,
+          root_run_id: rootRunId,
+          round: Number(r.round),
+          run_status: status,
+          suite_id: String(r.suite_id),
+          suite_key: String(r.suite_key),
+          execution_id: eid,
+          case_key: String(e.case_key),
+          case_title: String(e.title),
+          stage_key: stageKey,
+          stage_name: stageName,
+          summary: e.summary === null ? null : String(e.summary),
+          error_detail: e.error_detail === null ? null : String(e.error_detail),
+          artifact_ids: artIds,
+          artifact_urls: artIds.map((id) => `/api/test-artifacts/${id}`),
+          version: artifact.version,
+          build_number: artifact.build_number ?? null,
+          channel: artifact.channel ?? null,
+          commits: artifact.commits ?? [],
+          finished_at: e.finished_at === null ? null : String(e.finished_at),
+        });
+      }
+    }
+  }
+
+  return {
+    active_test_runs: activeTestRuns,
+    blocked_test_runs: blockedTestRuns,
+    unlinked_failed_executions: unlinkedFailedExecutions,
+  };
 }

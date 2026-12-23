@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import type {
+  ActiveTestRunSnapshotDTO,
+  BlockedTestRunSnapshotDTO,
+  TestExecutionStatus,
+  UnlinkedFailedExecutionSnapshotDTO,
+} from './test-hub.js';
 
 // --- Enums ---
 
@@ -184,6 +190,14 @@ export const CreateTaskSchema = z.object({
   max_retries: z.number().int().min(0).max(10).optional(),
   source_submission_id: z.string().trim().min(1).max(80).optional(),
   reporter_name: z.string().trim().min(1).max(120).optional(),
+  source_test_run_id: z.string().trim().min(1).max(120).optional(),
+  source_test_execution_id: z.string().trim().min(1).max(120).optional(),
+  source_test_case_key: z.string().trim().min(1).max(80).optional(),
+  /**
+   * When false (default), creating a task for a `source_test_execution_id` that already has a
+   * non-canceled linked fix ticket is rejected with 409 `DUPLICATE_TEST_FIX_TASK`.
+   */
+  allow_duplicate_test_ticket: z.boolean().default(false),
 });
 export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
 
@@ -549,6 +563,9 @@ export interface TaskDTO {
   created_by_name: string | null;
   created_by_deleted: boolean;
   source_submission_id: string | null;
+  source_test_run_id: string | null;
+  source_test_execution_id: string | null;
+  source_test_case_key: string | null;
   reporter_user_id: string | null;
   reporter_name: string | null;
   reporter_deleted: boolean;
@@ -721,6 +738,9 @@ export interface ProjectSnapshot {
   };
   pending_submissions_count: number;
   context_index: ContextIndexItemDTO[];
+  active_test_runs: ActiveTestRunSnapshotDTO[];
+  blocked_test_runs: BlockedTestRunSnapshotDTO[];
+  unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
 }
 
 export interface RunDetailBundle {
@@ -730,11 +750,25 @@ export interface RunDetailBundle {
   artifacts: ArtifactDTO[];
 }
 
+export interface LinkedTestExecutionSummaryDTO {
+  execution_id: string;
+  test_run_id: string;
+  test_task_id: string;
+  round: number;
+  stage_key: string;
+  case_key: string;
+  title: string;
+  status: TestExecutionStatus;
+  summary: string | null;
+  error_detail: string | null;
+}
+
 export interface TaskDetailResponse {
   task: TaskDTO;
   blockers_resolved: boolean;
   blocking_tasks: Array<{ key: string; title: string; status: TaskStatus }>;
   related_tasks: Array<{ key: string; title: string; status: TaskStatus; type: TaskType }>;
+  linked_test_executions: LinkedTestExecutionSummaryDTO[];
   runs: RunDetailBundle[];
   events: EventDTO[];
 }

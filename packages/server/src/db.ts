@@ -87,6 +87,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by_user_id TEXT,
   created_by_name TEXT,
   source_submission_id TEXT,
+  source_test_run_id TEXT,
+  source_test_execution_id TEXT,
+  source_test_case_key TEXT,
   reporter_user_id TEXT,
   reporter_name TEXT,
   created_at TEXT NOT NULL,
@@ -329,9 +332,12 @@ CREATE TABLE IF NOT EXISTS test_runs (
   suite_name TEXT NOT NULL,
   seq INTEGER NOT NULL,
   round INTEGER NOT NULL DEFAULT 1,
+  root_run_id TEXT,
   parent_run_id TEXT,
   rerun_mode TEXT NOT NULL DEFAULT 'full',
   status TEXT NOT NULL DEFAULT 'queued',
+  release_qualified INTEGER NOT NULL DEFAULT 0,
+  warnings_summary_json TEXT NOT NULL DEFAULT '[]',
   artifact_json TEXT NOT NULL DEFAULT '{}',
   snapshot_json TEXT NOT NULL DEFAULT '{}',
   note TEXT,
@@ -390,6 +396,7 @@ CREATE TABLE IF NOT EXISTS test_executions (
   error_detail TEXT,
   metrics_json TEXT,
   artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
   skip_reason TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -433,6 +440,46 @@ function ensureColumn(db: Db, table: string, column: string, columnSql: string):
   }
 }
 
+function backfillLegacyTestRuns(db: Db): void {
+  const missing = db
+    .prepare('SELECT id FROM test_runs WHERE root_run_id IS NULL LIMIT 1')
+    .get() as { id: string } | undefined;
+  if (!missing) return;
+
+  const allRuns = db
+    .prepare('SELECT id, parent_run_id, root_run_id, status FROM test_runs')
+    .all() as Array<{
+    id: string;
+    parent_run_id: string | null;
+    root_run_id: string | null;
+    status: string;
+  }>;
+  const byId = new Map(allRuns.map((r) => [String(r.id), r]));
+
+  const resolveRoot = (startId: string): string => {
+    let cur = startId;
+    const seen = new Set<string>([cur]);
+    while (true) {
+      const node = byId.get(cur);
+      if (!node) return cur;
+      if (node.root_run_id) return String(node.root_run_id);
+      if (!node.parent_run_id || seen.has(String(node.parent_run_id))) return cur;
+      cur = String(node.parent_run_id);
+      seen.add(cur);
+    }
+  };
+
+  const upd = db.prepare(
+    'UPDATE test_runs SET root_run_id = ?, release_qualified = ? WHERE id = ? AND root_run_id IS NULL',
+  );
+  for (const r of allRuns) {
+    if (r.root_run_id !== null) continue;
+    const rootId = resolveRoot(String(r.id));
+    const qualified = r.status === 'passed' || r.status === 'passed_with_warnings' ? 1 : 0;
+    upd.run(rootId, qualified, String(r.id));
+  }
+}
+
 function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'tasks', 'created_by_user_id', 'created_by_user_id TEXT');
   ensureColumn(db, 'tasks', 'created_by_name', 'created_by_name TEXT');
@@ -448,6 +495,35 @@ function runAdditiveMigrations(db: Db): void {
     'next_test_run_seq INTEGER NOT NULL DEFAULT 1',
   );
   db.exec(TEST_HUB_SCHEMA_SQL);
+  // APM-7 Test Hub failure-ticket loop & lineage (additive only)
+  ensureColumn(db, 'tasks', 'source_test_run_id', 'source_test_run_id TEXT');
+  ensureColumn(db, 'tasks', 'source_test_execution_id', 'source_test_execution_id TEXT');
+  ensureColumn(db, 'tasks', 'source_test_case_key', 'source_test_case_key TEXT');
+  ensureColumn(db, 'test_runs', 'root_run_id', 'root_run_id TEXT');
+  ensureColumn(
+    db,
+    'test_runs',
+    'release_qualified',
+    'release_qualified INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(
+    db,
+    'test_runs',
+    'warnings_summary_json',
+    "warnings_summary_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(
+    db,
+    'test_executions',
+    'linked_task_keys_json',
+    "linked_task_keys_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);
+    CREATE INDEX IF NOT EXISTS idx_tasks_source_test_run ON tasks(source_test_run_id);
+    CREATE INDEX IF NOT EXISTS idx_test_runs_root ON test_runs(project_id, root_run_id, round);
+  `);
+  backfillLegacyTestRuns(db);
 }
 
 export function openDatabase(dbPath: string): Db {
