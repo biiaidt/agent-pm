@@ -450,7 +450,7 @@ export function StageFormModal({
                       type="button"
                       data-testid={`stage-mode-${m}`}
                       onClick={() => handleModeChange(m)}
-                      className={`min-h-[44px] p-3 rounded-xl border text-left transition cursor-pointer ${
+                      className={`min-h-[44px] p-3 rounded-xl border text-left cursor-pointer ${
                         active
                           ? `${meta.bg} ${meta.border} ${meta.text}`
                           : 'bg-[#0b0e14] border-[#232c3d] text-slate-300 hover:bg-[#161c28]/60'
@@ -493,7 +493,7 @@ export function StageFormModal({
                         type="button"
                         data-testid={`stage-policy-${p}`}
                         onClick={() => setFailurePolicy(p)}
-                        className={`w-full min-h-[44px] p-3 rounded-xl border text-left transition cursor-pointer ${
+                        className={`w-full min-h-[44px] p-3 rounded-xl border text-left cursor-pointer ${
                           active
                             ? `${meta.bg} ${meta.border} ${meta.text}`
                             : 'bg-[#0b0e14] border-[#232c3d] text-slate-300 hover:bg-[#161c28]/60'
@@ -867,7 +867,7 @@ export function CaseFormModal({
                       type="button"
                       data-testid={`case-cap-${cap}`}
                       onClick={() => toggleItem(selectedCaps, setSelectedCaps, cap)}
-                      className={`min-h-[44px] md:min-h-0 px-2.5 py-1.5 md:py-1 rounded-lg text-xs font-mono border transition cursor-pointer ${
+                      className={`min-h-[44px] md:min-h-0 px-2.5 py-1.5 md:py-1 rounded-lg text-xs font-mono border cursor-pointer ${
                         active
                           ? 'bg-sky-500/20 border-sky-500/50 text-sky-200'
                           : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'

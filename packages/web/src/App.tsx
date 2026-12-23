@@ -407,7 +407,7 @@ export default function App() {
             type="button"
             data-testid="nav-test-hub-btn"
             onClick={() => handleNavClick('test_hub')}
-            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
               nav === 'test_hub'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
@@ -838,7 +838,7 @@ export default function App() {
               type="button"
               data-testid="mobile-nav-test-hub"
               onClick={() => handleNavClick('test_hub')}
-              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium transition cursor-pointer ${
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-medium cursor-pointer ${
                 nav === 'test_hub'
                   ? 'text-violet-300 bg-violet-500/12'
                   : 'text-slate-400 active:bg-[#161c28]'

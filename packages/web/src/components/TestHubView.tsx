@@ -392,20 +392,27 @@ export function TestHubView({
           <button
             type="button"
             data-testid="testhub-tab-runs"
+            aria-selected={sectionTab === 'runs'}
             onClick={() => {
               setSectionTab('runs');
               setSelectedRunTaskId(null);
               setBanner(null);
             }}
-            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
               sectionTab === 'runs'
-                ? 'bg-[#161c28] text-sky-300 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                ? 'bg-sky-500/15 text-sky-200 border border-sky-400/55'
+                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <FlaskConical className="w-3.5 h-3.5 shrink-0" />
             <span>发版测试大盘</span>
-            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-black/30 text-slate-300 tabular-nums">
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                sectionTab === 'runs'
+                  ? 'bg-sky-500/25 text-sky-100'
+                  : 'bg-black/30 text-slate-400'
+              }`}
+            >
               {runs.length}
             </span>
           </button>
@@ -413,19 +420,26 @@ export function TestHubView({
           <button
             type="button"
             data-testid="testhub-tab-suites"
+            aria-selected={sectionTab === 'suites'}
             onClick={() => {
               setSectionTab('suites');
               setBanner(null);
             }}
-            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
               sectionTab === 'suites'
-                ? 'bg-[#161c28] text-violet-300 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                ? 'bg-violet-500/20 text-violet-200 border border-violet-400/55'
+                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
             }`}
           >
             <Layers className="w-3.5 h-3.5 shrink-0" />
             <span>用例库与编排</span>
-            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-black/30 text-slate-300 tabular-nums">
+            <span
+              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                sectionTab === 'suites'
+                  ? 'bg-violet-500/30 text-violet-100'
+                  : 'bg-black/30 text-slate-400'
+              }`}
+            >
               {suites.length}
             </span>
           </button>
@@ -603,7 +617,7 @@ export function TestHubView({
                     key={tab.id}
                     type="button"
                     onClick={() => setRunStatusFilter(tab.id)}
-                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border cursor-pointer ${
                       runStatusFilter === tab.id
                         ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
                         : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
@@ -895,7 +909,7 @@ export function TestHubView({
                         type="button"
                         data-testid={`testhub-suite-item-${s.suite_key}`}
                         onClick={() => setSelectedSuiteId(s.id)}
-                        className={`w-full min-h-[52px] p-3 rounded-xl border text-left transition cursor-pointer space-y-1.5 ${
+                        className={`w-full min-h-[52px] p-3 rounded-xl border text-left cursor-pointer space-y-1.5 ${
                           active
                             ? 'bg-[#161c28] border-sky-400/60 ring-1 ring-sky-400/15'
                             : 'bg-[#0b0e14] border-[#232c3d] hover:border-slate-600'

@@ -439,7 +439,7 @@ export function RerunTestRunModal({
     >
       <div
         data-testid="rerun-test-run-modal"
-        className="w-full md:max-w-xl h-[100dvh] md:h-auto md:max-h-[92dvh] bg-[#11161f] md:border border-[#232c3d] md:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full md:max-w-2xl h-[100dvh] md:h-auto md:max-h-[92dvh] bg-[#11161f] md:border border-[#232c3d] md:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="px-4 md:px-5 py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
           <div className="min-w-0">
@@ -477,25 +477,31 @@ export function RerunTestRunModal({
                   data-testid="rerun-mode-full"
                   aria-pressed={rerunMode === 'full'}
                   onClick={() => setRerunMode('full')}
-                  className={`min-h-[44px] p-3 rounded-xl border text-left transition cursor-pointer ${
+                  className={`min-h-[44px] p-3 rounded-xl text-left cursor-pointer ${
                     rerunMode === 'full'
-                      ? 'bg-sky-500/15 border-sky-400 text-sky-200 ring-1 ring-sky-400/25'
-                      : 'bg-[#0b0e14] border-[#232c3d] text-slate-300 hover:bg-[#161c28]/60'
+                      ? 'bg-sky-500/15 border-2 border-sky-400 text-sky-100'
+                      : 'bg-[#0b0e14] border border-[#232c3d] text-slate-400 hover:bg-[#161c28]/60 hover:text-slate-200'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold">全量重跑 (full)</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold whitespace-nowrap">
+                      全量重跑 (full)
+                    </span>
                     <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+                      className={`text-[10px] px-1.5 py-0.5 rounded font-mono whitespace-nowrap shrink-0 ${
                         rerunMode === 'full'
-                          ? 'bg-sky-500/25 text-sky-200 font-semibold'
-                          : 'bg-[#161c28] text-slate-400'
+                          ? 'bg-sky-500/30 text-sky-100 border border-sky-400/50 font-semibold'
+                          : 'bg-[#161c28] text-slate-400 border border-[#232c3d]'
                       }`}
                     >
                       {rerunMode === 'full' ? '已选中 · 默认' : '默认推荐'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  <p
+                    className={`text-[11px] mt-1.5 leading-relaxed ${
+                      rerunMode === 'full' ? 'text-sky-100/80' : 'text-slate-500'
+                    }`}
+                  >
                     对新构建正式包从阶段 1 完整回归验证，防止修复引入前序回归问题。
                   </p>
                 </button>
@@ -508,27 +514,33 @@ export function RerunTestRunModal({
                   onClick={() => {
                     if (canResumeFromFailed) setRerunMode('from_failed');
                   }}
-                  className={`min-h-[44px] p-3 rounded-xl border text-left transition ${
+                  className={`min-h-[44px] p-3 rounded-xl text-left ${
                     !canResumeFromFailed
-                      ? 'bg-[#0b0e14]/50 border-[#232c3d] text-slate-500 opacity-60 cursor-not-allowed'
+                      ? 'bg-[#0b0e14]/50 border border-[#232c3d] text-slate-500 opacity-60 cursor-not-allowed'
                       : rerunMode === 'from_failed'
-                        ? 'bg-violet-500/20 border-violet-400 text-violet-100 ring-1 ring-violet-400/30 cursor-pointer'
-                        : 'bg-[#0b0e14] border-[#232c3d] text-slate-300 hover:bg-[#161c28]/60 cursor-pointer'
+                        ? 'bg-violet-500/20 border-2 border-violet-400 text-violet-100 cursor-pointer'
+                        : 'bg-[#0b0e14] border border-[#232c3d] text-slate-400 hover:bg-[#161c28]/60 hover:text-slate-200 cursor-pointer'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-semibold">从失败阻断阶段续跑</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold whitespace-nowrap">
+                      从失败阻断阶段续跑
+                    </span>
                     <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
+                      className={`text-[10px] px-1.5 py-0.5 rounded font-mono whitespace-nowrap shrink-0 ${
                         rerunMode === 'from_failed'
-                          ? 'bg-violet-500/30 text-violet-100 font-semibold'
-                          : 'text-violet-300'
+                          ? 'bg-violet-500/30 text-violet-100 border border-violet-400/50 font-semibold'
+                          : 'bg-[#161c28] text-slate-400 border border-[#232c3d]'
                       }`}
                     >
                       {rerunMode === 'from_failed' ? '已选中 · from_failed' : 'from_failed'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                  <p
+                    className={`text-[11px] mt-1.5 leading-relaxed ${
+                      rerunMode === 'from_failed' ? 'text-violet-100/85' : 'text-slate-500'
+                    }`}
+                  >
                     {canResumeFromFailed
                       ? '继承阻断阶段前已通过/告警的快照结果，直接从失败阻断阶段加速续跑。'
                       : '仅父运行处于失败阻断 (blocked) 状态时可启用断点续跑。'}
