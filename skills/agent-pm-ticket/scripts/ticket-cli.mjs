@@ -22,6 +22,15 @@ const VALID_REVIEW_STATUSES = new Set([
   'duplicate',
 ]);
 const VALID_SORTS = new Set(['asc', 'desc']);
+const VALID_RERUN_MODES = new Set(['full', 'from_failed']);
+const VALID_TEST_RUN_STATUSES = new Set([
+  'queued',
+  'running',
+  'blocked',
+  'passed',
+  'passed_with_warnings',
+]);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function printJson(data, code = 0) {
   process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
@@ -35,8 +44,17 @@ function fail(error, message, extra = {}, code = 1) {
 function parseArgs(argv) {
   const command = argv[0];
   const flags = {};
-  const multi = new Set(['ac', 'cap', 'repo', 'blocked-by', 'related-to', 'linked-task']);
+  const multi = new Set([
+    'ac',
+    'cap',
+    'repo',
+    'blocked-by',
+    'related-to',
+    'linked-task',
+    'commit',
+  ]);
   const boolFlags = new Set(['json-stdin', 'help', 'all-projects']);
+  const optionalBoolFlags = new Set(['prune', 'allow-duplicate-test-ticket']);
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -57,6 +75,12 @@ function parseArgs(argv) {
       key = arg.slice(2);
       if (boolFlags.has(key)) {
         value = true;
+      } else if (optionalBoolFlags.has(key)) {
+        if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+          value = 'true';
+        } else {
+          value = argv[++i];
+        }
       } else {
         if (i + 1 >= argv.length) {
           fail('MISSING_VALUE', `Flag --${key} requires a value`, {}, 2);
@@ -269,6 +293,9 @@ function summarizeTask(t) {
     blocked_by: t.blocked_by,
     blocked_reason: t.blocked_reason,
     source_submission_id: t.source_submission_id ?? null,
+    source_test_run_id: t.source_test_run_id ?? null,
+    source_test_execution_id: t.source_test_execution_id ?? null,
+    source_test_case_key: t.source_test_case_key ?? null,
     reporter_name: t.reporter_name ?? t.created_by_name ?? null,
     updated_at: t.updated_at,
   };
@@ -333,7 +360,10 @@ Usage:
   node ticket-cli.mjs create [--project ID] --title STR [--desc STR] [--type feature|improvement|bug|chore]
                              [--priority 0..3|P0..P3] [--status ready|draft|blocked] [--auto-dispatch true|false]
                              [--ac STR]... [--cap STR]... [--repo STR]... [--blocked-by KEY]... [--related-to KEY]...
-                             [--source-submission-id ID] [--reporter-name STR] [--json-stdin]
+                             [--source-submission-id ID] [--reporter-name STR]
+                             [--source-test-run-id ID_OR_TR_KEY] [--source-test-execution-id EXEC_UUID]
+                             [--source-test-case-key CASE_KEY] [--allow-duplicate-test-ticket [true|false]]
+                             [--json-stdin]
   node ticket-cli.mjs feedback --key TASK_KEY --action verified|reopen|file_bug
                                [--note STR] [--feedback STR] [--title STR] [--priority 0..3|P0..P3]
                                [--cap STR]... [--repo STR]...
@@ -345,6 +375,23 @@ Usage:
                                         --status pending_review|in_review|approved|rejected|already_resolved|duplicate
                                         [--note STR] [--linked-task KEY]... [--duplicate-of-task KEY]
                                         [--duplicate-of-submission ID] [--reviewer-name STR] [--json-stdin]
+  node ticket-cli.mjs test-suites [--project ID]
+  node ticket-cli.mjs test-suite-get --suite SUITE_ID_OR_KEY [--project ID]
+  node ticket-cli.mjs test-suite-import [--project ID] (--file JSON_FILE | --json-stdin) [--prune [true|false]]
+  node ticket-cli.mjs test-suite-export [--project ID] [--suite SUITE_ID_OR_KEY] [--out JSON_FILE]
+  node ticket-cli.mjs test-runs [--project ID] [--suite SUITE_ID_OR_KEY]
+                                [--status queued|running|blocked|passed|passed_with_warnings] [--limit 1..200]
+  node ticket-cli.mjs test-run-create [--project ID] --suite SUITE_ID_OR_KEY --version VER
+                                      [--build-number STR] [--channel STR] [--installer-url URL] [--sha256 HEX64]
+                                      [--commit SHA]... [--round N] [--parent-run-id ID_OR_TR_KEY]
+                                      [--rerun-mode full|from_failed] [--note STR] [--json-stdin]
+  node ticket-cli.mjs test-run-status --test-task-id TR_KEY_OR_UUID [--out JSON_FILE]
+  node ticket-cli.mjs test-run-rerun --parent-run-id TR_KEY_OR_UUID [--project ID] [--rerun-mode full|from_failed]
+                                     [--round N] [--version VER] [--build-number STR] [--channel STR]
+                                     [--installer-url URL] [--sha256 HEX64] [--commit SHA]... [--note STR] [--json-stdin]
+  node ticket-cli.mjs test-run-lineage (--test-task-id TR_KEY_OR_UUID | [--project ID] [--root-run-id ID_OR_TR_KEY] [--version VER] [--suite SUITE_ID_OR_KEY])
+                                       [--out JSON_FILE]
+  node ticket-cli.mjs test-link-task --execution-id EXEC_UUID --key TASK_KEY [--note STR]
 
 Env / Config priority:
   AGENT_PM_URL / AGENT_PM_TOKEN / AGENT_PM_DEFAULT_PROJECT
@@ -442,6 +489,11 @@ async function main() {
         blocked: (snap.queues?.blocked || []).slice(0, 10).map(summarizeTask),
         draft_count: (snap.queues?.draft || []).length,
       },
+      active_test_runs: Array.isArray(snap.active_test_runs) ? snap.active_test_runs : [],
+      blocked_test_runs: Array.isArray(snap.blocked_test_runs) ? snap.blocked_test_runs : [],
+      unlinked_failed_executions: Array.isArray(snap.unlinked_failed_executions)
+        ? snap.unlinked_failed_executions
+        : [],
     });
   }
 
@@ -482,6 +534,9 @@ async function main() {
       blockers_resolved: detail.blockers_resolved,
       blocking_tasks: detail.blocking_tasks,
       related_tasks: detail.related_tasks,
+      linked_test_executions: Array.isArray(detail.linked_test_executions)
+        ? detail.linked_test_executions
+        : [],
       runs_count: runs.length,
       latest_run: latest
         ? {
@@ -562,6 +617,18 @@ async function main() {
     }
     if (flags['reporter-name'] !== undefined) {
       payload.reporter_name = String(flags['reporter-name']).trim();
+    }
+    if (flags['source-test-run-id'] !== undefined) {
+      payload.source_test_run_id = String(flags['source-test-run-id']).trim();
+    }
+    if (flags['source-test-execution-id'] !== undefined) {
+      payload.source_test_execution_id = String(flags['source-test-execution-id']).trim();
+    }
+    if (flags['source-test-case-key'] !== undefined) {
+      payload.source_test_case_key = String(flags['source-test-case-key']).trim();
+    }
+    if (flags['allow-duplicate-test-ticket'] !== undefined) {
+      payload.allow_duplicate_test_ticket = parseBoolFlag(flags['allow-duplicate-test-ticket']);
     }
 
     if (!payload.title || !String(payload.title).trim()) {
@@ -829,6 +896,448 @@ async function main() {
       ok: true,
       url: cfg.url,
       submission: updated,
+    });
+  }
+
+  if (command === 'test-suites') {
+    const projectId = await resolveProjectId(cfg, flags.project);
+    const data = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/test-suites`,
+    );
+    const suites = Array.isArray(data?.suites) ? data.suites : [];
+    printJson({
+      ok: true,
+      url: cfg.url,
+      project_id: projectId,
+      count: suites.length,
+      suites,
+    });
+  }
+
+  if (command === 'test-suite-get') {
+    const suiteRef = String(flags.suite || flags['suite-id'] || flags.id || '').trim();
+    if (!suiteRef) {
+      fail('MISSING_SUITE', 'Pass --suite <SUITE_ID_OR_KEY>', {}, 2);
+    }
+    let targetSuiteId = suiteRef;
+    if (!UUID_RE.test(suiteRef)) {
+      const projectId = await resolveProjectId(cfg, flags.project);
+      const listData = await apiRequest(
+        cfg,
+        `/api/projects/${encodeURIComponent(projectId)}/test-suites`,
+      );
+      const suites = Array.isArray(listData?.suites) ? listData.suites : [];
+      const found = suites.find((s) => s.suite_key === suiteRef || s.id === suiteRef);
+      if (!found) {
+        fail(
+          'TEST_SUITE_NOT_FOUND',
+          `Test suite "${suiteRef}" not found in project "${projectId}"`,
+          { status: 404 },
+          1,
+        );
+      }
+      targetSuiteId = String(found.id);
+    }
+    const suite = await apiRequest(cfg, `/api/test-suites/${encodeURIComponent(targetSuiteId)}`);
+    printJson({
+      ok: true,
+      url: cfg.url,
+      suite,
+    });
+  }
+
+  if (command === 'test-suite-import') {
+    let rawText = '';
+    if (flags.file) {
+      const filePath = path.resolve(String(flags.file));
+      if (!fs.existsSync(filePath)) {
+        fail('FILE_NOT_FOUND', `Suite JSON file not found: ${filePath}`, {}, 2);
+      }
+      rawText = fs.readFileSync(filePath, 'utf8').trim();
+    } else if (flags['json-stdin']) {
+      rawText = (await readStdinText()).trim();
+    } else {
+      fail('MISSING_INPUT', 'Pass --file <JSON_FILE> or --json-stdin', {}, 2);
+    }
+
+    if (!rawText) {
+      fail('EMPTY_INPUT', 'Suite import JSON payload cannot be empty', {}, 2);
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      fail(
+        'INVALID_SUITES_JSON',
+        'Failed to parse suite import JSON',
+        { detail: err instanceof Error ? err.message : String(err) },
+        2,
+      );
+    }
+
+    let suites;
+    if (Array.isArray(parsed)) {
+      suites = parsed;
+    } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.suites)) {
+      suites = parsed.suites;
+    } else if (parsed && typeof parsed === 'object' && typeof parsed.suite_key === 'string') {
+      suites = [parsed];
+    } else {
+      fail(
+        'INVALID_SUITES_JSON',
+        'Expected { "suites": [...] }, an export bundle, an array of suites, or a single suite object',
+        {},
+        2,
+      );
+    }
+
+    const explicitProject =
+      flags.project ||
+      cfg.defaultProject ||
+      (!Array.isArray(parsed) && typeof parsed?.project_id === 'string'
+        ? parsed.project_id
+        : '');
+    const projectId = await resolveProjectId(cfg, explicitProject);
+    const prune =
+      flags.prune !== undefined
+        ? parseBoolFlag(flags.prune)
+        : !Array.isArray(parsed) && typeof parsed?.prune === 'boolean'
+          ? parsed.prune
+          : false;
+
+    const imported = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/test-suites/import`,
+      {
+        method: 'POST',
+        body: { suites, prune },
+      },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...imported,
+    });
+  }
+
+  if (command === 'test-suite-export') {
+    const suiteRef = flags.suite || flags['suite-id'] ? String(flags.suite || flags['suite-id']).trim() : '';
+    let exported;
+    if (suiteRef && UUID_RE.test(suiteRef) && !flags.project) {
+      exported = await apiRequest(
+        cfg,
+        `/api/test-suites/${encodeURIComponent(suiteRef)}/export`,
+      );
+    } else {
+      const projectId = await resolveProjectId(cfg, flags.project);
+      const qs = suiteRef ? `?suite_id=${encodeURIComponent(suiteRef)}` : '';
+      exported = await apiRequest(
+        cfg,
+        `/api/projects/${encodeURIComponent(projectId)}/test-suites/export${qs}`,
+      );
+    }
+
+    let savedTo = null;
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(exported, null, 2)}\n`, 'utf8');
+      savedTo = outPath;
+    }
+
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...(savedTo ? { saved_to: savedTo } : {}),
+      ...exported,
+    });
+  }
+
+  if (command === 'test-runs') {
+    const projectId = await resolveProjectId(cfg, flags.project);
+    const params = new URLSearchParams();
+    const suiteRef = flags.suite || flags['suite-id'];
+    if (suiteRef !== undefined) params.set('suite_id', String(suiteRef).trim());
+    if (flags.status !== undefined) {
+      const st = String(flags.status).trim();
+      if (!VALID_TEST_RUN_STATUSES.has(st)) {
+        fail(
+          'INVALID_TEST_RUN_STATUS',
+          `Invalid status "${st}". Use queued|running|blocked|passed|passed_with_warnings.`,
+          {},
+          2,
+        );
+      }
+      params.set('status', st);
+    }
+    const limit = parseNonNegIntFlag(flags.limit, 'limit', { min: 1, max: 200 });
+    if (limit !== undefined) params.set('limit', String(limit));
+    const qs = params.toString();
+    const data = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/test-runs${qs ? `?${qs}` : ''}`,
+    );
+    const runs = Array.isArray(data?.runs) ? data.runs : [];
+    printJson({
+      ok: true,
+      url: cfg.url,
+      project_id: projectId,
+      count: runs.length,
+      runs,
+    });
+  }
+
+  if (command === 'test-run-create') {
+    let payload = {};
+    if (flags['json-stdin']) {
+      const raw = (await readStdinText()).trim();
+      if (!raw) fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        fail(
+          'INVALID_STDIN_JSON',
+          'Failed to parse JSON from stdin',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        fail('INVALID_STDIN_JSON', 'Stdin JSON must be an object', {}, 2);
+      }
+    }
+
+    const projectId = await resolveProjectId(cfg, flags.project || payload.project_id);
+    delete payload.project_id;
+
+    const suiteRef = flags.suite ?? flags['suite-id'];
+    if (suiteRef !== undefined) payload.suite_id = String(suiteRef).trim();
+
+    const artifact =
+      payload.artifact && typeof payload.artifact === 'object' && !Array.isArray(payload.artifact)
+        ? { ...payload.artifact }
+        : {};
+    if (flags.version !== undefined) artifact.version = String(flags.version).trim();
+    if (flags['build-number'] !== undefined) {
+      artifact.build_number = String(flags['build-number']).trim();
+    }
+    if (flags.channel !== undefined) artifact.channel = String(flags.channel).trim();
+    if (flags['installer-url'] !== undefined) {
+      artifact.installer_url = String(flags['installer-url']).trim();
+    }
+    if (flags.sha256 !== undefined) artifact.sha256 = String(flags.sha256).trim();
+    if (Array.isArray(flags.commit)) artifact.commits = flags.commit;
+    payload.artifact = artifact;
+
+    const round = parseNonNegIntFlag(flags.round, 'round', { min: 1, max: 10000 });
+    if (round !== undefined) payload.round = round;
+    if (flags['parent-run-id'] !== undefined) {
+      payload.parent_run_id = String(flags['parent-run-id']).trim();
+    }
+    if (flags['rerun-mode'] !== undefined) {
+      const rm = String(flags['rerun-mode']).trim();
+      if (!VALID_RERUN_MODES.has(rm)) {
+        fail('INVALID_RERUN_MODE', `Invalid rerun_mode "${rm}". Use full|from_failed.`, {}, 2);
+      }
+      payload.rerun_mode = rm;
+    }
+    if (flags.note !== undefined) payload.note = String(flags.note);
+
+    if (!payload.suite_id || !String(payload.suite_id).trim()) {
+      fail('MISSING_SUITE', 'Pass --suite <SUITE_ID_OR_KEY> (or suite_id in stdin JSON)', {}, 2);
+    }
+    if (!payload.artifact?.version || !String(payload.artifact.version).trim()) {
+      fail('MISSING_VERSION', 'Pass --version <VERSION> (or artifact.version in stdin JSON)', {}, 2);
+    }
+
+    const created = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/test-runs`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...created,
+    });
+  }
+
+  if (command === 'test-run-status') {
+    const testTaskId = String(flags['test-task-id'] || flags.id || '').trim();
+    if (!testTaskId) {
+      fail('MISSING_TEST_TASK_ID', 'Pass --test-task-id <TR-KEY_OR_UUID>', {}, 2);
+    }
+    const statusData = await apiRequest(
+      cfg,
+      `/api/test-runs/${encodeURIComponent(testTaskId)}/status`,
+    );
+    let savedTo = null;
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(statusData, null, 2)}\n`, 'utf8');
+      savedTo = outPath;
+    }
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...(savedTo ? { saved_to: savedTo } : {}),
+      ...statusData,
+    });
+  }
+
+  if (command === 'test-run-rerun') {
+    let payload = {};
+    if (flags['json-stdin']) {
+      const raw = (await readStdinText()).trim();
+      if (!raw) fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        fail(
+          'INVALID_STDIN_JSON',
+          'Failed to parse JSON from stdin',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        fail('INVALID_STDIN_JSON', 'Stdin JSON must be an object', {}, 2);
+      }
+    }
+
+    const parentRunId = String(
+      flags['parent-run-id'] || flags['test-task-id'] || flags.id || payload.parent_run_id || '',
+    ).trim();
+    if (!parentRunId) {
+      fail(
+        'MISSING_PARENT_RUN_ID',
+        'Pass --parent-run-id <TR-KEY_OR_UUID> (or --test-task-id)',
+        {},
+        2,
+      );
+    }
+    delete payload.parent_run_id;
+
+    const explicitProject = flags.project || payload.project_id;
+    delete payload.project_id;
+
+    if (flags['rerun-mode'] !== undefined) {
+      const rm = String(flags['rerun-mode']).trim();
+      if (!VALID_RERUN_MODES.has(rm)) {
+        fail('INVALID_RERUN_MODE', `Invalid rerun_mode "${rm}". Use full|from_failed.`, {}, 2);
+      }
+      payload.rerun_mode = rm;
+    }
+    const round = parseNonNegIntFlag(flags.round, 'round', { min: 1, max: 10000 });
+    if (round !== undefined) payload.round = round;
+    if (flags.note !== undefined) payload.note = String(flags.note);
+    if (flags.version !== undefined) payload.version = String(flags.version).trim();
+    if (flags['build-number'] !== undefined) {
+      payload.build_number = String(flags['build-number']).trim();
+    }
+    if (flags.channel !== undefined) payload.channel = String(flags.channel).trim();
+    if (flags['installer-url'] !== undefined) {
+      payload.installer_url = String(flags['installer-url']).trim();
+    }
+    if (flags.sha256 !== undefined) payload.sha256 = String(flags.sha256).trim();
+    if (Array.isArray(flags.commit)) payload.commits = flags.commit;
+
+    const apiPath = explicitProject
+      ? `/api/projects/${encodeURIComponent(String(explicitProject).trim())}/test-runs/rerun`
+      : `/api/test-runs/${encodeURIComponent(parentRunId)}/rerun`;
+    const body = explicitProject ? { ...payload, parent_run_id: parentRunId } : payload;
+    const rerunData = await apiRequest(cfg, apiPath, {
+      method: 'POST',
+      body,
+    });
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...rerunData,
+    });
+  }
+
+  if (command === 'test-run-lineage') {
+    const testTaskId = String(flags['test-task-id'] || flags.id || '').trim();
+    const rootRunId = String(flags['root-run-id'] || '').trim();
+    const version = flags.version !== undefined ? String(flags.version).trim() : '';
+    const suiteRef =
+      flags.suite !== undefined || flags['suite-id'] !== undefined
+        ? String(flags.suite ?? flags['suite-id']).trim()
+        : '';
+
+    let lineageData;
+    if (testTaskId && !rootRunId && !version && !suiteRef && !flags.project) {
+      lineageData = await apiRequest(
+        cfg,
+        `/api/test-runs/${encodeURIComponent(testTaskId)}/lineage`,
+      );
+    } else {
+      const effectiveRoot = rootRunId || testTaskId;
+      if (!effectiveRoot && !version) {
+        fail(
+          'MISSING_LINEAGE_QUERY',
+          'Pass --test-task-id <TR-KEY_OR_UUID>, --root-run-id <ID_OR_TR_KEY>, or --version <VERSION>',
+          {},
+          2,
+        );
+      }
+      const projectId = await resolveProjectId(cfg, flags.project);
+      const params = new URLSearchParams();
+      if (effectiveRoot) params.set('root_run_id', effectiveRoot);
+      if (version) params.set('version', version);
+      if (suiteRef) params.set('suite_id', suiteRef);
+      lineageData = await apiRequest(
+        cfg,
+        `/api/projects/${encodeURIComponent(projectId)}/test-runs/lineage?${params.toString()}`,
+      );
+    }
+
+    let savedTo = null;
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(lineageData, null, 2)}\n`, 'utf8');
+      savedTo = outPath;
+    }
+
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...(savedTo ? { saved_to: savedTo } : {}),
+      ...lineageData,
+    });
+  }
+
+  if (command === 'test-link-task') {
+    const executionId = String(flags['execution-id'] || flags.id || '').trim();
+    const taskKey = String(flags.key || flags['task-key'] || '').trim();
+    if (!executionId) {
+      fail('MISSING_EXECUTION_ID', 'Pass --execution-id <EXECUTION_UUID>', {}, 2);
+    }
+    if (!taskKey) {
+      fail('MISSING_KEY', 'Pass --key <TASK_KEY>', {}, 2);
+    }
+    const body = { task_key: taskKey };
+    if (flags.note !== undefined) body.note = String(flags.note);
+    const linked = await apiRequest(
+      cfg,
+      `/api/test-executions/${encodeURIComponent(executionId)}/link-task`,
+      {
+        method: 'POST',
+        body,
+      },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...linked,
     });
   }
 
