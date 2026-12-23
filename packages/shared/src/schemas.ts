@@ -76,6 +76,33 @@ export const ArtifactKindSchema = z.enum([
 ]);
 export type ArtifactKind = z.infer<typeof ArtifactKindSchema>;
 
+export const UploadRunArtifactSchema = z
+  .object({
+    kind: ArtifactKindSchema.default('other'),
+    filename: z.string().trim().min(1).max(200),
+    mime_type: z.string().trim().max(120).optional(),
+    content_text: z.string().optional(),
+    content_base64: z.string().min(1).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasText = data.content_text !== undefined;
+    const hasBase64 = data.content_base64 !== undefined;
+    if (hasText && hasBase64) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['content_base64'],
+        message: 'Provide exactly one of "content_text" or "content_base64", not both',
+      });
+    } else if (!hasText && !hasBase64) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['content_text'],
+        message: 'Either "content_text" or "content_base64" is required',
+      });
+    }
+  });
+export type UploadRunArtifactInput = z.infer<typeof UploadRunArtifactSchema>;
+
 export const SubmissionCategorySchema = z.enum([
   'bug',
   'feature',
@@ -673,8 +700,55 @@ export interface ArtifactDTO {
   mime_type: string;
   size_bytes: number;
   sha256: string;
+  url: string;
   download_url: string;
+  attachment_url: string;
+  content_url: string | null;
+  is_image: boolean;
+  is_text: boolean;
   created_at: string;
+}
+
+export interface ArtifactContentLineDTO {
+  line_number: number;
+  text: string;
+}
+
+export interface ArtifactContentResponse {
+  artifact_id: string;
+  filename: string;
+  mime_type: string;
+  file_size: number;
+  page: number;
+  page_size: number;
+  total_lines: number;
+  raw_total_lines: number;
+  total_pages: number;
+  start_line: number;
+  end_line: number;
+  has_prev: boolean;
+  has_next: boolean;
+  tail: boolean;
+  query?: string;
+  lines: ArtifactContentLineDTO[];
+}
+
+export interface ResolvedEvidenceRef {
+  raw_ref: string;
+  matched: boolean;
+  match_by: 'id' | 'filename' | 'basename' | null;
+  artifact_id: string | null;
+  filename: string | null;
+  kind: ArtifactKind | null;
+  mime_type: string | null;
+  size_bytes: number | null;
+  sha256: string | null;
+  is_image: boolean;
+  is_text: boolean;
+  url: string | null;
+  download_url: string | null;
+  attachment_url: string | null;
+  content_url: string | null;
 }
 
 export interface EventDTO {
@@ -748,6 +822,7 @@ export interface RunDetailBundle {
   report: RunReportDTO | null;
   audits: AuditVerdictDTO[];
   artifacts: ArtifactDTO[];
+  resolved_evidence_refs?: Record<string, ResolvedEvidenceRef>;
 }
 
 export interface LinkedTestExecutionSummaryDTO {

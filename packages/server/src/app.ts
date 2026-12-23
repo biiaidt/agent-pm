@@ -4,6 +4,9 @@ import {
   ArtifactKindSchema,
   LoginSchema,
   TestArtifactKindSchema,
+  isSafeInlineImageArtifact,
+  looksLikeSvgBytes,
+  resolveArtifactMimeType,
   type ArtifactKind,
   type TestArtifactKind,
   type UserRole,
@@ -694,7 +697,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     const contentLengthHeader = c.req.header('content-length');
     if (contentLengthHeader) {
       const len = Number.parseInt(contentLengthHeader, 10);
-      if (Number.isFinite(len) && len > MAX_ARTIFACT_BYTES + 1024 * 1024) {
+      if (Number.isFinite(len) && len > MAX_ARTIFACT_BYTES * 1.4 + 1024 * 1024) {
         throw new HttpError(413, 'ARTIFACT_TOO_LARGE', 'Request exceeds artifact upload limit');
       }
     }
@@ -733,55 +736,112 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     }
 
     if (contentType.includes('application/json')) {
-      const body = (await readJsonBody(c)) as {
-        filename?: unknown;
-        mime_type?: unknown;
-        kind?: unknown;
-        content_base64?: unknown;
-      };
-      if (typeof body.filename !== 'string' || !body.filename.trim()) {
-        throw new HttpError(400, 'VALIDATION_ERROR', '"filename" string is required');
-      }
-      if (typeof body.content_base64 !== 'string') {
-        throw new HttpError(400, 'VALIDATION_ERROR', '"content_base64" string is required');
-      }
-      const kindParsed = ArtifactKindSchema.safeParse(body.kind ?? 'other');
-      if (!kindParsed.success) {
-        throw new HttpError(400, 'VALIDATION_ERROR', 'Invalid artifact kind');
-      }
-      const buffer = Buffer.from(body.content_base64, 'base64');
-      const mimeType =
-        typeof body.mime_type === 'string' && body.mime_type.trim()
-          ? body.mime_type.trim()
-          : 'application/octet-stream';
-      const artifact = service.saveArtifact(
-        runId,
-        {
-          filename: body.filename.trim(),
-          mime_type: mimeType,
-          kind: kindParsed.data as ArtifactKind,
-          buffer,
-        },
-        c.get('actor'),
-      );
+      const body = await readJsonBody(c);
+      const artifact = service.uploadRunArtifact(runId, body, c.get('actor'));
       return c.json({ artifact }, 201);
     }
 
     throw new HttpError(
       415,
       'UNSUPPORTED_MEDIA_TYPE',
-      'Upload artifact using multipart/form-data or application/json (content_base64)',
+      'Upload artifact using multipart/form-data or application/json (content_text or content_base64)',
     );
+  });
+
+  app.get('/api/artifacts/:id/content', requireAuth, async (c) => {
+    const artifactId = requireParam(c, 'id');
+    const pageRaw = c.req.query('page');
+    const pageSizeRaw = c.req.query('page_size');
+    const tailRaw = c.req.query('tail');
+    const qRaw = c.req.query('q');
+
+    let page: number | undefined;
+    if (pageRaw !== undefined && pageRaw !== '') {
+      if (!/^\d+$/.test(pageRaw)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page" must be a positive integer (>= 1)');
+      }
+      page = Number.parseInt(pageRaw, 10);
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page" must be a positive integer (>= 1)');
+      }
+    }
+
+    let pageSize: number | undefined;
+    if (pageSizeRaw !== undefined && pageSizeRaw !== '') {
+      if (!/^\d+$/.test(pageSizeRaw)) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"page_size" must be a positive integer (>= 1)',
+        );
+       }
+      pageSize = Number.parseInt(pageSizeRaw, 10);
+      if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"page_size" must be a positive integer (>= 1)',
+        );
+      }
+    }
+
+    let tail = false;
+    if (tailRaw !== undefined && tailRaw !== '') {
+      const normTail = tailRaw.trim().toLowerCase();
+      if (normTail === 'true' || normTail === '1') {
+        tail = true;
+      } else if (normTail === 'false' || normTail === '0') {
+        tail = false;
+      } else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"tail" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+
+    if (qRaw !== undefined && qRaw.length > 500) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '"q" filter cannot exceed 500 characters');
+    }
+
+    const result = await service.readArtifactContent(
+      artifactId,
+      {
+        page,
+        page_size: pageSize,
+        tail,
+        q: qRaw,
+      },
+      c.get('actor'),
+    );
+    return c.json(result);
   });
 
   app.get('/api/artifacts/:id', requireAuth, (c) => {
     const { meta, buffer } = service.readArtifactBuffer(requireParam(c, 'id'), c.get('actor'));
+    const downloadParam = (c.req.query('download') ?? '').trim().toLowerCase();
+    const forceDownload = downloadParam === '1' || downloadParam === 'true';
+    const isSvgPayload = meta.mime_type === 'image/svg+xml' || looksLikeSvgBytes(buffer);
+    const effectiveMime = isSvgPayload
+      ? 'image/svg+xml'
+      : resolveArtifactMimeType(meta.filename, meta.mime_type);
+    const isSafeInlineImage =
+      !isSvgPayload && isSafeInlineImageArtifact(meta.filename, effectiveMime);
+    const disposition = !forceDownload && isSafeInlineImage ? 'inline' : 'attachment';
+    const contentTypeHeader =
+      effectiveMime.startsWith('text/') || effectiveMime === 'application/json'
+        ? `${effectiveMime}; charset=utf-8`
+         : effectiveMime;
+    const safeHeaderFilename = meta.filename.replace(/["\\\r\n]/g, '_');
+
     return new Response(new Uint8Array(buffer), {
       status: 200,
       headers: {
-        'Content-Type': meta.mime_type,
+        'Content-Type': contentTypeHeader,
         'Content-Length': String(buffer.byteLength),
-        'Content-Disposition': `inline; filename="${meta.filename.replace(/"/g, '_')}"`,
+        'Content-Disposition': `${disposition}; filename="${safeHeaderFilename}"`,
+        'X-Content-Type-Options': 'nosniff',
         'X-Content-SHA256': meta.sha256,
         'Cache-Control': 'private, max-age=3600',
       },

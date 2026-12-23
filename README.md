@@ -10,7 +10,7 @@
 - **强制结构化实测报告**：Worker 提交报告须通过 Zod 强校验（需求逐条对照矩阵、强制声明与需求的实现差异或 `no_diff_confirmed`、编译命令与退出码、L1/L2/L3 分层实测、`diff_summary` 与 `conversation_id`），并自动进行敏感信息扫描（发现泄漏返回 `422`）。
 - **三轴防造假审计与完全自动放行**：Orchestrator 提交合理性 / 遗漏 / 真实性（`transcript.jsonl` + 证据）审计结论。审计 `pass` 时任务**自动流转至 `done` 并标为 `human_verification = "pending"`**，进入控制台「待真机试测」队列。
 - **真机反馈闭环**：在 Web 控制台一键执行「真机实测通过」、「有问题：回炉重做」或「有问题：提关联 Bug」。
-- **内置 MCP Streamable HTTP（`/mcp`，15 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）。
+- **内置 MCP Streamable HTTP（`/mcp`，32 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` 直接上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 流式分页读取大日志。
 
 ## 环境要求
 
@@ -74,7 +74,7 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 }
 ```
 
-> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 15 个 MCP 工具（含问题收件箱 `list_submissions`、`get_submission_detail`、`review_submission`）。完整 REST / MCP 参考、7 态审核状态机与 AI 分拣协同流程详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 32 个 MCP 工具（含 Run 证据上传 `upload_run_artifact`、问题收件箱 `list_submissions` / `get_submission_detail` / `review_submission` 及 Test Hub 工具集）。完整 REST / MCP 参考、7 态审核状态机与 AI 分拣协同流程详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
 
 ## 内置 Skills 与 30 秒长期循环
 

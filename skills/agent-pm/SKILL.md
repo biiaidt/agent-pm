@@ -23,12 +23,12 @@ description: >-
 | MCP `ServerName` | 适用角色 | 权限边界与允许调用的工具 |
 | :--- | :--- | :--- |
 | **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 人类日常管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`），以及问题收件箱查询与审核回写（`list_submissions`、`get_submission_detail`、`review_submission`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
-| **`agent-pm-worker`** | 执行子 Agent（Worker） | 最小权限：仅限 `get_task_detail`、`get_project_context`、`heartbeat_run`、`submit_run_report`（越权操作及问题收件箱接口服务端直接返回 `403`）。**所有 Worker 子 Agent 只能使用此 ServerName。** |
+| **`agent-pm-worker`** | 执行子 Agent（Worker） | 最小权限：仅限 `get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`（以及项目作用域内的 Test Hub 执行工具；越权操作及问题收件箱接口服务端直接返回 `403`）。**所有 Worker 子 Agent 只能使用此 ServerName。** |
 
 按以下优先级解析连接：
 
 1. **优先双角色 MCP（`call_mcp_tool`）**：先查看 `<mcp_servers>`，主控固定调用 `ServerName: "agent-pm-orchestrator"`，Worker 固定调用 `ServerName: "agent-pm-worker"`。
-2. **REST API 兜底（含证据附件上传）**：未挂载 MCP 时（以及上传证据附件 `POST /api/runs/:runId/artifacts` 时），按以下顺序读取端点与凭据：
+2. **REST API 兜底（含大日志分页读取与多表单附件上传）**：Worker 优先通过 MCP `upload_run_artifact` 直接上传日志/截图证据；未挂载 MCP 或需通过 `multipart/form-data` 上传 / 分页读取大日志（`GET /api/artifacts/:id/content`）时，按以下顺序读取端点与凭据：
    - 环境变量 `AGENT_PM_URL`（默认 `http://127.0.0.1:3200`）与 `AGENT_PM_TOKEN`；
    - 或工作区本地未入库文件 `.local/agent-pm.json`（格式：`{"url": "...", "token": "...", "project_id": "..."}`）。
    - 使用 REST 前先调 `GET /api/health`（预期返回 `{"status": "ok", ...}`）。**若服务不可达或返回 `401`/`403`，立刻如实上报并停止，严禁脑补或伪造任务状态。**

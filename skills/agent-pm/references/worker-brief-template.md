@@ -14,7 +14,7 @@
 - 建议分支 / Worktree: `{BRANCH}`
 - 目标仓库: `{TARGET_REPOS}`
 - 所需能力: `{REQUIRED_CAPABILITIES}`
-- `agent-pm` MCP 连接方式：**仅允许使用 `ServerName: "agent-pm-worker"`**（可调用 `get_task_detail`、`get_project_context`、`heartbeat_run`、`submit_run_report`；证据附件上传走 REST `POST /api/runs/{RUN_ID}/artifacts`）
+- `agent-pm` MCP 连接方式：**仅允许使用 `ServerName: "agent-pm-worker"`**（可调用 `get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`）
 
 ## 2. 需求描述与验收条款（Acceptance Criteria）
 {TASK_DESCRIPTION}
@@ -50,7 +50,7 @@
 5. **租约续期（Heartbeat）**：
    - 进入编码、编译、测试等阶段或单阶段耗时较长时，调用 `heartbeat_run(run_id="{RUN_ID}", phase="coding|building|testing", note="...")` 续租。
 6. **交卷（`submit_run_report`）**：
-   - 完成后将真实证据日志/截图通过 REST `POST /api/runs/{RUN_ID}/artifacts` 上传（如有），并调用 `agent-pm-worker` 的 `submit_run_report` 提交严格结构化报告：
+   - 完成后优先通过 `agent-pm-worker` 的 `upload_run_artifact` 工具上传关键日志（`content_text`）与截图（`content_base64`），拿到 `artifact_id`（或使用上传后的 `filename`）填入 `evidence_refs`，随后调用 `submit_run_report` 提交严格结构化报告：
      - `conversation_id`：填入你当前真实会话 ID（若环境变量 `ANTIGRAVITY_CONVERSATION_ID` 可读则直接取用）；
      - `requirement_matrix`：逐条对照全部 `AC-*`，附实测用例与证据引用；
      - `implementation_diffs`：**必须如实反馈与需求的实现差异**（`gap` 未达成 / `deviation` 工程折中 / `assumption` 自做假设）；若完全零差异，传 `[]` 并将 `no_diff_confirmed` 设为 `true`；

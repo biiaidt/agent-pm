@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import {
   ACTIVE_RUN_STATUSES,
   ChangePasswordSchema,
@@ -20,15 +21,24 @@ import {
   UpdateSubmissionSchema,
   UpdateTaskSchema,
   UpdateUserSchema,
+  UploadRunArtifactSchema,
   UpsertContextBlockSchema,
   ClaimTaskSchema,
   canTransitionSubmission,
   canTransitionTask,
   isActiveRunStatus,
+  isSafeInlineImageArtifact,
+  isTextArtifact,
+  looksLikeBinaryBytes,
+  looksLikeSvgBytes,
+  resolveArtifactMimeType,
+  resolveRunEvidenceRefs,
   scanForSecrets,
   summarizeTaskDescription,
   type AgentRunDTO,
   type ApiTokenDTO,
+  type ArtifactContentLineDTO,
+  type ArtifactContentResponse,
   type ArtifactDTO,
   type ArtifactKind,
   type AuditVerdictDTO,
@@ -86,6 +96,8 @@ import { buildTestHubProjectSnapshot } from './test-hub.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
 export const MAX_SUBMISSION_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_ARTIFACT_PAGE_SIZE = 200;
+export const MAX_ARTIFACT_PAGE_SIZE = 1000;
 
 const ALLOWED_SUBMISSION_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const ALLOWED_SUBMISSION_TEXT_EXTS = new Set([
@@ -403,17 +415,28 @@ function toAuditDTO(row: Row): AuditVerdictDTO {
 
 function toArtifactDTO(row: Row): ArtifactDTO {
   const id = String(row.id);
+  const filename = String(row.filename);
+  const kind = String(row.kind) as ArtifactKind;
+  const mimeType = resolveArtifactMimeType(filename, String(row.mime_type));
+  const isImage = isSafeInlineImageArtifact(filename, mimeType);
+  const isText = !isImage && isTextArtifact(filename, mimeType, kind);
+  const url = `/api/artifacts/${id}`;
   return {
     id,
     run_id: String(row.run_id),
     task_id: String(row.task_id),
     project_id: String(row.project_id),
-    kind: String(row.kind) as ArtifactKind,
-    filename: String(row.filename),
-    mime_type: String(row.mime_type),
+    kind,
+    filename,
+    mime_type: mimeType,
     size_bytes: Number(row.size_bytes),
     sha256: String(row.sha256),
-    download_url: `/api/artifacts/${id}`,
+    url,
+    download_url: url,
+    attachment_url: `${url}?download=1`,
+    content_url: isText ? `${url}/content` : null,
+    is_image: isImage,
+    is_text: isText,
     created_at: String(row.created_at),
   };
 }
@@ -1177,11 +1200,15 @@ export class AgentPmService {
         .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC')
         .all(run.id) as Row[];
 
+      const report = reportRow ? toReportDTO(reportRow) : null;
+      const artifacts = artifactRows.map(toArtifactDTO);
+
       return {
         run,
-        report: reportRow ? toReportDTO(reportRow) : null,
+        report,
         audits: auditRows.map(toAuditDTO),
-        artifacts: artifactRows.map(toArtifactDTO),
+        artifacts,
+        resolved_evidence_refs: resolveRunEvidenceRefs(report?.report, artifacts),
       };
     });
 
@@ -2332,6 +2359,70 @@ export class AgentPmService {
 
   // --- Artifacts ---
 
+  uploadRunArtifact(runId: string, input: unknown, actor: AuthActor): ArtifactDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
+    const runRow = this.requireRunRow(runId);
+    assertProjectAccess(actor, String(runRow.project_id));
+
+    const data = parseOrThrow(UploadRunArtifactSchema, input);
+    let buffer: Buffer;
+    let isExplicitText = false;
+
+    if (data.content_text !== undefined) {
+      const byteLen = Buffer.byteLength(data.content_text, 'utf8');
+      if (byteLen > MAX_ARTIFACT_BYTES) {
+        throw new HttpError(
+          413,
+          'ARTIFACT_TOO_LARGE',
+          `Artifact exceeds maximum size of ${MAX_ARTIFACT_BYTES} bytes`,
+        );
+      }
+      buffer = Buffer.from(data.content_text, 'utf8');
+      isExplicitText = true;
+    } else {
+      const rawB64 = data.content_base64 ?? '';
+      const cleaned = rawB64.replace(/\s+/g, '');
+      if (
+        cleaned.length === 0 ||
+        cleaned.length % 4 === 1 ||
+        !/^[A-Za-z0-9+/_-]*={0,2}$/.test(cleaned)
+      ) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'Invalid base64 payload in "content_base64"',
+        );
+      }
+      if (Math.floor((cleaned.length * 3) / 4) > MAX_ARTIFACT_BYTES + 16) {
+        throw new HttpError(
+          413,
+          'ARTIFACT_TOO_LARGE',
+          `Artifact exceeds maximum size of ${MAX_ARTIFACT_BYTES} bytes`,
+        );
+      }
+      buffer = Buffer.from(cleaned, 'base64');
+      if (buffer.byteLength === 0) {
+        throw new HttpError(
+          400,
+          'EMPTY_ARTIFACT',
+          '"content_base64" decoded to an empty file',
+        );
+      }
+    }
+
+    return this.saveArtifact(
+      runId,
+      {
+        filename: data.filename,
+        mime_type: data.mime_type ?? 'application/octet-stream',
+        kind: data.kind,
+        buffer,
+        isExplicitText,
+      },
+      actor,
+    );
+  }
+
   saveArtifact(
     runId: string,
     payload: {
@@ -2339,10 +2430,16 @@ export class AgentPmService {
       mime_type: string;
       kind: ArtifactKind;
       buffer: Buffer;
+      isExplicitText?: boolean;
     },
     actor: AuthActor,
   ): ArtifactDTO {
     assertRole(actor, ['admin', 'orchestrator', 'worker']);
+    const runRow = this.requireRunRow(runId);
+    const projectId = String(runRow.project_id);
+    const taskId = String(runRow.task_id);
+    assertProjectAccess(actor, projectId);
+
     if (payload.buffer.byteLength > MAX_ARTIFACT_BYTES) {
       throw new HttpError(
         413,
@@ -2351,12 +2448,25 @@ export class AgentPmService {
       );
     }
 
-    const runRow = this.requireRunRow(runId);
-    const projectId = String(runRow.project_id);
-    const taskId = String(runRow.task_id);
-    assertProjectAccess(actor, projectId);
-
     const safeName = sanitizeFilename(payload.filename);
+    assertNoSecrets(safeName, 'artifact filename');
+
+    let resolvedMime = resolveArtifactMimeType(safeName, payload.mime_type, {
+      preferText: payload.isExplicitText,
+    });
+    if (looksLikeSvgBytes(payload.buffer)) {
+      resolvedMime = 'image/svg+xml';
+    }
+
+    const shouldScanSecrets =
+      Boolean(payload.isExplicitText) ||
+      resolvedMime === 'image/svg+xml' ||
+      (isTextArtifact(safeName, resolvedMime, payload.kind) &&
+        !looksLikeBinaryBytes(payload.buffer));
+    if (shouldScanSecrets) {
+      assertNoSecrets(payload.buffer.toString('utf8'), 'run artifact');
+    }
+
     const id = crypto.randomUUID();
     const sha256 = crypto.createHash('sha256').update(payload.buffer).digest('hex');
 
@@ -2387,7 +2497,7 @@ export class AgentPmService {
         payload.kind,
         safeName,
         relativePath,
-        payload.mime_type || 'application/octet-stream',
+        resolvedMime,
         payload.buffer.byteLength,
         sha256,
         now,
@@ -2435,6 +2545,7 @@ export class AgentPmService {
   }
 
   readArtifactBuffer(artifactId: string, actor: AuthActor): { meta: ArtifactDTO; buffer: Buffer } {
+    assertRole(actor, ['admin', 'member', 'orchestrator', 'worker']);
     const info = this.getArtifactMeta(artifactId, actor);
     if (!fs.existsSync(info.absolute_path)) {
       throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
@@ -2442,6 +2553,146 @@ export class AgentPmService {
     const buffer = fs.readFileSync(info.absolute_path);
     const { absolute_path: _unused, ...meta } = info;
     return { meta, buffer };
+  }
+
+  async readArtifactContent(
+    artifactId: string,
+    options: {
+      page?: number;
+      page_size?: number;
+      tail?: boolean;
+      q?: string;
+    },
+    actor: AuthActor,
+  ): Promise<ArtifactContentResponse> {
+    assertRole(actor, ['admin', 'member', 'orchestrator', 'worker']);
+    const info = this.getArtifactMeta(artifactId, actor);
+    if (!fs.existsSync(info.absolute_path)) {
+      throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
+    }
+
+    if (!isTextArtifact(info.filename, info.mime_type, info.kind)) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ARTIFACT_CONTENT_TYPE',
+        `Artifact "${info.filename}" (${info.mime_type}) is a non-text/binary file and does not support line pagination. Use GET /api/artifacts/${info.id} instead.`,
+      );
+    }
+
+    // Sniff leading 8KB on disk so disguised binary files never leak garbled bytes
+    const probeBuf = Buffer.alloc(8192);
+    let probeLen = 0;
+    const fd = fs.openSync(info.absolute_path, 'r');
+    try {
+      probeLen = fs.readSync(fd, probeBuf, 0, probeBuf.byteLength, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const probeSlice = probeBuf.subarray(0, probeLen);
+    if (looksLikeBinaryBytes(probeSlice)) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ARTIFACT_CONTENT_TYPE',
+        `Artifact "${info.filename}" contains binary data and cannot be read as paginated text lines.`,
+      );
+    }
+
+    const pageSize = Math.min(
+      MAX_ARTIFACT_PAGE_SIZE,
+      Math.max(1, Math.floor(options.page_size ?? DEFAULT_ARTIFACT_PAGE_SIZE)),
+    );
+    const requestedPage = Math.max(1, Math.floor(options.page ?? 1));
+    const tail = Boolean(options.tail);
+    const query = options.q !== undefined && options.q.length > 0 ? options.q : undefined;
+    const queryLower = query !== undefined ? query.toLowerCase() : null;
+
+    let rawTotalLines = 0;
+    let matchedTotalLines = 0;
+    const pageStartMatchIndex = (requestedPage - 1) * pageSize + 1;
+    const pageEndMatchIndex = requestedPage * pageSize;
+    const collected: ArtifactContentLineDTO[] = [];
+
+    const ring: ArtifactContentLineDTO[] = tail ? new Array(pageSize) : [];
+    let ringWriteIdx = 0;
+    let ringCount = 0;
+
+    const stream = fs.createReadStream(info.absolute_path, {
+      encoding: 'utf8',
+      highWaterMark: 64 * 1024,
+    });
+    const rl = readline.createInterface({
+      input: stream,
+      crlfDelay: Infinity,
+    });
+
+    try {
+      for await (const line of rl) {
+        rawTotalLines += 1;
+        if (queryLower !== null && !line.toLowerCase().includes(queryLower)) {
+          continue;
+        }
+        matchedTotalLines += 1;
+        if (tail) {
+          ring[ringWriteIdx] = { line_number: rawTotalLines, text: line };
+          ringWriteIdx = (ringWriteIdx + 1) % pageSize;
+          if (ringCount < pageSize) {
+            ringCount += 1;
+          }
+        } else if (
+          matchedTotalLines >= pageStartMatchIndex &&
+          matchedTotalLines <= pageEndMatchIndex
+        ) {
+          collected.push({ line_number: rawTotalLines, text: line });
+        }
+      }
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+
+    const totalPages = matchedTotalLines === 0 ? 0 : Math.ceil(matchedTotalLines / pageSize);
+    const effectivePage = tail ? (totalPages === 0 ? 1 : totalPages) : requestedPage;
+
+    let lines: ArtifactContentLineDTO[];
+    if (tail) {
+      if (matchedTotalLines === 0) {
+        lines = [];
+      } else {
+        const lastPageItemCount = matchedTotalLines - (totalPages - 1) * pageSize;
+        const startOffsetInRing =
+          ringCount < pageSize
+            ? ringCount - lastPageItemCount
+            : (ringWriteIdx + (pageSize - lastPageItemCount)) % pageSize;
+        lines = new Array(lastPageItemCount);
+        for (let i = 0; i < lastPageItemCount; i++) {
+          lines[i] = ring[(startOffsetInRing + i) % pageSize];
+        }
+      }
+    } else {
+      lines = collected;
+    }
+
+    const startLine = lines.length > 0 ? lines[0].line_number : 0;
+    const endLine = lines.length > 0 ? lines[lines.length - 1].line_number : 0;
+
+    return {
+      artifact_id: info.id,
+      filename: info.filename,
+      mime_type: info.mime_type,
+      file_size: info.size_bytes,
+      page: effectivePage,
+      page_size: pageSize,
+      total_lines: matchedTotalLines,
+      raw_total_lines: rawTotalLines,
+      total_pages: totalPages,
+      start_line: startLine,
+      end_line: endLine,
+      has_prev: effectivePage > 1 && totalPages > 0,
+      has_next: effectivePage < totalPages,
+      tail,
+      ...(query !== undefined ? { query } : {}),
+      lines,
+    };
   }
 
   // --- Tokens ---

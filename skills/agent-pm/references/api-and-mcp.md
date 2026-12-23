@@ -2,10 +2,10 @@
 
 > 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts`、`packages/server/src/service.ts`、`packages/shared/src/schemas.ts` 与 `packages/shared/src/state-machine.ts`。
 
-## 1. 15 个 MCP 工具速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
+## 1. 核心 16 个 MCP 工具速查（端点：`/mcp`，Stateless POST-only Streamable HTTP；另含 16 个 Test Hub 工具）
 
 > 服务端 `/mcp` 为**无状态仅 POST 端点**（`GET` / `DELETE` 会返回 `405 Method Not Allowed` 与 `Allow: POST`），且请求头需携带 `Accept: application/json, text/event-stream` 与 `Authorization: Bearer <TOKEN>`。
-> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 15 个工具 schema，但由各自的 Bearer Token 在服务端强制执行 RBAC 与 `project_ids` 作用域鉴权；调用时务必传对 `ServerName`。
+> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套工具 schema，但由各自的 Bearer Token 在服务端强制执行 RBAC 与 `project_ids` 作用域鉴权；调用时务必传对 `ServerName`。
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端角色 | 关键参数 | 用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -14,16 +14,17 @@
 | 3 | `get_project_context` | `agent-pm-orchestrator` / `agent-pm-worker` | 全部角色 | `project_id`, `slugs?`, `tags?`, `category?` | 按需读取完整 Markdown 上下文块 |
 | 4 | `upsert_project_context` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `slug`, `title`, `category`, `summary`, `content`, `tags` | 新增或更新上下文块 |
 | 5 | `create_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `title`, `description?`, `type?`, `priority?` (`0..3`), `status?` (`draft\|ready\|blocked`), `auto_dispatch?`, `acceptance_criteria?`, `required_capabilities?`, `target_repos?`, `blocked_by?`, `related_to?`, `max_retries?`, `source_submission_id?`, `reporter_name?` | 创建任务并原子分配 Key（如 `SV-1`），支持关联问题收件箱并透传原始提交人 |
-| 6 | `get_task_detail` | `agent-pm-orchestrator` / `agent-pm-worker` | 全部角色 | `task_key`（如 `SV-1` 或 id） | 读取任务全量详情、提交人/来源单号、阻塞链、Run/报告/审计/附件/事件 |
+| 6 | `get_task_detail` | `agent-pm-orchestrator` / `agent-pm-worker` | 全部角色 | `task_key`（如 `SV-1` 或 id） | 读取任务全量详情、提交人/来源单号、阻塞链、Run/报告/审计/完整 `artifacts`（含 `url`/`content_url`/`is_image`/`is_text`）及 `resolved_evidence_refs` 对齐映射/事件 |
 | 7 | `update_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `task_key` + 可更新字段（含 `status`, `auto_dispatch`, `blocked_reason`） | 更新任务属性或状态（遵循任务状态机；`worker` 禁止调用） |
 | 8 | `claim_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `task_key`, `host`, `agent_name`, `conversation_id`, `branch?`, `workspace_path?`, `model?`, `lease_minutes?` | 原子 CAS 领单加锁并创建 Run 租约 |
 | 9 | `heartbeat_run` | `agent-pm-worker`（主控代续租用 `orchestrator`） | 全部角色 | `run_id`, `phase` (`claimed\|coding\|building\|testing`), `note?`, `extend_minutes?` | 上报进度并延长租约过期时间 |
-| 10 | `submit_run_report` | `agent-pm-worker` | 全部角色 | 见第 4 节完整结构 | Worker 提交严格结构化实测报告，任务进入 `in_audit` |
-| 11 | `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 5 节完整结构 | 主控提交三轴审计结论；`pass` 自动置 `done` + `human_verification="pending"` |
-| 12 | `recover_stale_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 回收僵死/异常 Run 并释放任务锁 |
-| 13 | `list_submissions` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` 返回 `403`） | `project_id?`, `status?`（默认 `pending_review`，传 `all` 查全部）, `submitted_by?`, `search?`, `sort?` (`asc\|desc`), `limit?` (`1..200`), `offset?` | 查询问题收件箱列表及附件元信息，严格按 Token `project_ids` 过滤/校验 |
-| 14 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` 返回 `403`） | `submission_id` | 查询单条问题详情（含完整 Markdown 描述、附件元信息及 `download_url`） |
-| 15 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` / `member` 返回 `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?` | 回写审核状态与结论（遵循 7 态审核状态机与敏感信息扫描） |
+| 10 | `upload_run_artifact` | `agent-pm-worker` / `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `run_id`, `filename`, `kind?` (`build_log\|test_log\|screenshot\|diff_stat\|transcript_excerpt\|other`), `mime_type?`, 以及互斥二选一 `content_text` 或 `content_base64` | 上传 Run 证据附件（25MB 上限 `413`、文本/JSON/SVG 敏感信息扫描 `422`、项目作用域校验 `403`），返回 `{ artifact_id, artifact }`，可将 `artifact_id` 或 `filename` 填入 `evidence_refs` |
+| 11 | `submit_run_report` | `agent-pm-worker` | 全部角色 | 见第 5 节完整结构 | Worker 提交严格结构化实测报告，任务进入 `in_audit` |
+| 12 | `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 6 节完整结构 | 主控提交三轴审计结论；`pass` 自动置 `done` + `human_verification="pending"` |
+| 13 | `recover_stale_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 回收僵死/异常 Run 并释放任务锁 |
+| 14 | `list_submissions` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` 返回 `403`） | `project_id?`, `status?`（默认 `pending_review`，传 `all` 查全部）, `submitted_by?`, `search?`, `sort?` (`asc\|desc`), `limit?` (`1..200`), `offset?` | 查询问题收件箱列表及附件元信息，严格按 Token `project_ids` 过滤/校验 |
+| 15 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` 返回 `403`） | `submission_id` | 查询单条问题详情（含完整 Markdown 描述、附件元信息及 `download_url`） |
+| 16 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` / `member` 返回 `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?` | 回写审核状态与结论（遵循 7 态审核状态机与敏感信息扫描） |
 
 ### 1.1 `get_project_snapshot` 新增/扩展字段说明
 
@@ -64,7 +65,8 @@
 | 真机反馈（人工） | `POST /api/tasks/:key/feedback` | 限 `admin`；`action`: `verified` / `reopen` / `file_bug` |
 | 心跳 / 回收 | `POST /api/runs/:runId/heartbeat`、`POST /api/runs/:runId/recover` | 续租或释放僵死锁（回收限 `admin`/`orchestrator`） |
 | 提交报告 / 审计 | `POST /api/runs/:runId/report`、`POST /api/runs/:runId/audit` | 严格 Schema + 敏感扫描（审计限 `admin`/`orchestrator`） |
-| 上传 / 下载 Run 证据附件 | `POST /api/runs/:runId/artifacts`、`GET /api/artifacts/:id` | 上限 25MB；返回文件流与 `X-Content-SHA256` |
+| 上传 / 下载 Run 证据附件 | `POST /api/runs/:runId/artifacts`、`GET /api/artifacts/:id` | 上传限 `admin`/`orchestrator`/`worker`（上限 25MB，支持 `multipart/form-data` 或 JSON `content_text`/`content_base64`，文本/JSON/SVG 自动敏感扫描 `422`）；读取兼容 Cookie（`admin`/`member`）与 Bearer Token（按 `project_ids` 隔离，越权 `403`）；安全图片（`png/jpeg/webp/gif`）默认 `inline` + `X-Content-Type-Options: nosniff`，`?download=1` 触发 `attachment`，`svg` 强制 `attachment` 防 XSS |
+| 大日志/文本分页读取 | `GET /api/artifacts/:id/content?page=1&page_size=200&tail=true&q=...` | 兼容 Cookie（`admin`/`member`）与 Bearer Token（`admin`/`orchestrator`/`worker`），越权 `403`；支持 `page`（1-based）、`page_size`（默认 200，上限 1000 自动裁剪）、`tail=true`（直达尾页）、`q`（关键词过滤并保留原始行号 `line_number`）；流式按行读取防爆内存，非文本/二进制附件返回 `415 UNSUPPORTED_ARTIFACT_CONTENT_TYPE` |
 
 ### 2.2 问题收件箱（Submissions）与附件接口
 

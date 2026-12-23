@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import {
   AcceptanceCriterionSchema,
+  ArtifactKindSchema,
   BuildResultSchema,
   ClaimTaskSchema,
   ContextCategorySchema,
@@ -31,7 +32,7 @@ import {
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
 import { HttpError, isHttpError } from './errors.js';
-import type { AgentPmService } from './service.js';
+import { MAX_ARTIFACT_BYTES, type AgentPmService } from './service.js';
 import type { TestHubService } from './test-hub.js';
 
 function jsonResult(data: unknown) {
@@ -233,7 +234,32 @@ export function createMcpServer(
       runTool(() => service.heartbeatRun(run_id, hbInput, actor)),
   );
 
-  // 10. submit_run_report
+  // 10. upload_run_artifact
+  server.registerTool(
+    'upload_run_artifact',
+    {
+      description:
+        'Upload an evidence artifact (log/JSON/text via content_text, or screenshot/binary via content_base64 — mutually exclusive) to an agent run. Enforces 25MB max size (413), secret scanning on filenames and text/JSON/SVG payloads (422), and project_ids scope (403). Returns { artifact_id, artifact } so the worker can reference artifact_id or filename in submit_run_report.evidence_refs.',
+      inputSchema: {
+        run_id: z.string().min(1),
+        kind: ArtifactKindSchema.optional(),
+        filename: z.string().min(1).max(200),
+        mime_type: z.string().max(120).optional(),
+        content_text: z.string().optional(),
+        content_base64: z.string().min(1).optional(),
+      },
+    },
+    async ({ run_id, ...artifactInput }) =>
+      runTool(() => {
+        const artifact = service.uploadRunArtifact(run_id, artifactInput, actor);
+        return {
+          artifact_id: artifact.id,
+          artifact,
+        };
+      }),
+  );
+
+  // 11. submit_run_report
   server.registerTool(
     'submit_run_report',
     {
@@ -620,9 +646,12 @@ export async function handleMcpRequest(
   }
 
   const server = createMcpServer(service, actor, testHub);
+  // Allow up to 25MB binary (base64 ~33.4MB) + JSON-RPC framing so upload_run_artifact
+  // and upload_test_artifact honor MAX_ARTIFACT_BYTES (25MB) rather than MCP SDK's 4MB default.
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
+    maxRequestBodySize: Math.ceil(MAX_ARTIFACT_BYTES * 1.4) + 2 * 1024 * 1024,
   });
 
   await server.connect(transport);
