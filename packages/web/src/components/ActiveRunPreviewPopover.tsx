@@ -18,6 +18,7 @@ import {
   type TaskType,
 } from '@agent-pm/shared';
 import { api } from '../api';
+import { buildTaskHref, isPlainLeftClick } from '../routing';
 import { formatRemainingSeconds } from '../utils';
 import { PriorityBadge, RunStatusBadge, TaskTypeBadge } from './Badges';
 
@@ -409,19 +410,22 @@ export function ActiveRunPreviewPopover({
         <span className="text-[11px] text-slate-500 hidden md:inline">
           按 <kbd className="font-mono px-1 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">Esc</kbd> 或点击空白处关闭
         </span>
-        <button
-          type="button"
+        <a
+          href={buildTaskHref(run.task_key)}
           data-testid="run-preview-view-detail-btn"
-          onClick={() => {
-            const key = run.task_key;
-            onClose();
-            onOpenDetail(key);
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              const key = run.task_key;
+              onClose();
+              onOpenDetail(key);
+            }
           }}
           className="w-full md:w-auto min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0 shadow-sm"
         >
           <span>查看详情</span>
           <ArrowUpRight className="w-3.5 h-3.5" />
-        </button>
+        </a>
       </div>
     </>
   );

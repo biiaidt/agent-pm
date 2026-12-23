@@ -1144,7 +1144,15 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return handleMcpRequest(c.req.raw, service, actor, testHub);
   });
 
+  app.all('/mcp/*', (c) => {
+    return c.json({ error: 'NOT_FOUND', message: `No MCP route for ${c.req.method} ${c.req.path}` }, 404);
+  });
+
   // Unknown API routes return 404 JSON rather than SPA index.html
+  app.all('/api', (c) => {
+    return c.json({ error: 'NOT_FOUND', message: `No API route for ${c.req.method} ${c.req.path}` }, 404);
+  });
+
   app.all('/api/*', (c) => {
     return c.json({ error: 'NOT_FOUND', message: `No API route for ${c.req.method} ${c.req.path}` }, 404);
   });

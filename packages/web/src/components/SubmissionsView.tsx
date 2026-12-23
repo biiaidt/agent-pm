@@ -28,6 +28,7 @@ import type {
   TaskDTO,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { buildTaskHref, isPlainLeftClick } from '../routing';
 import {
   formatBytes,
   formatDateTime,
@@ -497,25 +498,38 @@ export function SubmissionsView({
                         onClick={(e) => e.stopPropagation()}
                       >
                         {sub.linked_task_keys.map((key) => (
-                          <button
+                          <a
                             key={key}
-                            type="button"
-                            onClick={() => onSelectTask(key)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/12 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
+                            href={buildTaskHref(key)}
+                            data-testid={`mobile-submission-task-link-${key}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                onSelectTask(key);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 min-h-[36px] px-2 py-1 rounded-md bg-emerald-500/12 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
                           >
                             <ExternalLink className="w-3 h-3" />
                             {key}
-                          </button>
+                          </a>
                         ))}
                         {sub.duplicate_of_task_key && (
-                          <button
-                            type="button"
-                            onClick={() => onSelectTask(sub.duplicate_of_task_key!)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
+                          <a
+                            href={buildTaskHref(sub.duplicate_of_task_key)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                onSelectTask(sub.duplicate_of_task_key!);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 min-h-[36px] px-2 py-1 rounded-md bg-indigo-500/15 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
                           >
                             <Link2 className="w-3 h-3" />
                             重复: {sub.duplicate_of_task_key}
-                          </button>
+                          </a>
                         )}
                       </div>
                     )}
@@ -575,25 +589,38 @@ export function SubmissionsView({
                     onClick={(e) => e.stopPropagation()}
                   >
                     {sub.linked_task_keys.map((key) => (
-                      <button
+                      <a
                         key={key}
-                        type="button"
-                        onClick={() => onSelectTask(key)}
+                        href={buildTaskHref(key)}
+                        data-testid={`submission-task-link-${key}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isPlainLeftClick(e)) {
+                            e.preventDefault();
+                            onSelectTask(key);
+                          }
+                        }}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-[11px] font-mono font-semibold text-emerald-300 cursor-pointer"
                       >
                         <ExternalLink className="w-3 h-3" />
                         {key}
-                      </button>
+                      </a>
                     ))}
                     {sub.duplicate_of_task_key && (
-                      <button
-                        type="button"
-                        onClick={() => onSelectTask(sub.duplicate_of_task_key!)}
+                      <a
+                        href={buildTaskHref(sub.duplicate_of_task_key)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isPlainLeftClick(e)) {
+                            e.preventDefault();
+                            onSelectTask(sub.duplicate_of_task_key!);
+                          }
+                        }}
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-[11px] font-mono font-semibold text-indigo-300 cursor-pointer"
                       >
                         <Link2 className="w-3 h-3" />
                         重复: {sub.duplicate_of_task_key}
-                      </button>
+                      </a>
                     )}
                   </div>
                 </div>
@@ -829,18 +856,21 @@ export function SubmissionsView({
                       <div className="text-[11px] text-slate-400">关联正式 Ticket：</div>
                       <div className="flex flex-wrap gap-2">
                         {selectedSubmission.linked_task_keys.map((key) => (
-                          <button
+                          <a
                             key={key}
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(null);
-                              onSelectTask(key);
+                            href={buildTaskHref(key)}
+                            onClick={(e) => {
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                setSelectedId(null);
+                                onSelectTask(key);
+                              }
                             }}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-xs font-mono font-semibold text-emerald-300 cursor-pointer"
+                            className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-emerald-500/12 hover:bg-emerald-500/20 border border-emerald-500/35 text-xs font-mono font-semibold text-emerald-300 cursor-pointer"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
                             打开 {key}
-                          </button>
+                          </a>
                         ))}
                       </div>
                     </div>
@@ -852,17 +882,20 @@ export function SubmissionsView({
                       <div className="text-[11px] text-slate-400">重复指向：</div>
                       <div className="flex flex-wrap gap-2">
                         {selectedSubmission.duplicate_of_task_key && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedId(null);
-                              onSelectTask(selectedSubmission.duplicate_of_task_key!);
+                          <a
+                            href={buildTaskHref(selectedSubmission.duplicate_of_task_key)}
+                            onClick={(e) => {
+                              if (isPlainLeftClick(e)) {
+                                e.preventDefault();
+                                setSelectedId(null);
+                                onSelectTask(selectedSubmission.duplicate_of_task_key!);
+                              }
                             }}
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-xs font-mono font-semibold text-indigo-300 cursor-pointer"
+                            className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-xs font-mono font-semibold text-indigo-300 cursor-pointer"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
                             原正式单 {selectedSubmission.duplicate_of_task_key}
-                          </button>
+                          </a>
                         )}
                         {selectedSubmission.duplicate_of_submission_id && (
                           <button

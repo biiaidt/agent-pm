@@ -22,6 +22,7 @@ import type {
   TaskType,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { buildTaskHref, isPlainLeftClick } from '../routing';
 import {
   formatRelativeTime,
   formatRemainingSeconds,
@@ -675,7 +676,7 @@ export function CockpitView({
                   type="button"
                   data-testid={`cockpit-tab-${tab.key}`}
                   onClick={() => onTabChange(tab.key)}
-                  className={`inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-full md:rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 md:px-2.5 py-2 md:py-1.5 rounded-full md:rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer shrink-0 ${
                     active
                       ? 'bg-[#161c28] text-slate-100 border border-sky-500/45 md:border-[#2d394f]'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-[#232c3d]/60 md:border-transparent'
@@ -795,9 +796,20 @@ export function CockpitView({
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                       <PriorityBadge priority={task.priority} />
-                      <span className="font-mono text-xs font-bold text-sky-400 shrink-0">
+                      <a
+                        href={buildTaskHref(task.key)}
+                        data-testid={`mobile-task-link-${task.key}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isPlainLeftClick(e)) {
+                            e.preventDefault();
+                            onSelectTask(task.key);
+                          }
+                        }}
+                        className="font-mono text-xs font-bold text-sky-400 hover:underline shrink-0"
+                      >
                         {task.key}
-                      </span>
+                      </a>
                       <TaskTypeBadge type={task.type} />
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -934,7 +946,20 @@ export function CockpitView({
                         <PriorityBadge priority={task.priority} />
                       </td>
                       <td className="py-2.5 px-3 font-mono text-xs font-semibold text-sky-400 group-hover:text-sky-300 whitespace-nowrap">
-                        {task.key}
+                        <a
+                          href={buildTaskHref(task.key)}
+                          data-testid={`task-link-${task.key}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (isPlainLeftClick(e)) {
+                              e.preventDefault();
+                              onSelectTask(task.key);
+                            }
+                          }}
+                          className="hover:underline"
+                        >
+                          {task.key}
+                        </a>
                       </td>
                       <td className="py-2.5 px-3">
                         <TaskTypeBadge type={task.type} />

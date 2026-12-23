@@ -42,6 +42,7 @@ import type {
   TestStageProgress,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { buildTaskHref, isPlainLeftClick } from '../routing';
 import {
   copyToClipboard,
   formatBytes,
@@ -758,15 +759,20 @@ export function TestRunDetailView({
                   {f.case_key}
                 </button>
                 {f.linked_task_keys.map((tk) => (
-                  <button
+                  <a
                     key={tk}
-                    type="button"
-                    onClick={() => onSelectTask(tk)}
+                    href={buildTaskHref(tk)}
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectTask(tk);
+                      }
+                    }}
                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 font-mono text-[11px] text-emerald-300 cursor-pointer"
                   >
                     <Link2 className="w-3 h-3" />
                     {tk}
-                  </button>
+                  </a>
                 ))}
               </div>
             ))}
@@ -884,11 +890,16 @@ export function TestRunDetailView({
                             <div className="text-[10px] text-slate-400">关联修复 Ticket：</div>
                             <div className="flex flex-wrap gap-1.5">
                               {roundTasks.map((lt) => (
-                                <button
+                                <a
                                   key={lt.key}
-                                  type="button"
+                                  href={buildTaskHref(lt.key)}
                                   data-testid={`lineage-ticket-btn-${lt.key}`}
-                                  onClick={() => onSelectTask(lt.key)}
+                                  onClick={(e) => {
+                                    if (isPlainLeftClick(e)) {
+                                      e.preventDefault();
+                                      onSelectTask(lt.key);
+                                    }
+                                  }}
                                   className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-2 py-1 rounded-lg bg-[#11161f] hover:bg-[#1e2738] border border-emerald-500/35 text-[11px] cursor-pointer max-w-full"
                                 >
                                   <Link2 className="w-3 h-3 text-emerald-400 shrink-0" />
@@ -896,7 +907,7 @@ export function TestRunDetailView({
                                     {lt.key}
                                   </span>
                                   <TaskStatusBadge status={lt.status} />
-                                </button>
+                                </a>
                               ))}
                             </div>
                           </div>
@@ -1118,19 +1129,22 @@ export function TestRunDetailView({
                                   </span>
                                 )}
                                 {exec.linked_task_keys.map((tk) => (
-                                  <button
+                                  <a
                                     key={tk}
-                                    type="button"
+                                    href={buildTaskHref(tk)}
                                     data-testid={`node-ticket-chip-${tk}`}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      onSelectTask(tk);
+                                      if (isPlainLeftClick(e)) {
+                                        e.preventDefault();
+                                        onSelectTask(tk);
+                                      }
                                     }}
                                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 font-mono font-semibold text-emerald-300 cursor-pointer"
                                   >
                                     <Link2 className="w-2.5 h-2.5" />
                                     {tk}
-                                  </button>
+                                  </a>
                                 ))}
                               </div>
                             </div>
@@ -1233,19 +1247,22 @@ export function TestRunDetailView({
                                   </span>
                                 )}
                                 {exec.linked_task_keys.map((tk) => (
-                                  <button
+                                  <a
                                     key={tk}
-                                    type="button"
+                                    href={buildTaskHref(tk)}
                                     data-testid={`node-ticket-chip-${tk}`}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      onSelectTask(tk);
+                                      if (isPlainLeftClick(e)) {
+                                        e.preventDefault();
+                                        onSelectTask(tk);
+                                      }
                                     }}
                                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 font-mono font-semibold text-emerald-300 cursor-pointer"
                                   >
                                     <Link2 className="w-2.5 h-2.5" />
                                     {tk}
-                                  </button>
+                                  </a>
                                 ))}
                               </div>
                             </div>
@@ -1464,11 +1481,16 @@ export function TestRunDetailView({
                           {exec.linked_task_keys.map((tk) => {
                             const taskObj = tasksMap.get(tk.toUpperCase());
                             return (
-                              <button
+                              <a
                                 key={tk}
-                                type="button"
+                                href={buildTaskHref(tk)}
                                 data-testid={`drawer-ticket-link-${tk}`}
-                                onClick={() => onSelectTask(tk)}
+                                onClick={(e) => {
+                                  if (isPlainLeftClick(e)) {
+                                    e.preventDefault();
+                                    onSelectTask(tk);
+                                  }
+                                }}
                                 className="w-full min-h-[44px] p-3 rounded-xl bg-[#0b0e14] hover:bg-[#161c28] border border-emerald-500/35 flex items-center justify-between gap-2.5 text-left transition cursor-pointer"
                               >
                                 <div className="min-w-0 space-y-1">
@@ -1496,7 +1518,7 @@ export function TestRunDetailView({
                                   打开详情
                                   <ExternalLink className="w-3.5 h-3.5" />
                                 </span>
-                              </button>
+                              </a>
                             );
                           })}
                         </div>

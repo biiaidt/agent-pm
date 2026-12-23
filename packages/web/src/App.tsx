@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutDashboard,
   FlaskConical,
@@ -26,6 +26,7 @@ import type {
   TaskDTO,
 } from '@agent-pm/shared';
 import { api, setUnauthorizedHandler } from './api';
+import { buildTaskHref, parseTaskRoute } from './routing';
 import { isTypingTarget } from './utils';
 import { LoginView } from './components/LoginView';
 import { CreateProjectModal } from './components/CreateProjectModal';
@@ -33,7 +34,7 @@ import { SubmitIssueModal } from './components/SubmitIssueModal';
 import { SubmissionsView } from './components/SubmissionsView';
 import { CockpitView, type QueueTab } from './components/CockpitView';
 import { TestHubView } from './components/TestHubView';
-import { TaskDetailPanel } from './components/TaskDetailPanel';
+import { TaskDetailPage } from './components/TaskDetailPage';
 import { ProjectContextView } from './components/ProjectContextView';
 import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
@@ -59,6 +60,10 @@ export default function App() {
 
   const [projects, setProjects] = useState<ProjectDTO[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      const fromUrl = parseTaskRoute(window.location.pathname)?.projectId;
+      if (fromUrl) return fromUrl;
+    }
     try {
       return localStorage.getItem(STORAGE_PROJECT_KEY);
     } catch {
@@ -74,7 +79,11 @@ export default function App() {
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
   const [loadingData, setLoadingData] = useState(false);
 
-  const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(null);
+  const [routeTaskKey, setRouteTaskKey] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return parseTaskRoute(window.location.pathname)?.taskKey ?? null;
+  });
+  const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
   const [showSubmitIssue, setShowSubmitIssue] = useState(false);
   const [editingSubmission, setEditingSubmission] = useState<SubmissionDTO | null>(null);
@@ -86,6 +95,51 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const isAdmin = userRole === 'admin';
+
+  // Sync browser Back / Forward (popstate) with standalone /tasks/:key route
+  useEffect(() => {
+    function handlePopState() {
+      const parsed = parseTaskRoute(window.location.pathname);
+      if (parsed) {
+        setRouteTaskKey(parsed.taskKey);
+        if (parsed.projectId) {
+          setActiveProjectId(parsed.projectId);
+        }
+      } else {
+        setRouteTaskKey(null);
+      }
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const exitTaskRouteToRoot = useCallback(() => {
+    if (
+      typeof window !== 'undefined' &&
+      parseTaskRoute(window.location.pathname) !== null
+    ) {
+      window.history.pushState({}, '', '/');
+    }
+    setRouteTaskKey(null);
+  }, []);
+
+  const navigateToTask = useCallback((rawKey: string) => {
+    const normalized = rawKey.trim().toUpperCase();
+    if (!normalized) return;
+    const nextHref = buildTaskHref(normalized);
+    if (typeof window !== 'undefined' && window.location.pathname !== nextHref) {
+      window.history.pushState({ taskKey: normalized }, '', nextHref);
+    }
+    setRouteTaskKey(normalized);
+    setMobileMenuOpen(false);
+    workspaceScrollRef.current?.scrollTo({ top: 0 });
+  }, []);
+
+  const handleBackFromTaskDetail = useCallback(() => {
+    exitTaskRouteToRoot();
+    setNav((prev) => (prev === 'cockpit' || prev === 'device_test' ? prev : 'cockpit'));
+    workspaceScrollRef.current?.scrollTo({ top: 0 });
+  }, [exitTaskRouteToRoot]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -214,11 +268,12 @@ export default function App() {
     setProjects([]);
     setSnapshot(null);
     setTasks([]);
-    setSelectedTaskKey(null);
+    exitTaskRouteToRoot();
     setNav('cockpit');
   }
 
   function handleNavClick(next: NavView) {
+    exitTaskRouteToRoot();
     setNav(next);
     setMobileMenuOpen(false);
     if (next === 'device_test') {
@@ -327,7 +382,7 @@ export default function App() {
               value={activeProjectId ?? ''}
               onChange={(e) => {
                 setActiveProjectId(e.target.value);
-                setSelectedTaskKey(null);
+                exitTaskRouteToRoot();
                 setMobileMenuOpen(false);
               }}
               className="w-full min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-medium text-slate-100 focus:outline-none focus:border-sky-500/70"
@@ -385,8 +440,8 @@ export default function App() {
           <button
             type="button"
             onClick={() => handleNavClick('cockpit')}
-            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
-              nav === 'cockpit'
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium cursor-pointer ${
+              !routeTaskKey && nav === 'cockpit'
                 ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                 : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
             }`}
@@ -585,7 +640,7 @@ export default function App() {
                 value={activeProjectId ?? ''}
                 onChange={(e) => {
                   setActiveProjectId(e.target.value);
-                  setSelectedTaskKey(null);
+                  exitTaskRouteToRoot();
                 }}
                 className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl bg-[#11161f] border border-[#232c3d] text-sm font-medium text-slate-100 focus:outline-none focus:border-sky-500/70 truncate"
               >
@@ -637,19 +692,21 @@ export default function App() {
         <header className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4">
           <div className="min-w-0 flex items-center gap-3">
             <h1 className="text-sm font-semibold text-slate-100 truncate">
-              {nav === 'users'
-                ? '用户与权限管理'
-                : nav === 'tokens'
-                  ? '接入与 Token 管理'
-                  : nav === 'test_hub'
-                    ? `${activeProject?.name ?? '项目'} · Test Hub 发版测试中心`
-                    : nav === 'submissions'
-                    ? `${activeProject?.name ?? '项目'} · 问题反馈与我的提交`
-                    : nav === 'context'
-                      ? `${activeProject?.name ?? '项目'} · 配置与上下文`
-                      : nav === 'device_test'
-                        ? `${activeProject?.name ?? '项目'} · 待真机试测`
-                        : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
+              {routeTaskKey
+                ? `${activeProject?.name ?? 'Agent PM'} · 任务详情 / ${routeTaskKey}`
+                : nav === 'users'
+                  ? '用户与权限管理'
+                  : nav === 'tokens'
+                    ? '接入与 Token 管理'
+                    : nav === 'test_hub'
+                      ? `${activeProject?.name ?? '项目'} · Test Hub 发版测试中心`
+                      : nav === 'submissions'
+                        ? `${activeProject?.name ?? '项目'} · 问题反馈与我的提交`
+                        : nav === 'context'
+                          ? `${activeProject?.name ?? '项目'} · 配置与上下文`
+                          : nav === 'device_test'
+                            ? `${activeProject?.name ?? '项目'} · 待真机试测`
+                            : `${activeProject?.name ?? 'Agent PM'} · 态势与任务`}
             </h1>
             {activeProject && nav !== 'tokens' && nav !== 'users' && (
               <span className="inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400">
@@ -677,9 +734,37 @@ export default function App() {
         </header>
 
         {/* Scrollable Workspace */}
-        <div className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 md:p-6">
+        <div
+          ref={workspaceScrollRef}
+          className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 md:p-6"
+        >
           <div className="max-w-[1440px] mx-auto min-w-0">
-            {nav === 'users' && isAdmin ? (
+            {routeTaskKey ? (
+              <TaskDetailPage
+                taskKey={routeTaskKey}
+                project={activeProject}
+                isAdmin={isAdmin}
+                onBackToList={handleBackFromTaskDetail}
+                onSelectTask={navigateToTask}
+                onSelectSubmission={(subId) => {
+                  exitTaskRouteToRoot();
+                  setNav('submissions');
+                  setFocusSubmissionId(subId);
+                }}
+                onSelectTestExecution={(ttId, execId) => {
+                  exitTaskRouteToRoot();
+                  setNav('test_hub');
+                  setFocusTestRunTaskId(ttId);
+                  setFocusTestExecutionId(execId);
+                }}
+                onProjectResolved={(pid) => {
+                  setActiveProjectId((prev) => (prev === pid ? prev : pid));
+                }}
+                onTaskChanged={() => {
+                  if (activeProjectId) void loadProjectData(activeProjectId, true);
+                }}
+              />
+            ) : nav === 'users' && isAdmin ? (
               <UsersView projects={projects} currentUserId={currentUserId} />
             ) : nav === 'tokens' && isAdmin ? (
               <TokensMcpView
@@ -726,7 +811,7 @@ export default function App() {
                   setFocusTestRunTaskId(null);
                   setFocusTestExecutionId(null);
                 }}
-                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onSelectTask={navigateToTask}
                 onDataMutated={() => {
                   if (activeProjectId) void loadProjectData(activeProjectId, true);
                 }}
@@ -747,7 +832,7 @@ export default function App() {
                   setEditingSubmission(sub);
                   setShowSubmitIssue(true);
                 }}
-                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onSelectTask={navigateToTask}
                 onSubmissionsChanged={() => {
                   if (activeProjectId) void loadProjectData(activeProjectId, true);
                 }}
@@ -786,7 +871,7 @@ export default function App() {
                     setNav('cockpit');
                   }
                 }}
-                onSelectTask={(key) => setSelectedTaskKey(key)}
+                onSelectTask={navigateToTask}
                 onRefresh={() => {
                   if (activeProjectId) void loadProjectData(activeProjectId, false);
                 }}
@@ -952,30 +1037,7 @@ export default function App() {
             }
             setNav('submissions');
             setFocusSubmissionId(saved.id);
-          }}
-        />
-      )}
-
-      {activeProject && selectedTaskKey && (
-        <TaskDetailPanel
-          taskKey={selectedTaskKey}
-          project={activeProject}
-          isAdmin={isAdmin}
-          onClose={() => setSelectedTaskKey(null)}
-          onSelectTask={(key) => setSelectedTaskKey(key)}
-          onSelectSubmission={(subId) => {
-            setSelectedTaskKey(null);
-            setNav('submissions');
-            setFocusSubmissionId(subId);
-          }}
-          onSelectTestExecution={(ttId, execId) => {
-            setSelectedTaskKey(null);
-            setNav('test_hub');
-            setFocusTestRunTaskId(ttId);
-            setFocusTestExecutionId(execId);
-          }}
-          onTaskChanged={() => {
-            void loadProjectData(activeProject.id, true);
+            exitTaskRouteToRoot();
           }}
         />
       )}

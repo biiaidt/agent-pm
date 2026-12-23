@@ -2,6 +2,7 @@ import type {
   ActorRole,
   AgentRunDTO,
   ApiTokenDTO,
+  ArtifactContentResponse,
   ChangePasswordInput,
   ContextBlockDTO,
   CreateProjectInput,
@@ -340,6 +341,26 @@ export const api = {
           method: 'POST',
           body: input,
         },
+      ),
+  },
+
+  artifacts: {
+    content: (
+      artifactId: string,
+      params?: {
+        page?: number;
+        page_size?: number;
+        tail?: boolean;
+        q?: string;
+      },
+    ) =>
+      request<ArtifactContentResponse>(
+        `/api/artifacts/${encodeURIComponent(artifactId)}/content${buildQuery({
+          page: params?.page !== undefined ? String(params.page) : undefined,
+          page_size: params?.page_size !== undefined ? String(params.page_size) : undefined,
+          tail: params?.tail ? 'true' : undefined,
+          q: params?.q !== undefined && params.q.length > 0 ? params.q : undefined,
+        })}`,
       ),
   },
 
