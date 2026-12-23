@@ -4,12 +4,13 @@
 
 ## 核心能力
 
-- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势与 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
+- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势（含 `active_runs` / `stale_runs` 轻量任务预览字段与 `pending_submissions_count`）及 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
+- **问题收件箱（Submission）与 AI 分拣审核闭环**：多用户成员可在 Web 端提交问题与截图/日志附件（单文件上限 10MB、文本附件自动敏感扫描），经 7 态审核状态机（`pending_review` / `in_review` / `approved` / `rejected` / `already_resolved` / `duplicate` / `withdrawn`）流转；具备项目 `project_ids` 权限的 AI 分拣 Agent 可通过 MCP / REST / CLI 拉取待审队列、查重拆解、调用 `create_task(source_submission_id)` 建正式单并透传原始提交人，再回写审核结论。
 - **原子领单与租约回收**：`claim_task` 使用 SQLite `BEGIN IMMEDIATE` 原子抢占锁 + 并发上限控制 + `lease_expires_at` 租约 TTL；超时任务进入 `stale_runs` 并支持安全回收。
 - **强制结构化实测报告**：Worker 提交报告须通过 Zod 强校验（需求逐条对照矩阵、强制声明与需求的实现差异或 `no_diff_confirmed`、编译命令与退出码、L1/L2/L3 分层实测、`diff_summary` 与 `conversation_id`），并自动进行敏感信息扫描（发现泄漏返回 `422`）。
 - **三轴防造假审计与完全自动放行**：Orchestrator 提交合理性 / 遗漏 / 真实性（`transcript.jsonl` + 证据）审计结论。审计 `pass` 时任务**自动流转至 `done` 并标为 `human_verification = "pending"`**，进入控制台「待真机试测」队列。
 - **真机反馈闭环**：在 Web 控制台一键执行「真机实测通过」、「有问题：回炉重做」或「有问题：提关联 Bug」。
-- **内置 MCP Streamable HTTP（`/mcp`）**：无状态 HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入。
+- **内置 MCP Streamable HTTP（`/mcp`，15 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）。
 
 ## 环境要求
 
@@ -18,7 +19,7 @@
 ## 快速启动（本机 / 局域网）
 
 ```bash
-cd /Users/sunjiangtao/Code/agent-pm
+cd <AGENT_PM_REPO_DIR>
 npm install
 npm run build
 
@@ -42,9 +43,12 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 | --- | --- | --- |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `3200` | 监听端口 |
-| `DATA_DIR` | `./data` | SQLite 数据库、会话密钥、证据附件目录 |
-| `ADMIN_PASSWORD` | `agent-pm-dev` | Web 控制台管理员登录口令 |
+| `DATA_DIR` | `./data` | SQLite 数据库、会话密钥、证据与问题附件目录 |
+| `ADMIN_USERNAME` | `admin` | 初始管理员登录用户名 |
+| `ADMIN_DISPLAY_NAME` | `管理员` | 初始管理员展示名称 |
+| `ADMIN_PASSWORD` | `agent-pm-dev` | 初始管理员登录口令 |
 | `COOKIE_SECURE` | `false` | 公网 HTTPS 部署时设为 `true` |
+| `TRUST_PROXY` | `true` | 反向代理部署下信任 `X-Forwarded-*` 请求头 |
 | `PUBLIC_BASE_URL` | `http://localhost:3200` | 对外展示的基准 URL |
 
 ## Antigravity MCP 接入示例（双角色隔离推荐）
@@ -70,14 +74,14 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 }
 ```
 
-> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`）。
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 15 个 MCP 工具（含问题收件箱 `list_submissions`、`get_submission_detail`、`review_submission`）。完整 REST / MCP 参考、7 态审核状态机与 AI 分拣协同流程详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
 
 ## 内置 Skills 与 30 秒长期循环
 
 仓库 `skills/` 目录提供三套可直接跨机复用的 Skill：
-- `agent-pm`：`agent-pm` 控制面完整协同协议（双角色 MCP/REST 连接解析、渐进式上下文、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范）。
+- `agent-pm`：`agent-pm` 控制面完整协同协议（双角色 MCP/REST 连接解析、渐进式上下文、问题收件箱 AI 分拣流程、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范）。
 - `agent-pm-loop`：基于 `schedule(DurationSeconds=30, TimerCondition="any")` 自续期定时器的 30 秒长期自治巡检与调度循环（子 Agent 完工零延迟唤醒、落盘 `scratch/loop-state.json` 抗 `/compact`、静默心跳保洁）。
-- `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 任意外部 Agent** 的轻量提单与查进度技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，只负责建单、查状态与转达真机反馈，不执行代码、不抢单、不审计）。
+- `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 外部提单与 AI 分拣 Agent** 的轻量技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持建单并透传 `source_submission_id` / `reporter_name`、查态势与 `pending_submissions_count`、问题收件箱查询/附件读取/审核回写，以及转达真机反馈；不执行代码、不抢单、不审计）。
 
 在另一台机器（Mac / Windows）安装到全局技能目录：
 

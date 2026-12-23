@@ -13,6 +13,15 @@ const DEFAULT_URL = 'http://127.0.0.1:3200';
 const VALID_TYPES = new Set(['feature', 'improvement', 'bug', 'chore']);
 const VALID_CREATE_STATUSES = new Set(['draft', 'ready', 'blocked']);
 const VALID_FEEDBACK_ACTIONS = new Set(['verified', 'reopen', 'file_bug']);
+const VALID_REVIEW_STATUSES = new Set([
+  'pending_review',
+  'in_review',
+  'approved',
+  'rejected',
+  'already_resolved',
+  'duplicate',
+]);
+const VALID_SORTS = new Set(['asc', 'desc']);
 
 function printJson(data, code = 0) {
   process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
@@ -26,8 +35,8 @@ function fail(error, message, extra = {}, code = 1) {
 function parseArgs(argv) {
   const command = argv[0];
   const flags = {};
-  const multi = new Set(['ac', 'cap', 'repo', 'blocked-by', 'related-to']);
-  const boolFlags = new Set(['json-stdin', 'help']);
+  const multi = new Set(['ac', 'cap', 'repo', 'blocked-by', 'related-to', 'linked-task']);
+  const boolFlags = new Set(['json-stdin', 'help', 'all-projects']);
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -173,7 +182,7 @@ async function apiRequest(cfg, apiPath, { method = 'GET', body, auth = true } = 
       extra.hint = 'Check AGENT_PM_TOKEN or ~/.agent-pm/ticket.json token validity.';
     } else if (res.status === 403) {
       extra.hint =
-        'Insufficient token role or project_ids scope. Use orchestrator for tickets/status, or admin for real-device feedback.';
+        'Insufficient token role or project_ids scope. Use orchestrator/admin within allowed project_ids for tickets & submission triage, or admin for real-device feedback.';
     } else if (res.status === 422) {
       extra.hint = 'Payload rejected by validation or secret scanner. Remove any keys/passwords/tokens.';
     }
@@ -259,8 +268,57 @@ function summarizeTask(t) {
     retry_count: t.retry_count,
     blocked_by: t.blocked_by,
     blocked_reason: t.blocked_reason,
+    source_submission_id: t.source_submission_id ?? null,
+    reporter_name: t.reporter_name ?? t.created_by_name ?? null,
     updated_at: t.updated_at,
   };
+}
+
+function summarizeSubmission(s) {
+  if (!s) return null;
+  return {
+    id: s.id,
+    project_id: s.project_id,
+    title: s.title,
+    category: s.category,
+    status: s.status,
+    submitted_by_name: s.submitted_by_name,
+    submitted_by_deleted: Boolean(s.submitted_by_deleted),
+    reviewed_by_role: s.reviewed_by_role ?? null,
+    reviewed_by_name: s.reviewed_by_name ?? null,
+    reviewed_at: s.reviewed_at ?? null,
+    review_note: s.review_note ?? null,
+    linked_task_keys: Array.isArray(s.linked_task_keys) ? s.linked_task_keys : [],
+    duplicate_of_task_key: s.duplicate_of_task_key ?? null,
+    duplicate_of_submission_id: s.duplicate_of_submission_id ?? null,
+    attachments_count: Array.isArray(s.attachments) ? s.attachments.length : 0,
+    attachments: Array.isArray(s.attachments)
+      ? s.attachments.map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          mime_type: a.mime_type,
+          size_bytes: a.size_bytes,
+          sha256: a.sha256,
+          download_url: a.download_url,
+        }))
+      : [],
+    created_at: s.created_at,
+    updated_at: s.updated_at,
+  };
+}
+
+function parseNonNegIntFlag(val, name, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (val === undefined) return undefined;
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    fail(
+      'INVALID_INTEGER',
+      `Flag --${name} must be an integer between ${min} and ${max}, got "${val}"`,
+      {},
+      2,
+    );
+  }
+  return n;
 }
 
 function printUsage() {
@@ -270,15 +328,23 @@ Usage:
   node ticket-cli.mjs health [--url URL] [--config FILE]
   node ticket-cli.mjs projects [--url URL] [--config FILE]
   node ticket-cli.mjs status [--project ID]
-  node ticket-cli.mjs list [--project ID] [--status S] [--human-verification V] [--type T] [--search Q]
+  node ticket-cli.mjs list [--project ID] [--status S] [--human-verification V] [--type T] [--reporter STR] [--search Q]
   node ticket-cli.mjs get --key TASK_KEY
   node ticket-cli.mjs create [--project ID] --title STR [--desc STR] [--type feature|improvement|bug|chore]
                              [--priority 0..3|P0..P3] [--status ready|draft|blocked] [--auto-dispatch true|false]
                              [--ac STR]... [--cap STR]... [--repo STR]... [--blocked-by KEY]... [--related-to KEY]...
-                             [--json-stdin]
+                             [--source-submission-id ID] [--reporter-name STR] [--json-stdin]
   node ticket-cli.mjs feedback --key TASK_KEY --action verified|reopen|file_bug
                                [--note STR] [--feedback STR] [--title STR] [--priority 0..3|P0..P3]
                                [--cap STR]... [--repo STR]...
+  node ticket-cli.mjs submissions [--project ID | --all-projects] [--status S|all] [--submitted-by STR]
+                                  [--search Q] [--sort asc|desc] [--limit 1..200] [--offset N]
+  node ticket-cli.mjs submission-get --id SUBMISSION_ID
+  node ticket-cli.mjs submission-attachment --id ATTACHMENT_ID [--out FILE]
+  node ticket-cli.mjs submission-review --id SUBMISSION_ID
+                                        --status pending_review|in_review|approved|rejected|already_resolved|duplicate
+                                        [--note STR] [--linked-task KEY]... [--duplicate-of-task KEY]
+                                        [--duplicate-of-submission ID] [--reviewer-name STR] [--json-stdin]
 
 Env / Config priority:
   AGENT_PM_URL / AGENT_PM_TOKEN / AGENT_PM_DEFAULT_PROJECT
@@ -288,7 +354,7 @@ Env / Config priority:
 
 async function main() {
   const { command, flags } = parseArgs(process.argv.slice(2));
-  if (!command || command === 'help' || flags.help) {
+  if (!command || command === 'help' || command === '--help' || command === '-h' || flags.help) {
     printUsage();
     process.exit(0);
   }
@@ -334,9 +400,15 @@ async function main() {
       generated_at: snap.generated_at,
       capacity: snap.capacity,
       counts: snap.counts,
+      pending_submissions_count: snap.pending_submissions_count ?? 0,
       active_runs: (snap.active_runs || []).map((r) => ({
         run_id: r.id,
         task_key: r.task_key,
+        task_title: r.task_title ?? null,
+        task_type: r.task_type ?? null,
+        task_priority: r.task_priority ?? null,
+        task_summary: r.task_summary ?? null,
+        task_reporter_name: r.task_reporter_name ?? null,
         agent_name: r.agent_name,
         host: r.host,
         branch: r.branch,
@@ -347,6 +419,11 @@ async function main() {
       stale_runs: (snap.stale_runs || []).map((r) => ({
         run_id: r.id,
         task_key: r.task_key,
+        task_title: r.task_title ?? null,
+        task_type: r.task_type ?? null,
+        task_priority: r.task_priority ?? null,
+        task_summary: r.task_summary ?? null,
+        task_reporter_name: r.task_reporter_name ?? null,
         agent_name: r.agent_name,
         host: r.host,
         status: r.status,
@@ -376,6 +453,7 @@ async function main() {
       params.set('human_verification', String(flags['human-verification']));
     }
     if (flags.type) params.set('type', String(flags.type));
+    if (flags.reporter) params.set('reporter', String(flags.reporter));
     if (flags.search) params.set('search', String(flags.search));
     const qs = params.toString();
     const data = await apiRequest(
@@ -479,6 +557,12 @@ async function main() {
     if (Array.isArray(flags.repo)) payload.target_repos = flags.repo;
     if (Array.isArray(flags['blocked-by'])) payload.blocked_by = flags['blocked-by'];
     if (Array.isArray(flags['related-to'])) payload.related_to = flags['related-to'];
+    if (flags['source-submission-id'] !== undefined) {
+      payload.source_submission_id = String(flags['source-submission-id']).trim();
+    }
+    if (flags['reporter-name'] !== undefined) {
+      payload.reporter_name = String(flags['reporter-name']).trim();
+    }
 
     if (!payload.title || !String(payload.title).trim()) {
       fail('MISSING_TITLE', 'Task title is required (--title or JSON title).', {}, 2);
@@ -550,6 +634,202 @@ async function main() {
       body,
     });
     printJson({ ok: true, url: cfg.url, ...result });
+  }
+
+  if (command === 'submissions') {
+    const useAllProjects = Boolean(flags['all-projects']);
+    const explicitProject = flags.project ? String(flags.project).trim() : '';
+    const projectId = useAllProjects ? '' : explicitProject || cfg.defaultProject || '';
+
+    const params = new URLSearchParams();
+    if (flags.status !== undefined) params.set('status', String(flags.status));
+    if (flags['submitted-by'] !== undefined) {
+      params.set('submitted_by', String(flags['submitted-by']));
+    }
+    if (flags.search !== undefined) params.set('search', String(flags.search));
+    if (flags.sort !== undefined) {
+      const sort = String(flags.sort).trim().toLowerCase();
+      if (!VALID_SORTS.has(sort)) {
+        fail('INVALID_SORT', `Invalid sort "${flags.sort}". Use asc|desc.`, {}, 2);
+      }
+      params.set('sort', sort);
+    }
+    const limit = parseNonNegIntFlag(flags.limit, 'limit', { min: 1, max: 200 });
+    if (limit !== undefined) params.set('limit', String(limit));
+    const offset = parseNonNegIntFlag(flags.offset, 'offset', { min: 0 });
+    if (offset !== undefined) params.set('offset', String(offset));
+
+    const qs = params.toString();
+    const apiPath = projectId
+      ? `/api/projects/${encodeURIComponent(projectId)}/submissions${qs ? `?${qs}` : ''}`
+      : `/api/submissions${qs ? `?${qs}` : ''}`;
+    const data = await apiRequest(cfg, apiPath);
+    const submissions = (data?.submissions || []).map(summarizeSubmission);
+    printJson({
+      ok: true,
+      url: cfg.url,
+      project_id: projectId || null,
+      total: data?.total ?? submissions.length,
+      limit: data?.limit ?? limit ?? 50,
+      offset: data?.offset ?? offset ?? 0,
+      count: submissions.length,
+      submissions,
+    });
+  }
+
+  if (command === 'submission-get') {
+    const id = String(flags.id || '').trim();
+    if (!id) fail('MISSING_ID', 'Pass --id <SUBMISSION_ID>', {}, 2);
+    const submission = await apiRequest(cfg, `/api/submissions/${encodeURIComponent(id)}`);
+    printJson({
+      ok: true,
+      url: cfg.url,
+      submission,
+    });
+  }
+
+  if (command === 'submission-attachment') {
+    const id = String(flags.id || '').trim();
+    if (!id) fail('MISSING_ID', 'Pass --id <ATTACHMENT_ID>', {}, 2);
+
+    let res;
+    try {
+      res = await fetch(`${cfg.url}/api/submission-attachments/${encodeURIComponent(id)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${cfg.token}` },
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch (err) {
+      fail(
+        'NETWORK_ERROR',
+        `Cannot reach agent-pm server at ${cfg.url}`,
+        { detail: err instanceof Error ? err.message : String(err) },
+        3,
+      );
+    }
+
+    if (!res.ok) {
+      const text = await res.text();
+      let errObj = {};
+      try {
+        errObj = text ? JSON.parse(text) : {};
+      } catch {
+        errObj = { message: text };
+      }
+      fail(
+        String(errObj.error || `HTTP_${res.status}`),
+        String(errObj.message || `Request failed with HTTP ${res.status}`),
+        { status: res.status },
+        1,
+      );
+    }
+
+    const buf = Buffer.from(await res.arrayBuffer());
+    const mimeType = res.headers.get('content-type') || 'application/octet-stream';
+    const sha256 = res.headers.get('x-content-sha256') || null;
+    const disp = res.headers.get('content-disposition') || '';
+    const fnMatch = /filename="([^"]+)"/.exec(disp);
+    const filename = fnMatch ? fnMatch[1] : `${id}.bin`;
+
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, buf);
+      printJson({
+        ok: true,
+        url: cfg.url,
+        attachment_id: id,
+        filename,
+        mime_type: mimeType,
+        size_bytes: buf.byteLength,
+        sha256,
+        saved_to: outPath,
+      });
+    }
+
+    const isText =
+      mimeType.startsWith('text/') ||
+      mimeType.includes('application/json') ||
+      mimeType.includes('application/xml') ||
+      mimeType.includes('yaml');
+    printJson({
+      ok: true,
+      url: cfg.url,
+      attachment_id: id,
+      filename,
+      mime_type: mimeType,
+      size_bytes: buf.byteLength,
+      sha256,
+      ...(isText ? { text: buf.toString('utf8') } : { content_base64: buf.toString('base64') }),
+    });
+  }
+
+  if (command === 'submission-review') {
+    let payload = {};
+    if (flags['json-stdin']) {
+      const raw = (await readStdinText()).trim();
+      if (!raw) fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        fail(
+          'INVALID_STDIN_JSON',
+          'Failed to parse JSON from stdin',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        fail('INVALID_STDIN_JSON', 'Stdin JSON must be an object', {}, 2);
+      }
+    }
+
+    const id = String(flags.id || payload.submission_id || '').trim();
+    delete payload.submission_id;
+    if (!id) fail('MISSING_ID', 'Pass --id <SUBMISSION_ID> (or submission_id in stdin JSON)', {}, 2);
+
+    if (flags.status !== undefined) payload.status = String(flags.status).trim();
+    if (flags.note !== undefined) payload.review_note = String(flags.note);
+    if (Array.isArray(flags['linked-task'])) payload.linked_task_keys = flags['linked-task'];
+    if (flags['duplicate-of-task'] !== undefined) {
+      payload.duplicate_of_task_key = String(flags['duplicate-of-task']).trim();
+    }
+    if (flags['duplicate-of-submission'] !== undefined) {
+      payload.duplicate_of_submission_id = String(flags['duplicate-of-submission']).trim();
+    }
+    if (flags['reviewer-name'] !== undefined) {
+      payload.reviewer_name = String(flags['reviewer-name']).trim();
+    }
+
+    if (!payload.status || !VALID_REVIEW_STATUSES.has(payload.status)) {
+      fail(
+        'INVALID_STATUS',
+        `Invalid status "${payload.status || ''}". Use pending_review|in_review|approved|rejected|already_resolved|duplicate.`,
+        {},
+        2,
+      );
+    }
+    if (
+      payload.status === 'rejected' &&
+      (!payload.review_note || !String(payload.review_note).trim())
+    ) {
+      fail(
+        'MISSING_REVIEW_NOTE',
+        'review_note (--note) is required when status is "rejected".',
+        {},
+        2,
+      );
+    }
+
+    const updated = await apiRequest(cfg, `/api/submissions/${encodeURIComponent(id)}/review`, {
+      method: 'POST',
+      body: payload,
+    });
+    printJson({
+      ok: true,
+      url: cfg.url,
+      submission: updated,
+    });
   }
 
   fail('UNKNOWN_COMMAND', `Unknown command "${command}". Run with --help for usage.`, {}, 2);

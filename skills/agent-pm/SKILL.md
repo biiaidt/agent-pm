@@ -22,8 +22,8 @@ description: >-
 
 | MCP `ServerName` | 适用角色 | 权限边界与允许调用的工具 |
 | :--- | :--- | :--- |
-| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ 人类日常管理会话 | 全量权限：读态势、录单、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`）。**仅主控可用，严禁子 Agent 调用。** |
-| **`agent-pm-worker`** | 执行子 Agent（Worker） | 最小权限：仅限 `get_task_detail`、`get_project_context`、`heartbeat_run`、`submit_run_report`（越权操作服务端直接返回 `403`）。**所有 Worker 子 Agent 只能使用此 ServerName。** |
+| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 人类日常管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`），以及问题收件箱查询与审核回写（`list_submissions`、`get_submission_detail`、`review_submission`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
+| **`agent-pm-worker`** | 执行子 Agent（Worker） | 最小权限：仅限 `get_task_detail`、`get_project_context`、`heartbeat_run`、`submit_run_report`（越权操作及问题收件箱接口服务端直接返回 `403`）。**所有 Worker 子 Agent 只能使用此 ServerName。** |
 
 按以下优先级解析连接：
 
@@ -42,10 +42,11 @@ description: >-
 
 1. **先读轻量快照**：总是先调用 `get_project_snapshot(project_id, capabilities?, host?)`，获取：
    - `capacity`（`active_count` / `max_concurrency` / `available_slots`）
-   - `active_runs`（正常活跃 Agent 与租约剩余秒数）
-   - `stale_runs`（已过期未心跳、仍持锁等待回收的 Agent）
+   - `active_runs`（正常活跃 Agent、租约剩余秒数及轻量任务预览字段 `task_title` / `task_type` / `task_priority` / `task_summary` / `task_reporter_name`）
+   - `stale_runs`（已过期未心跳、仍持锁等待回收的 Agent，同样携带上述轻量任务预览字段）
    - `queues`（`dispatchable` / `pending_audit` / `awaiting_device_test` / `blocked` / `draft`）
    - `counts`（各状态统计）
+   - `pending_submissions_count`（当前项目待审核的问题收件箱条目数，大于 `0` 时可触发分拣流程）
    - `context_index`（项目上下文目录索引：仅含 `slug` / `title` / `category` / `summary` / `tags`）
 2. **按需拉取正文**：仅针对当前任务涉及的模块/端，调用 `get_project_context(project_id, slugs?, tags?, category?)` 读取完整 Markdown 文档块。
 3. **单任务详情**：认领、预检或审计具体任务时，调用 `get_task_detail(task_key)` 获取完整描述、验收条款（`acceptance_criteria`）、阻塞关系、Run 历史、报告、审计结论与事件流。
@@ -81,8 +82,9 @@ description: >-
 
 | 场景 | 动作要点 | 参考文档 |
 | :--- | :--- | :--- |
-| 只读巡检态势 | 调 `get_project_snapshot`，按「活跃/超时 Agent → 待审计 → 可派发 → 待真机试测 → 阻塞」简要汇报 | — |
-| 口述/新建任务 | 提取 `title`、`type`、`priority`（`0=P0..3=P3`）、`acceptance_criteria`、`required_capabilities`、`target_repos` 后调 `create_task` | [api-and-mcp.md](./references/api-and-mcp.md) |
+| 只读巡检态势 | 调 `get_project_snapshot`，按「活跃/超时 Agent → 待审问题数（`pending_submissions_count`）→ 待审计 → 可派发 → 待真机试测 → 阻塞」简要汇报 | — |
+| 问题收件箱分拣审核 | `get_project_snapshot` 感知 `pending_submissions_count > 0` → `list_submissions` + `get_submission_detail`（含附件查看，严守 `project_ids` 作用域）→ 可选 `review_submission(status="in_review")` 防并发重复分析 → 查重与拆解 AC → `create_task(source_submission_id=...)` 入库并继承原始提交人 → `review_submission` 回写 `approved`（带 `linked_task_keys`）/ `rejected`（必填 `review_note`）/ `already_resolved` / `duplicate`（带 `duplicate_of_task_key`） | [api-and-mcp.md](./references/api-and-mcp.md) |
+| 口述/新建任务 | 提取 `title`、`type`、`priority`（`0=P0..3=P3`）、`acceptance_criteria`、`required_capabilities`、`target_repos`（及可选 `source_submission_id` / `reporter_name`）后调 `create_task` | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 派发新 Worker | 先 `claim_task` 拿 `run_id`，再套模板调 `invoke_subagent` 启动子 Agent | [worker-brief-template.md](./references/worker-brief-template.md) |
 | 提交报告 / 审计 / 附件上传 | 核对必填字段、Zod 强校验与 `401`/`403`/`409`/`422` 错误码 | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 开启 30 秒长期自治循环 | 加载并配合 **`agent-pm-loop`** 技能执行自续期定时器巡检 | — |

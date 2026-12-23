@@ -120,9 +120,9 @@ description: >-
 ### P4 — 静默保洁输出 + 持久化状态 + 续挂下一轮
 1. 将最新状态写回 `<appDataDir>/brain/<conversation-id>/scratch/loop-state.json`。
 2. **静默心跳纪律（Quiet-Tick Rule，防爆上下文）**：
-   - 若本轮**无任何状态变化**（未审计、未派发、未回收、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表：
+   - 若本轮**无任何状态变化**（未审计、未派发、未回收、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表（其中 `pending_submissions` 取自 `snapshot.pending_submissions_count`）：
      ```text
-     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H>
+     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H> | pending_submissions=<S>
      ```
    - 若本轮**有动作**（审计结论、派发新单、回收锁、告警）：`consecutive_idle_ticks = 0`，输出简洁的动作摘要卡片。
    - 每当 `consecutive_idle_ticks` 达到 `60` 的整数倍（约 30 分钟连续空转）时，附带一行提示：“已连续空转较久，如需释放上下文可使用 `/compact`，循环状态已持久化在 `scratch/loop-state.json`。”
