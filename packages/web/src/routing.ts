@@ -1,7 +1,20 @@
+export type WorkbenchId = 'product' | 'test_hub';
+export type TestHubSection = 'runs' | 'human_queue' | 'suites';
+
 export interface ParsedTaskRoute {
   taskKey: string;
   projectId?: string;
 }
+
+export type ParsedAppRoute =
+  | { workbench: 'product'; view: 'workspace' }
+  | { workbench: 'product'; view: 'task_detail'; taskKey: string; projectId?: string }
+  | { workbench: 'test_hub'; section: 'runs'; testTaskId?: string }
+  | { workbench: 'test_hub'; section: 'human_queue' }
+  | { workbench: 'test_hub'; section: 'suites'; suiteId?: string };
+
+const UUID_LIKE_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function safeDecodeSegment(raw: string): string | null {
   try {
@@ -10,6 +23,16 @@ function safeDecodeSegment(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function isProtectedServerPath(pathname: string): boolean {
+  const clean = (pathname || '').split(/[?#]/)[0] ?? '';
+  return (
+    clean === '/api' ||
+    clean.startsWith('/api/') ||
+    clean === '/mcp' ||
+    clean.startsWith('/mcp/')
+  );
 }
 
 /**
@@ -22,12 +45,7 @@ function safeDecodeSegment(raw: string): string | null {
 export function parseTaskRoute(pathname: string): ParsedTaskRoute | null {
   if (!pathname) return null;
   const clean = pathname.split(/[?#]/)[0] ?? '';
-  if (
-    clean === '/api' ||
-    clean.startsWith('/api/') ||
-    clean === '/mcp' ||
-    clean.startsWith('/mcp/')
-  ) {
+  if (isProtectedServerPath(clean)) {
     return null;
   }
 
@@ -50,6 +68,111 @@ export function parseTaskRoute(pathname: string): ParsedTaskRoute | null {
   }
 
   return null;
+}
+
+/**
+ * Parses top-level dual workbench SPA routes (APM-16 Scheme A):
+ * - Product Workbench: `/`, `/workspace`, `/workspace/*`, `/tasks/:key`, `/projects/:projectId/tasks/:key`
+ * - Test Hub Workbench: `/test-hub`, `/test-hub/runs`, `/test-hub/runs/:testTaskId`,
+ *   `/test-hub/human-queue`, `/test-hub/suites`, `/test-hub/suites/:suiteId`
+ *
+ * Never matches `/api/*` or `/mcp/*` (returns `null`).
+ */
+export function parseAppRoute(pathname: string): ParsedAppRoute | null {
+  const clean = (pathname || '/').split(/[?#]/)[0] || '/';
+  if (isProtectedServerPath(clean)) {
+    return null;
+  }
+
+  const taskRoute = parseTaskRoute(clean);
+  if (taskRoute) {
+    return {
+      workbench: 'product',
+      view: 'task_detail',
+      taskKey: taskRoute.taskKey,
+      ...(taskRoute.projectId ? { projectId: taskRoute.projectId } : {}),
+    };
+  }
+
+  if (clean === '/test-hub' || clean === '/test-hub/') {
+    return { workbench: 'test_hub', section: 'runs' };
+  }
+
+  if (clean.startsWith('/test-hub/')) {
+    if (/^\/test-hub\/human-queue\/?$/.test(clean)) {
+      return { workbench: 'test_hub', section: 'human_queue' };
+    }
+
+    if (/^\/test-hub\/runs\/?$/.test(clean)) {
+      return { workbench: 'test_hub', section: 'runs' };
+    }
+
+    const runDetailMatch = /^\/test-hub\/runs\/([^/]+)\/?$/.exec(clean);
+    if (runDetailMatch?.[1]) {
+      const decoded = safeDecodeSegment(runDetailMatch[1]);
+      if (decoded) {
+        const normalized = UUID_LIKE_RE.test(decoded) ? decoded : decoded.toUpperCase();
+        return { workbench: 'test_hub', section: 'runs', testTaskId: normalized };
+      }
+      return { workbench: 'test_hub', section: 'runs' };
+    }
+
+    if (/^\/test-hub\/suites\/?$/.test(clean)) {
+      return { workbench: 'test_hub', section: 'suites' };
+    }
+
+    const suiteDetailMatch = /^\/test-hub\/suites\/([^/]+)\/?$/.exec(clean);
+    if (suiteDetailMatch?.[1]) {
+      const decoded = safeDecodeSegment(suiteDetailMatch[1]);
+      if (decoded) {
+        return { workbench: 'test_hub', section: 'suites', suiteId: decoded };
+      }
+      return { workbench: 'test_hub', section: 'suites' };
+    }
+
+    // Unknown /test-hub/* subpath falls back cleanly to Test Hub runs dashboard
+    return { workbench: 'test_hub', section: 'runs' };
+  }
+
+  return { workbench: 'product', view: 'workspace' };
+}
+
+/**
+ * Builds canonical Product Workbench root href.
+ */
+export function buildProductHref(): string {
+  return '/';
+}
+
+/**
+ * Builds canonical Test Hub Workbench section href.
+ */
+export function buildTestHubHref(section: TestHubSection = 'runs'): string {
+  switch (section) {
+    case 'human_queue':
+      return '/test-hub/human-queue';
+    case 'suites':
+      return '/test-hub/suites';
+    case 'runs':
+    default:
+      return '/test-hub/runs';
+  }
+}
+
+/**
+ * Builds canonical Test Hub Run detail deep-link href (`/test-hub/runs/:testTaskId`).
+ */
+export function buildTestRunHref(testTaskId: string): string {
+  const trimmed = testTaskId.trim();
+  const normalized = UUID_LIKE_RE.test(trimmed) ? trimmed : trimmed.toUpperCase();
+  return `/test-hub/runs/${encodeURIComponent(normalized)}`;
+}
+
+/**
+ * Builds canonical Test Hub Suite detail deep-link href (`/test-hub/suites/:suiteId`).
+ */
+export function buildTestSuiteHref(suiteId: string): string {
+  return `/test-hub/suites/${encodeURIComponent(suiteId.trim())}`;
 }
 
 /**

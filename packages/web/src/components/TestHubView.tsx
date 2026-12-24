@@ -38,8 +38,10 @@ import type {
   TestStageDTO,
   TestSuiteDTO,
   TestVariantScope,
+  WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { buildTestRunHref, isPlainLeftClick, type TestHubSection } from '../routing';
 import {
   formatRelativeTime,
   TEST_CHECKPOINT_EXECUTION_MODE_META,
@@ -61,32 +63,47 @@ import { CreateTestRunModal, RerunTestRunModal } from './TestRunModals';
 import { TestRunDetailView } from './TestRunDetailView';
 import { SuiteVariantsPanel } from './SuiteVariantsPanel';
 import { SuiteDerivePreviewPanel } from './SuiteDerivePreviewPanel';
+import { TestHubHumanQueueView } from './TestHubHumanQueueView';
 
-type HubSectionTab = 'runs' | 'suites';
 type SuiteSubTab = 'pipeline' | 'variants' | 'preview';
 
 interface TestHubViewProps {
   project: ProjectDTO;
   tasks: TaskDTO[];
   isAdmin: boolean;
-  initialTestTaskId?: string | null;
+  activeSection: TestHubSection;
+  activeTestTaskId: string | null;
+  activeSuiteId: string | null;
+  waitingHumanExecutions: WaitingHumanExecutionDTO[];
   initialExecutionId?: string | null;
   onClearInitialFocus?: () => void;
+  onNavigateSection: (section: TestHubSection) => void;
+  onOpenRun: (testTaskId: string, executionId?: string) => void;
+  onCloseRun: () => void;
+  onSelectSuite: (suiteId: string | null) => void;
   onSelectTask: (taskKey: string) => void;
-  onDataMutated?: () => void;
+  onProjectResolved?: (projectId: string) => void;
+  onDataMutated?: () => Promise<void> | void;
 }
 
 export function TestHubView({
   project,
   tasks,
   isAdmin,
-  initialTestTaskId,
+  activeSection,
+  activeTestTaskId,
+  activeSuiteId,
+  waitingHumanExecutions,
   initialExecutionId,
   onClearInitialFocus,
+  onNavigateSection,
+  onOpenRun,
+  onCloseRun,
+  onSelectSuite,
   onSelectTask,
+  onProjectResolved,
   onDataMutated,
 }: TestHubViewProps) {
-  const [sectionTab, setSectionTab] = useState<HubSectionTab>('runs');
   const [suiteSubTab, setSuiteSubTab] = useState<SuiteSubTab>('pipeline');
   const [derivePreviewTarget, setDerivePreviewTarget] = useState<{
     variantKey?: string;
@@ -101,10 +118,9 @@ export function TestHubView({
   const [loadingSuites, setLoadingSuites] = useState(false);
   const [loadingSuiteDetail, setLoadingSuiteDetail] = useState(false);
 
-  // Runs list & active run detail
+  // Runs list
   const [runs, setRuns] = useState<TestRunDTO[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
-  const [selectedRunTaskId, setSelectedRunTaskId] = useState<string | null>(null);
   const [pendingFocusExecId, setPendingFocusExecId] = useState<string | null>(null);
 
   // Runs filters
@@ -197,24 +213,28 @@ export function TestHubView({
 
   // Reset state on project switch
   useEffect(() => {
-    setSelectedRunTaskId(null);
     setPendingFocusExecId(null);
-    setSelectedSuiteId(null);
+    setSelectedSuiteId(activeSuiteId ?? null);
     setSuiteDetail(null);
     setError(null);
     setBanner(null);
-    void loadSuites(undefined, false);
+    void loadSuites(activeSuiteId ?? undefined, false);
     void loadRuns(false);
   }, [project.id, loadSuites, loadRuns]);
 
-  // Handle deep-link focus from TaskDetailPanel
+  // Sync controlled suiteId from URL (/test-hub/suites/:suiteId)
   useEffect(() => {
-    if (!initialTestTaskId) return;
-    setSectionTab('runs');
-    setSelectedRunTaskId(initialTestTaskId);
-    setPendingFocusExecId(initialExecutionId ?? null);
+    if (activeSuiteId && activeSuiteId !== selectedSuiteId) {
+      setSelectedSuiteId(activeSuiteId);
+    }
+  }, [activeSuiteId, selectedSuiteId]);
+
+  // Handle deep-link execution focus
+  useEffect(() => {
+    if (!initialExecutionId) return;
+    setPendingFocusExecId(initialExecutionId);
     onClearInitialFocus?.();
-  }, [initialTestTaskId, initialExecutionId, onClearInitialFocus]);
+  }, [initialExecutionId, onClearInitialFocus]);
 
   useEffect(() => {
     if (!selectedSuiteId) {
@@ -407,97 +427,69 @@ export function TestHubView({
 
   return (
     <div data-testid="test-hub-view" className="space-y-4 min-w-0">
-      {/* Top Mode Switcher & Global Actions */}
-      <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 min-w-0">
-        <div className="grid grid-cols-2 sm:flex items-center gap-1.5 bg-[#0b0e14] p-1 rounded-xl border border-[#232c3d]">
-          <button
-            type="button"
-            data-testid="testhub-tab-runs"
-            aria-selected={sectionTab === 'runs'}
-            onClick={() => {
-              setSectionTab('runs');
-              setSelectedRunTaskId(null);
-              setBanner(null);
-            }}
-            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
-              sectionTab === 'runs'
-                ? 'bg-sky-500/15 text-sky-200 border border-sky-400/55'
-                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-            <span>发版测试大盘</span>
-            <span
-              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
-                sectionTab === 'runs'
-                  ? 'bg-sky-500/25 text-sky-100'
-                  : 'bg-black/30 text-slate-400'
-              }`}
-            >
-              {runs.length}
-            </span>
-          </button>
+      {/* Contextual Top Bar for Runs Dashboard / Suites (Dedicated Test Hub Sidebar & Bottom Nav handle section navigation) */}
+      {activeSection !== 'human_queue' && !(activeSection === 'runs' && activeTestTaskId) && (
+        <div className="bg-[#11161f] border border-violet-500/25 rounded-xl p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-violet-500/15 border border-violet-400/40 flex items-center justify-center shrink-0">
+              {activeSection === 'runs' ? (
+                <FlaskConical className="w-4 h-4 text-violet-300" />
+              ) : (
+                <Layers className="w-4 h-4 text-violet-300" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-100 truncate">
+                  {activeSection === 'runs' ? '发版测试大盘' : '用例库与渠道变体'}
+                </h2>
+                <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-200 tabular-nums">
+                  {activeSection === 'runs' ? `${runs.length} 条运行` : `${suites.length} 个套件`}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 truncate mt-0.5">
+                {activeSection === 'runs'
+                  ? '正式包回归、多轮追踪、阻断门禁与 Release Qualified 放行状态'
+                  : 'Base 检查点编排、渠道变体继承/Diff 与 full / delta_plus_smoke 派生预览'}
+              </p>
+            </div>
+          </div>
 
-          <button
-            type="button"
-            data-testid="testhub-tab-suites"
-            aria-selected={sectionTab === 'suites'}
-            onClick={() => {
-              setSectionTab('suites');
-              setBanner(null);
-            }}
-            className={`min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg text-xs font-semibold cursor-pointer flex items-center justify-center gap-1.5 ${
-              sectionTab === 'suites'
-                ? 'bg-violet-500/20 text-violet-200 border border-violet-400/55'
-                : 'bg-transparent text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 shrink-0" />
-            <span>用例库与编排</span>
-            <span
-              className={`font-mono text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
-                sectionTab === 'suites'
-                  ? 'bg-violet-500/30 text-violet-100'
-                  : 'bg-black/30 text-slate-400'
-              }`}
-            >
-              {suites.length}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isAdmin && (
+              <>
+                <button
+                  type="button"
+                  data-testid="testhub-import-json-btn"
+                  onClick={() => {
+                    if (activeSection !== 'suites') {
+                      onNavigateSection('suites');
+                    }
+                    setJsonModalState({ open: true, mode: 'import', targetSuite: null });
+                  }}
+                  className="flex-1 sm:flex-none min-h-[44px] md:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5 text-violet-400" />
+                  导入 JSON
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="testhub-open-create-run-btn"
+                  onClick={() => {
+                    setCreateRunDefaultSuiteId(selectedSuiteId);
+                    setShowCreateRunModal(true);
+                  }}
+                  className="flex-1 sm:flex-none min-h-[44px] md:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-violet-500 hover:bg-violet-400 text-slate-950 font-semibold text-xs cursor-pointer whitespace-nowrap"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  发起测试
+                </button>
+              </>
+            )}
+          </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && (
-            <>
-              <button
-                type="button"
-                data-testid="testhub-import-json-btn"
-                onClick={() => {
-                  setSectionTab('suites');
-                  setJsonModalState({ open: true, mode: 'import', targetSuite: null });
-                }}
-                className="flex-1 sm:flex-none min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 transition cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5 text-violet-400" />
-                导入 JSON
-              </button>
-
-              <button
-                type="button"
-                data-testid="testhub-open-create-run-btn"
-                onClick={() => {
-                  setCreateRunDefaultSuiteId(selectedSuiteId);
-                  setShowCreateRunModal(true);
-                }}
-                className="flex-1 sm:flex-none min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
-              >
-                <Play className="w-3.5 h-3.5" />
-                发起测试
-              </button>
-            </>
-          )}
-        </div>
-      </div>
+      )}
 
       {/* Feedback Alerts */}
       {banner && (
@@ -536,24 +528,37 @@ export function TestHubView({
       )}
 
       {/* =================================================================
-          TAB 1: TEST RUNS DASHBOARD & RUN PIPELINE DETAIL
+          SECTION: HUMAN QUEUE | TEST RUNS DASHBOARD | SUITES & VARIANTS
       ================================================================= */}
-      {sectionTab === 'runs' ? (
-        selectedRunTaskId ? (
+      {activeSection === 'human_queue' ? (
+        <TestHubHumanQueueView
+          project={project}
+          waitingExecutions={waitingHumanExecutions}
+          isAdmin={isAdmin}
+          onOpenRun={(ttId, execId) => onOpenRun(ttId, execId)}
+          onGoToRuns={() => onNavigateSection('runs')}
+          onResumed={async () => {
+            await loadRuns(true);
+            await onDataMutated?.();
+          }}
+        />
+      ) : activeSection === 'runs' ? (
+        activeTestTaskId ? (
           <TestRunDetailView
-            testTaskId={selectedRunTaskId}
+            testTaskId={activeTestTaskId}
             project={project}
             tasks={tasks}
             isAdmin={isAdmin}
             initialExecutionId={pendingFocusExecId}
             onClearInitialExecution={() => setPendingFocusExecId(null)}
-            onBackToList={() => setSelectedRunTaskId(null)}
-            onSelectRun={(nextTT) => setSelectedRunTaskId(nextTT)}
+            onBackToList={onCloseRun}
+            onSelectRun={(nextTT) => onOpenRun(nextTT)}
             onOpenRerun={(parent) => setRerunParentRun(parent)}
             onSelectTask={onSelectTask}
+            onProjectResolved={onProjectResolved}
             onRunMutated={() => {
               void loadRuns(true);
-              onDataMutated?.();
+              void onDataMutated?.();
             }}
           />
         ) : (
@@ -571,23 +576,37 @@ export function TestHubView({
                       有 {runStats.waitingHumanRuns.length} 条测试运行正在等待老板人工配合（倒计时已暂停）
                     </div>
                     <div className="text-[11px] text-amber-200/85 mt-0.5">
-                      点击对应单号即可查看指引、高清扫码截图并一键「我已处理，继续执行」
+                      可进入「待人工配合队列」集中扫码签核，或点击对应单号直达流水线
                     </div>
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="dashboard-open-human-queue-btn"
+                    onClick={() => onNavigateSection('human_queue')}
+                    className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0b0e14]/85 hover:bg-[#161c28] border border-amber-400/55 text-amber-200 font-semibold text-xs cursor-pointer whitespace-nowrap"
+                  >
+                    <Hand className="w-3.5 h-3.5" />
+                    <span>打开待人工配合队列</span>
+                  </button>
                   {runStats.waitingHumanRuns.map((wr) => (
-                    <button
+                    <a
                       key={wr.id}
-                      type="button"
+                      href={buildTestRunHref(wr.test_task_id)}
                       data-testid={`dashboard-waiting-jump-${wr.test_task_id}`}
-                      onClick={() => setSelectedRunTaskId(wr.test_task_id)}
+                      onClick={(e) => {
+                        if (isPlainLeftClick(e)) {
+                          e.preventDefault();
+                          onOpenRun(wr.test_task_id);
+                        }
+                      }}
                       className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs cursor-pointer whitespace-nowrap"
                     >
                       <span className="font-mono">{wr.test_task_id}</span>
                       <span>去处理 ({wr.counts?.waiting_for_human ?? 1})</span>
                       <ArrowRight className="w-3.5 h-3.5" />
-                    </button>
+                    </a>
                   ))}
                 </div>
               </section>
@@ -673,7 +692,7 @@ export function TestHubView({
                     key={tab.id}
                     type="button"
                     onClick={() => setRunStatusFilter(tab.id)}
-                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border cursor-pointer ${
+                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border duration-0 cursor-pointer ${
                       runStatusFilter === tab.id
                         ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
                         : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
@@ -706,7 +725,7 @@ export function TestHubView({
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                     <button
                       type="button"
-                      onClick={() => setSectionTab('suites')}
+                      onClick={() => onNavigateSection('suites')}
                       className="min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer"
                     >
                       去编排 / 导入套件
@@ -742,8 +761,8 @@ export function TestHubView({
                     <div
                       key={run.id}
                       data-testid={`testhub-run-card-${run.test_task_id}`}
-                      onClick={() => setSelectedRunTaskId(run.test_task_id)}
-                      className="bg-[#11161f] hover:bg-[#151c27] border border-[#232c3d] hover:border-slate-600 rounded-xl p-3.5 sm:p-4 transition cursor-pointer space-y-3 min-w-0"
+                      onClick={() => onOpenRun(run.test_task_id)}
+                      className="bg-[#11161f] hover:bg-[#151c27] border border-[#232c3d] hover:border-slate-600 rounded-xl p-3.5 sm:p-4 cursor-pointer space-y-3 min-w-0"
                     >
                       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 min-w-0">
                         <div className="space-y-1.5 min-w-0">
@@ -1004,8 +1023,11 @@ export function TestHubView({
                         key={s.id}
                         type="button"
                         data-testid={`testhub-suite-item-${s.suite_key}`}
-                        onClick={() => setSelectedSuiteId(s.id)}
-                        className={`w-full min-h-[52px] p-3 rounded-xl border text-left cursor-pointer space-y-1.5 ${
+                        onClick={() => {
+                          setSelectedSuiteId(s.id);
+                          onSelectSuite(s.id);
+                        }}
+                        className={`w-full min-h-[52px] p-3 rounded-xl border text-left duration-0 cursor-pointer space-y-1.5 ${
                           active
                             ? 'bg-[#161c28] border-sky-400/60 ring-1 ring-sky-400/15'
                             : 'bg-[#0b0e14] border-[#232c3d] hover:border-slate-600'
@@ -1202,7 +1224,7 @@ export function TestHubView({
                             data-testid={`suite-subtab-${tab.id}`}
                             aria-selected={active}
                             onClick={() => setSuiteSubTab(tab.id)}
-                            className={`min-h-[44px] md:min-h-[34px] px-2.5 sm:px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                            className={`min-h-[44px] md:min-h-[34px] px-2.5 sm:px-3 py-1.5 rounded-lg border text-xs font-semibold duration-0 cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                               active
                                 ? tab.id === 'variants'
                                   ? 'bg-violet-500/20 border-violet-400 text-violet-100'
@@ -1693,6 +1715,7 @@ export function TestHubView({
               setEditingSuite(null);
               await loadSuites(saved.id, true);
               setSelectedSuiteId(saved.id);
+              onSelectSuite(saved.id);
               await loadSuiteDetail(saved.id, true);
               setBanner(`已保存测试套件「${saved.name}」`);
             }}
@@ -1750,6 +1773,7 @@ export function TestHubView({
               await loadSuites(firstSuiteId, true);
               if (firstSuiteId) {
                 setSelectedSuiteId(firstSuiteId);
+                onSelectSuite(firstSuiteId);
                 await loadSuiteDetail(firstSuiteId, true);
               }
             }}
@@ -1765,9 +1789,8 @@ export function TestHubView({
               setShowCreateRunModal(false);
               setBanner(null);
               await loadRuns(true);
-              setSectionTab('runs');
-              setSelectedRunTaskId(created.run.test_task_id);
-              onDataMutated?.();
+              onOpenRun(created.run.test_task_id);
+              void onDataMutated?.();
             }}
           />
 
@@ -1782,9 +1805,8 @@ export function TestHubView({
                 setRerunParentRun(null);
                 setBanner(null);
                 await loadRuns(true);
-                setSectionTab('runs');
-                setSelectedRunTaskId(created.run.test_task_id);
-                onDataMutated?.();
+                onOpenRun(created.run.test_task_id);
+                void onDataMutated?.();
               }}
             />
           )}

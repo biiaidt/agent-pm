@@ -1253,13 +1253,31 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   // --- Static Web UI + SPA fallback ---
+  // Serves index.html for both independent workbenches:
+  // - Product Workbench: /, /workspace/*, /tasks/:key, /projects/:projectId/tasks/:key
+  // - Test Hub Workbench: /test-hub, /test-hub/runs, /test-hub/runs/:testTaskId,
+  //   /test-hub/human-queue, /test-hub/suites, /test-hub/suites/:suiteId
   app.get('*', (c) => {
+    // Defense-in-depth: never fall back to HTML for /api* or /mcp* paths
+    const reqPathRaw = c.req.path;
+    if (
+      reqPathRaw === '/api' ||
+      reqPathRaw.startsWith('/api/') ||
+      reqPathRaw === '/mcp' ||
+      reqPathRaw.startsWith('/mcp/')
+    ) {
+      return c.json(
+        { error: 'NOT_FOUND', message: `No route for ${c.req.method} ${reqPathRaw}` },
+        404,
+      );
+    }
+
     const distRoot = path.resolve(config.webDistDir);
     if (!fs.existsSync(distRoot)) {
       return c.json({ error: 'NOT_FOUND', message: 'Web UI build not found' }, 404);
     }
 
-    const reqPath = c.req.path === '/' ? '/index.html' : c.req.path;
+    const reqPath = reqPathRaw === '/' ? '/index.html' : reqPathRaw;
     let decoded = reqPath;
     try {
       decoded = decodeURIComponent(reqPath);

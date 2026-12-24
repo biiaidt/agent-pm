@@ -28,6 +28,7 @@ import {
   ChevronRight,
   HardDriveDownload,
   X,
+  ArrowUpRight,
 } from 'lucide-react';
 import {
   getFilenameExt,
@@ -44,7 +45,7 @@ import {
   type TaskStatus,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
-import { buildTaskHref, isPlainLeftClick } from '../routing';
+import { buildTaskHref, buildTestRunHref, isPlainLeftClick } from '../routing';
 import {
   ARTIFACT_KIND_LABELS,
   CAPABILITY_PRESETS,
@@ -686,23 +687,55 @@ export function TaskDetailPage({
               )}
 
               {detail?.linked_test_executions &&
+                detail.linked_test_executions.length > 0 &&
                 detail.linked_test_executions.map((lte) => (
-                  <button
+                  <a
                     key={lte.execution_id}
-                    type="button"
+                    href={buildTestRunHref(lte.test_task_id)}
                     data-testid={`task-linked-test-exec-${lte.test_task_id}-${lte.case_key}`}
-                    onClick={() =>
-                      onSelectTestExecution?.(lte.test_task_id, lte.execution_id)
-                    }
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectTestExecution?.(lte.test_task_id, lte.execution_id);
+                      }
+                    }}
                     className="inline-flex items-center gap-1 min-h-[44px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-violet-500/14 hover:bg-violet-500/25 border border-violet-500/35 text-[11px] font-mono text-violet-200 cursor-pointer"
-                    title={`跳转至发版测试 ${lte.test_task_id} (Round ${lte.round}) · ${lte.case_key}`}
+                    title={`跳转至独立测试中心 ${lte.test_task_id} (Round ${lte.round}) · ${lte.case_key}`}
                   >
                     <FlaskConical className="w-3 h-3 text-violet-300 shrink-0" />
                     <span>
-                      来源测试 {lte.test_task_id} · R{lte.round} · {lte.case_key}
+                      来源测试运行 {lte.test_task_id} · R{lte.round} · {lte.case_key}
                     </span>
-                  </button>
+                    <ArrowUpRight className="w-3 h-3 text-violet-300 shrink-0" />
+                  </a>
                 ))}
+
+              {task.source_test_run_id &&
+                (!detail?.linked_test_executions ||
+                  detail.linked_test_executions.length === 0) && (
+                  <a
+                    href={buildTestRunHref(task.source_test_run_id)}
+                    data-testid="task-source-test-run-link"
+                    onClick={(e) => {
+                      if (isPlainLeftClick(e)) {
+                        e.preventDefault();
+                        onSelectTestExecution?.(
+                          task.source_test_run_id!,
+                          task.source_test_execution_id ?? '',
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 min-h-[44px] md:min-h-[30px] px-2.5 py-1 rounded-lg bg-violet-500/14 hover:bg-violet-500/25 border border-violet-500/35 text-[11px] font-mono text-violet-200 cursor-pointer"
+                    title="跳转至独立测试中心查看来源测试运行"
+                  >
+                    <FlaskConical className="w-3 h-3 text-violet-300 shrink-0" />
+                    <span>
+                      来源测试运行
+                      {task.source_test_case_key ? ` · ${task.source_test_case_key}` : ''}
+                    </span>
+                    <ArrowUpRight className="w-3 h-3 text-violet-300 shrink-0" />
+                  </a>
+                )}
 
               <span className="text-slate-500 font-mono text-[11px]">
                 重试 {task.retry_count}/{task.max_retries ?? project?.max_retries ?? 2}

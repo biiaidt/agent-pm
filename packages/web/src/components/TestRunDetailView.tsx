@@ -84,6 +84,7 @@ interface TestRunDetailViewProps {
   onSelectRun: (testTaskId: string) => void;
   onOpenRerun: (run: TestRunDTO) => void;
   onSelectTask: (taskKey: string) => void;
+  onProjectResolved?: (projectId: string) => void;
   onRunMutated: () => void;
 }
 
@@ -126,6 +127,7 @@ export function TestRunDetailView({
   onSelectRun,
   onOpenRerun,
   onSelectTask,
+  onProjectResolved,
   onRunMutated,
 }: TestRunDetailViewProps) {
   const [statusData, setStatusData] = useState<TestRunStatusResponse | null>(null);
@@ -167,6 +169,7 @@ export function TestRunDetailView({
           api.testHub.runs.lineageByRun(targetTestTaskId).catch(() => null),
         ]);
         setStatusData(st);
+        onProjectResolved?.(st.run.project_id);
         if (lin) setLineageData(lin);
       } catch (err) {
         if (!silent) {
@@ -176,7 +179,7 @@ export function TestRunDetailView({
         if (!silent) setLoading(false);
       }
     },
-    [],
+    [onProjectResolved],
   );
 
   useEffect(() => {
