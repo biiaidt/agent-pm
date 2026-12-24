@@ -29,6 +29,10 @@ import {
   Lock,
   Unlock,
   Layers,
+  Hand,
+  PauseCircle,
+  Tag,
+  ListChecks,
 } from 'lucide-react';
 import type {
   LineageLinkedTaskDTO,
@@ -48,6 +52,7 @@ import {
   formatBytes,
   formatDateTime,
   formatDurationBetween,
+  formatLeaseSeconds,
   formatRelativeTime,
   TEST_ARTIFACT_KIND_LABELS,
   TEST_EXECUTION_STATUS_META,
@@ -55,6 +60,7 @@ import {
   TEST_RERUN_MODE_META,
   TEST_RUN_STATUS_META,
   TEST_STAGE_MODE_META,
+  TEST_VARIANT_SCOPE_META,
 } from '../utils';
 import {
   HumanVerificationBadge,
@@ -62,7 +68,10 @@ import {
   TaskStatusBadge,
 } from './Badges';
 import { FormattedText } from './FormattedText';
-import { ImageLightbox } from './ImageLightbox';
+import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
+import { ArtifactLogViewer, type ArtifactLogViewerItem } from './ArtifactLogViewer';
+import { WaitingHumanBanner } from './WaitingHumanBanner';
+import { ExecutionCheckpointsPanel } from './ExecutionCheckpointsPanel';
 
 interface TestRunDetailViewProps {
   testTaskId: string;
@@ -97,6 +106,8 @@ function NodeStatusIcon({ exec }: { exec: TestExecutionDTO }) {
       return <XCircle className="w-4 h-4 text-red-400 shrink-0" />;
     case 'running':
       return <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />;
+    case 'waiting_for_human':
+      return <PauseCircle className="w-4 h-4 text-amber-300 shrink-0" />;
     case 'skipped':
       return <Lock className="w-3.5 h-3.5 text-zinc-500 shrink-0" />;
     default:
@@ -123,9 +134,13 @@ export function TestRunDetailView({
   const [error, setError] = useState<string | null>(null);
 
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
-  const [previewImage, setPreviewImage] = useState<TestArtifactDTO | null>(null);
-  const [expandedTextArtifacts, setExpandedTextArtifacts] = useState<Record<string, string>>({});
-  const [loadingTextArtId, setLoadingTextArtId] = useState<string | null>(null);
+  const [highlightedCheckpointKey, setHighlightedCheckpointKey] = useState<string | null>(null);
+  const [lightboxState, setLightboxState] = useState<{
+    items: LightboxImageItem[];
+    activeIndex: number;
+  } | null>(null);
+  const [logViewerArtifactId, setLogViewerArtifactId] = useState<string | null>(null);
+  const [resumeToast, setResumeToast] = useState<string | null>(null);
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedError, setCopiedError] = useState(false);
 
@@ -193,17 +208,56 @@ export function TestRunDetailView({
     onClearInitialExecution?.();
   }, [initialExecutionId, statusData, onClearInitialExecution]);
 
-  // Close drawer on Escape (unless ImageLightbox is open)
+  // Close drawer on Escape (unless ImageLightbox or LogViewer modal is open)
   useEffect(() => {
-    if (!selectedExecutionId || previewImage) return;
+    if (!selectedExecutionId || lightboxState) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        setSelectedExecutionId(null);
+        if (logViewerArtifactId) {
+          setLogViewerArtifactId(null);
+        } else {
+          setSelectedExecutionId(null);
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedExecutionId, previewImage]);
+  }, [selectedExecutionId, lightboxState, logViewerArtifactId]);
+
+  const executionsById = useMemo(() => {
+    const map = new Map<string, TestExecutionDTO>();
+    for (const st of statusData?.stages ?? []) {
+      for (const e of st.executions) map.set(e.id, e);
+    }
+    return map;
+  }, [statusData]);
+
+  const artifactsById = useMemo(() => {
+    const map = new Map<string, TestArtifactDTO>();
+    for (const a of statusData?.artifacts ?? []) map.set(a.id, a);
+    return map;
+  }, [statusData]);
+
+  const logViewerItems = useMemo((): ArtifactLogViewerItem[] => {
+    if (!statusData) return [];
+    return statusData.artifacts
+      .filter((a) => {
+        const isImg =
+          a.mime_type.startsWith('image/') ||
+          a.kind === 'screenshot' ||
+          a.kind === 'storyboard';
+        const isVid = a.mime_type.startsWith('video/') || a.kind === 'video';
+        return !isImg && !isVid;
+      })
+      .map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        kind: a.kind,
+        size_bytes: a.size_bytes,
+        url: a.download_url,
+        attachment_url: `${a.download_url}?download=1`,
+      }));
+  }, [statusData]);
 
   const tasksMap = useMemo(() => {
     const map = new Map<string, TaskDTO | LineageLinkedTaskDTO>();
@@ -257,31 +311,36 @@ export function TestRunDetailView({
     return null;
   }, [statusData, selectedExecutionId]);
 
-  async function handleToggleTextArtifact(art: TestArtifactDTO) {
-    if (expandedTextArtifacts[art.id] !== undefined) {
-      setExpandedTextArtifacts((prev) => {
-        const next = { ...prev };
-        delete next[art.id];
-        return next;
-      });
-      return;
-    }
-    setLoadingTextArtId(art.id);
-    try {
-      const res = await fetch(art.download_url, { credentials: 'same-origin' });
-      const txt = await res.text();
-      setExpandedTextArtifacts((prev) => ({
-        ...prev,
-        [art.id]: txt.length > 20000 ? `${txt.slice(0, 20000)}\n... [内容过长已截断，请下载完整文件]` : txt,
-      }));
-    } catch {
-      setExpandedTextArtifacts((prev) => ({
-        ...prev,
-        [art.id]: '[读取日志预览失败，请直接点击下载查看]',
-      }));
-    } finally {
-      setLoadingTextArtId(null);
-    }
+  function openImageInLightbox(art: TestArtifactDTO, pool?: TestArtifactDTO[]) {
+    const sourcePool = (pool && pool.length > 0 ? pool : statusData?.artifacts ?? []).filter(
+      (a) =>
+        a.mime_type.startsWith('image/') ||
+        a.kind === 'screenshot' ||
+        a.kind === 'storyboard',
+    );
+    const items: LightboxImageItem[] =
+      sourcePool.length > 0
+        ? sourcePool.map((a) => ({
+            id: a.id,
+            src: a.download_url,
+            filename: a.filename,
+            kindLabel: TEST_ARTIFACT_KIND_LABELS[a.kind],
+            sizeBytes: a.size_bytes,
+          }))
+        : [
+            {
+              id: art.id,
+              src: art.download_url,
+              filename: art.filename,
+              kindLabel: TEST_ARTIFACT_KIND_LABELS[art.kind],
+              sizeBytes: art.size_bytes,
+            },
+          ];
+    const idx = Math.max(
+      0,
+      items.findIndex((i) => i.id === art.id),
+    );
+    setLightboxState({ items, activeIndex: idx });
   }
 
   async function handleLinkTaskSubmit(e: FormEvent) {
@@ -338,8 +397,9 @@ export function TestRunDetailView({
     }
   }
 
-  function focusNodeByExecutionId(executionId: string) {
+  function focusNodeByExecutionId(executionId: string, checkpointKey?: string | null) {
     setSelectedExecutionId(executionId);
+    setHighlightedCheckpointKey(checkpointKey ?? null);
     setLinkBanner(null);
   }
 
@@ -444,6 +504,30 @@ export function TestRunDetailView({
               >
                 {rerunMeta.shortLabel}
               </span>
+              {run.variant_key && (
+                <span
+                  data-testid="run-detail-variant-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/18 border border-violet-400/50 font-mono text-[11px] font-semibold text-violet-200"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  渠道: {run.variant_key}
+                </span>
+              )}
+              <span
+                data-testid="run-detail-scope-badge"
+                className={`inline-flex items-center px-2 py-0.5 rounded font-mono text-[11px] border ${TEST_VARIANT_SCOPE_META[run.scope ?? 'full'].bg} ${TEST_VARIANT_SCOPE_META[run.scope ?? 'full'].text} ${TEST_VARIANT_SCOPE_META[run.scope ?? 'full'].border}`}
+              >
+                范围: {TEST_VARIANT_SCOPE_META[run.scope ?? 'full'].shortLabel}
+              </span>
+              {run.spec_ref && (
+                <span
+                  data-testid="run-detail-specref-badge"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[11px] text-slate-300"
+                >
+                  <Tag className="w-3 h-3 text-slate-400" />
+                  {run.spec_ref}
+                </span>
+              )}
             </div>
 
             <div className="text-sm font-semibold text-slate-100 break-words">
@@ -615,9 +699,29 @@ export function TestRunDetailView({
                   运行中 {progress.counts.running}
                 </span>
               )}
+              {(progress.counts.waiting_for_human ?? 0) > 0 && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/55 font-mono text-[11px] font-semibold text-amber-200 tabular-nums">
+                  待人工配合 {progress.counts.waiting_for_human}
+                </span>
+              )}
               {progress.counts.inherited > 0 && (
                 <span className="px-2 py-0.5 rounded bg-violet-500/14 border border-violet-500/35 font-mono text-[11px] text-violet-300 tabular-nums">
                   断点继承 {progress.counts.inherited}
+                </span>
+              )}
+              {statusData.checkpoint_stats && statusData.checkpoint_stats.total > 0 && (
+                <span
+                  data-testid="run-detail-checkpoint-stats"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[11px] text-slate-300 tabular-nums"
+                >
+                  <ListChecks className="w-3 h-3 text-sky-400" />
+                  检查点 {statusData.checkpoint_stats.passed}/{statusData.checkpoint_stats.applicable} 通过
+                  {statusData.checkpoint_stats.failed > 0
+                    ? ` · ${statusData.checkpoint_stats.failed} 失败`
+                    : ''}
+                  {statusData.checkpoint_stats.warning > 0
+                    ? ` · ${statusData.checkpoint_stats.warning} 警告`
+                    : ''}
                 </span>
               )}
             </div>
@@ -644,6 +748,14 @@ export function TestRunDetailView({
                     className="bg-red-500 h-full"
                   />
                 )}
+                {(progress.counts.waiting_for_human ?? 0) > 0 && (
+                  <div
+                    style={{
+                      width: `${((progress.counts.waiting_for_human ?? 0) / progress.total) * 100}%`,
+                    }}
+                    className="bg-fuchsia-400 h-full animate-pulse"
+                  />
+                )}
                 {progress.counts.running > 0 && (
                   <div
                     style={{ width: `${(progress.counts.running / progress.total) * 100}%` }}
@@ -661,6 +773,43 @@ export function TestRunDetailView({
           </div>
         </div>
       </section>
+
+      {/* Post-Resume Success Toast */}
+      {resumeToast && (
+        <div
+          data-testid="human-resume-success-toast"
+          className="px-4 py-3 rounded-xl bg-emerald-500/15 border border-emerald-400/50 text-xs text-emerald-100 flex items-center justify-between gap-2"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span className="font-medium break-words">{resumeToast}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setResumeToast(null)}
+            className="text-emerald-200 hover:text-white text-[11px] cursor-pointer shrink-0"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {/* 1.5 Top-Pinned Human-In-The-Loop Banner (APM-14 AC-3) */}
+      <WaitingHumanBanner
+        waitingExecutions={statusData.waiting_human_executions ?? []}
+        executionsById={executionsById}
+        artifactsById={artifactsById}
+        isAdmin={isAdmin}
+        onOpenImageGallery={(items, activeIndex) =>
+          setLightboxState({ items, activeIndex })
+        }
+        onInspectExecution={(execId) => focusNodeByExecutionId(execId)}
+        onResumed={async (msg) => {
+          setResumeToast(msg);
+          await loadRunDetail(testTaskId, false);
+          onRunMutated();
+        }}
+      />
 
       {/* 2. Top Warning Highlight & Review Checklist (AC-3) */}
       {warningsList.length > 0 && (
@@ -721,6 +870,22 @@ export function TestRunDetailView({
               </button>
             ))}
           </div>
+
+          {(statusData.warning_checkpoints?.length ?? 0) > 0 && (
+            <div className="pt-2 border-t border-amber-400/25 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-amber-300 font-medium">告警检查点速定位：</span>
+              {statusData.warning_checkpoints.map((wc) => (
+                <button
+                  key={`${wc.execution_id}-${wc.checkpoint_key}`}
+                  type="button"
+                  onClick={() => focusNodeByExecutionId(wc.execution_id, wc.checkpoint_key)}
+                  className="px-2 py-0.5 rounded bg-[#0b0e14] hover:bg-amber-500/20 border border-amber-400/40 font-mono text-amber-200 cursor-pointer"
+                >
+                  {wc.case_key}/{wc.checkpoint_key}
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -777,6 +942,22 @@ export function TestRunDetailView({
               </div>
             ))}
           </div>
+
+          {(statusData.failed_checkpoints?.length ?? 0) > 0 && (
+            <div className="pl-7 pt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-red-300 font-medium">失败检查点直达：</span>
+              {statusData.failed_checkpoints.map((fc) => (
+                <button
+                  key={`${fc.execution_id}-${fc.checkpoint_key}`}
+                  type="button"
+                  onClick={() => focusNodeByExecutionId(fc.execution_id, fc.checkpoint_key)}
+                  className="px-2 py-0.5 rounded bg-[#0b0e14] hover:bg-red-500/20 border border-red-500/45 font-mono text-red-200 cursor-pointer"
+                >
+                  {fc.case_key}/{fc.checkpoint_key}: {fc.checkpoint_title}
+                </button>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -970,6 +1151,9 @@ export function TestRunDetailView({
               <span className="w-2 h-2 rounded-full bg-sky-400" /> 运行中
             </span>
             <span className="inline-flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-fuchsia-400" /> 等待人工配合
+            </span>
+            <span className="inline-flex items-center gap-1">
               <span className="w-2 h-2 rounded-full bg-zinc-500" /> 被阻断/待跑
             </span>
           </div>
@@ -1094,6 +1278,44 @@ export function TestRunDetailView({
                               {exec.title}
                             </div>
 
+                            {exec.status === 'waiting_for_human' && (
+                              <div
+                                data-testid={`node-waiting-paused-chip-${exec.case_key}`}
+                                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/18 border border-amber-400/55 text-[11px] font-semibold text-amber-200"
+                              >
+                                <Hand className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  等待人工配合 · 倒计时已暂停
+                                  {exec.remaining_lease_seconds !== null
+                                    ? ` (${formatLeaseSeconds(exec.remaining_lease_seconds)})`
+                                    : ''}
+                                </span>
+                              </div>
+                            )}
+
+                            {exec.checkpoint_stats && exec.checkpoint_stats.total > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                                <span className="px-1.5 py-0.5 rounded bg-black/30 text-sky-200">
+                                  检查点 {exec.checkpoint_stats.passed}/{exec.checkpoint_stats.applicable}
+                                </span>
+                                {exec.checkpoint_stats.failed > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-200 font-semibold">
+                                    失败 {exec.checkpoint_stats.failed}
+                                  </span>
+                                )}
+                                {exec.checkpoint_stats.warning > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 font-semibold">
+                                    警告 {exec.checkpoint_stats.warning}
+                                  </span>
+                                )}
+                                {exec.checkpoint_stats.pending_manual_signoff > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-200">
+                                    待签核 {exec.checkpoint_stats.pending_manual_signoff}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
                             {exec.summary && (
                               <div className="text-[11px] text-slate-300/85 line-clamp-2 break-words bg-black/25 px-2 py-1 rounded">
                                 {exec.summary}
@@ -1212,6 +1434,44 @@ export function TestRunDetailView({
                               </div>
                             )}
 
+                            {exec.status === 'waiting_for_human' && (
+                              <div
+                                data-testid={`node-waiting-paused-chip-${exec.case_key}`}
+                                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-amber-500/18 border border-amber-400/55 text-[11px] font-semibold text-amber-200"
+                              >
+                                <Hand className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  等待人工配合 · 倒计时已暂停
+                                  {exec.remaining_lease_seconds !== null
+                                    ? ` (${formatLeaseSeconds(exec.remaining_lease_seconds)})`
+                                    : ''}
+                                </span>
+                              </div>
+                            )}
+
+                            {exec.checkpoint_stats && exec.checkpoint_stats.total > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                                <span className="px-1.5 py-0.5 rounded bg-black/30 text-sky-200">
+                                  检查点 {exec.checkpoint_stats.passed}/{exec.checkpoint_stats.applicable}
+                                </span>
+                                {exec.checkpoint_stats.failed > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-200 font-semibold">
+                                    失败 {exec.checkpoint_stats.failed}
+                                  </span>
+                                )}
+                                {exec.checkpoint_stats.warning > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 font-semibold">
+                                    警告 {exec.checkpoint_stats.warning}
+                                  </span>
+                                )}
+                                {exec.checkpoint_stats.pending_manual_signoff > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-200">
+                                    待签核 {exec.checkpoint_stats.pending_manual_signoff}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
                             {exec.summary && (
                               <div className="text-[11px] text-slate-300/85 line-clamp-2 break-words bg-black/25 px-2 py-1 rounded">
                                 {exec.summary}
@@ -1288,7 +1548,7 @@ export function TestRunDetailView({
         >
           <aside
             data-testid="testhub-node-drawer"
-            className="w-full md:max-w-2xl h-[100dvh] bg-[#0b0e14] md:border-l border-[#232c3d] shadow-2xl flex flex-col overflow-hidden"
+            className="w-full md:max-w-4xl lg:max-w-5xl h-[100dvh] bg-[#0b0e14] md:border-l border-[#232c3d] shadow-2xl flex flex-col overflow-hidden"
           >
             {(() => {
               const { execution: exec, stage } = selectedNodeBundle;
@@ -1412,6 +1672,17 @@ export function TestRunDetailView({
                         </div>
                       </div>
                     )}
+
+                    {/* Per-Checkpoint Expected vs Observed Verification Table (APM-14 AC-4) */}
+                    <ExecutionCheckpointsPanel
+                      execution={exec}
+                      allRunArtifacts={statusData.artifacts}
+                      highlightedCheckpointKey={highlightedCheckpointKey}
+                      onOpenImageGallery={(items, activeIndex) =>
+                        setLightboxState({ items, activeIndex })
+                      }
+                      onOpenLogArtifact={(artifactId) => setLogViewerArtifactId(artifactId)}
+                    />
 
                     {/* Execution Summary */}
                     {exec.summary && (
@@ -1611,7 +1882,6 @@ export function TestRunDetailView({
                             const isVideo =
                               art.mime_type.startsWith('video/') || art.kind === 'video';
                             const isText = !isImage && !isVideo;
-                            const textPreview = expandedTextArtifacts[art.id];
 
                             return (
                               <div
@@ -1626,7 +1896,7 @@ export function TestRunDetailView({
                                     ) : isVideo ? (
                                       <Film className="w-4 h-4 text-violet-400 shrink-0" />
                                     ) : (
-                                      <FileText className="w-4 h-4 text-amber-400 shrink-0" />
+                                      <FileText className="w-4 h-4 text-cyan-400 shrink-0" />
                                     )}
                                     <div className="min-w-0">
                                       <div className="font-mono text-xs text-slate-100 truncate">
@@ -1644,7 +1914,7 @@ export function TestRunDetailView({
                                       <button
                                         type="button"
                                         data-testid={`drawer-zoom-image-${art.filename}`}
-                                        onClick={() => setPreviewImage(art)}
+                                        onClick={() => openImageInLightbox(art, nodeArtifacts)}
                                         className="inline-flex items-center gap-1 min-h-[44px] md:min-h-0 px-2.5 py-1 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-sky-300 cursor-pointer"
                                       >
                                         <Eye className="w-3.5 h-3.5" />
@@ -1655,15 +1925,11 @@ export function TestRunDetailView({
                                       <button
                                         type="button"
                                         data-testid={`drawer-preview-log-${art.filename}`}
-                                        onClick={() => void handleToggleTextArtifact(art)}
-                                        className="inline-flex items-center gap-1 min-h-[44px] md:min-h-0 px-2.5 py-1 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-sky-300 cursor-pointer"
+                                        onClick={() => setLogViewerArtifactId(art.id)}
+                                        className="inline-flex items-center gap-1 min-h-[44px] md:min-h-0 px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/45 text-xs text-cyan-200 cursor-pointer"
                                       >
                                         <Eye className="w-3.5 h-3.5" />
-                                        {loadingTextArtId === art.id
-                                          ? '读取中...'
-                                          : textPreview !== undefined
-                                            ? '收起'
-                                            : '预览'}
+                                        分页查看
                                       </button>
                                     )}
                                     <a
@@ -1680,7 +1946,7 @@ export function TestRunDetailView({
                                 {isImage && (
                                   <button
                                     type="button"
-                                    onClick={() => setPreviewImage(art)}
+                                    onClick={() => openImageInLightbox(art, nodeArtifacts)}
                                     className="block w-full rounded-lg overflow-hidden border border-[#232c3d] bg-black/50 cursor-zoom-in"
                                   >
                                     <img
@@ -1698,12 +1964,6 @@ export function TestRunDetailView({
                                     src={art.download_url}
                                     className="w-full max-h-60 rounded-lg bg-black border border-[#232c3d]"
                                   />
-                                )}
-
-                                {isText && textPreview !== undefined && (
-                                  <pre className="p-2.5 rounded-lg bg-[#11161f] border border-[#232c3d] font-mono text-[11px] text-slate-200 overflow-x-auto whitespace-pre-wrap break-words max-h-56">
-                                    {textPreview}
-                                  </pre>
                                 )}
                               </div>
                             );
@@ -1804,14 +2064,57 @@ export function TestRunDetailView({
         </div>
       )}
 
-      {/* Fullscreen Image Lightbox (z-70) */}
-      {previewImage && (
+      {/* APM-12 ArtifactLogViewer Modal Reuse (z-60) */}
+      {logViewerArtifactId && logViewerItems.length > 0 && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="测试日志分页查看器"
+          data-testid="testhub-log-viewer-modal"
+          className="fixed inset-0 z-[60] flex items-end md:items-center justify-center bg-black/80 backdrop-blur-xs md:p-5"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setLogViewerArtifactId(null);
+          }}
+        >
+          <div className="w-full md:max-w-5xl h-[96dvh] md:h-auto md:max-h-[90dvh] bg-[#0b0e14] md:border border-[#232c3d] md:rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-4 py-2.5 bg-[#11161f] border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-100">
+                <FileText className="w-4 h-4 text-cyan-400" />
+                <span>测试证据日志查看器 (APM-12 分页复用)</span>
+              </div>
+              <button
+                type="button"
+                data-testid="testhub-log-viewer-close-btn"
+                onClick={() => setLogViewerArtifactId(null)}
+                aria-label="关闭日志查看器"
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] cursor-pointer"
+              >
+                <X className="w-5 h-5 md:w-4 md:h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 sm:p-4">
+              <ArtifactLogViewer
+                artifacts={logViewerItems}
+                selectedArtifactId={logViewerArtifactId}
+                onSelectArtifact={(aid) => setLogViewerArtifactId(aid)}
+                fetchContent={api.testHub.artifacts.content}
+                kindLabels={TEST_ARTIFACT_KIND_LABELS}
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen Multi-Image Lightbox (z-70) */}
+      {lightboxState && lightboxState.items.length > 0 && (
         <ImageLightbox
-          src={previewImage.download_url}
-          filename={previewImage.filename}
-          sizeBytes={previewImage.size_bytes}
+          items={lightboxState.items}
+          activeIndex={lightboxState.activeIndex}
+          onIndexChange={(nextIdx) =>
+            setLightboxState((prev) => (prev ? { ...prev, activeIndex: nextIdx } : null))
+          }
           showOpenInNewTab
-          onClose={() => setPreviewImage(null)}
+          onClose={() => setLightboxState(null)}
         />
       )}
     </div>

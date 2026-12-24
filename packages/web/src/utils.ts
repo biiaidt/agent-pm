@@ -9,11 +9,16 @@ import type {
   TaskStatus,
   TaskType,
   TestArtifactKind,
+  TestCheckpointExecutionMode,
+  TestCheckpointResultStatus,
+  TestCheckpointVerifyType,
+  TestDerivationSource,
   TestExecutionStatus,
   TestFailurePolicy,
   TestRerunMode,
   TestRunStatus,
   TestStageMode,
+  TestVariantScope,
   UserRole,
 } from '@agent-pm/shared';
 
@@ -547,6 +552,163 @@ export const TEST_ARTIFACT_KIND_LABELS: Record<TestArtifactKind, string> = {
   report_json: 'JSON 报告',
   other: '其他附件',
 };
+
+export const TEST_CHECKPOINT_VERIFY_TYPE_LABELS: Record<TestCheckpointVerifyType, string> = {
+  registry: '注册表',
+  file: '文件',
+  service: '系统服务',
+  process: '进程',
+  ui_state: 'UI 状态',
+  popup: '弹窗',
+  ui_geometry: '界面布局',
+  telemetry: '埋点遥测',
+  network: '网络请求',
+  command: '命令行',
+  manual: '人工核验',
+  other: '其他',
+};
+
+export const TEST_CHECKPOINT_EXECUTION_MODE_META: Record<
+  TestCheckpointExecutionMode,
+  { label: string; shortLabel: string; text: string; bg: string; border: string }
+> = {
+  automated: {
+    label: 'AI 自动校验 (automated)',
+    shortLabel: '自动',
+    text: 'text-sky-300',
+    bg: 'bg-sky-500/12',
+    border: 'border-sky-500/30',
+  },
+  manual_signoff: {
+    label: '真机人工签核 (manual_signoff)',
+    shortLabel: '人工签核',
+    text: 'text-fuchsia-200',
+    bg: 'bg-fuchsia-500/16',
+    border: 'border-fuchsia-400/45',
+  },
+};
+
+export const TEST_CHECKPOINT_RESULT_STATUS_META: Record<
+  TestCheckpointResultStatus | 'pending' | 'not_applicable_by_variant' | 'pending_manual_signoff',
+  { label: string; text: string; bg: string; border: string; rowBg: string }
+> = {
+  passed: {
+    label: '通过',
+    text: 'text-emerald-300',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-500/35',
+    rowBg: 'bg-transparent',
+  },
+  warning: {
+    label: '警告',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-400/55',
+    rowBg: 'bg-amber-500/[0.08]',
+  },
+  failed: {
+    label: '失败',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/55',
+    rowBg: 'bg-red-500/[0.10]',
+  },
+  skipped: {
+    label: '跳过',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-500/40',
+    rowBg: 'bg-zinc-500/[0.04]',
+  },
+  pending: {
+    label: '待核验',
+    text: 'text-slate-400',
+    bg: 'bg-slate-500/12',
+    border: 'border-slate-600/40',
+    rowBg: 'bg-transparent',
+  },
+  not_applicable_by_variant: {
+    label: '策略跳过',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-700/25',
+    border: 'border-zinc-600/45',
+    rowBg: 'bg-zinc-900/50',
+  },
+  pending_manual_signoff: {
+    label: '待人工签核',
+    text: 'text-fuchsia-200',
+    bg: 'bg-fuchsia-500/20',
+    border: 'border-fuchsia-400/55',
+    rowBg: 'bg-fuchsia-500/[0.08]',
+  },
+};
+
+export const TEST_VARIANT_SCOPE_META: Record<
+  TestVariantScope,
+  { label: string; shortLabel: string; description: string; text: string; bg: string; border: string }
+> = {
+  full: {
+    label: '全量回归 (full)',
+    shortLabel: '全量 full',
+    description: '执行本渠道派生后的全部适用阶段、用例与检查点',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/15',
+    border: 'border-sky-400/45',
+  },
+  delta_plus_smoke: {
+    label: '差量 + 冒烟 (delta_plus_smoke)',
+    shortLabel: '差量+冒烟',
+    description: '仅保留本渠道覆写/新增/变量变化项与公共冒烟 (smoke) 核心检查点，自动剪枝无关阶段',
+    text: 'text-teal-200',
+    bg: 'bg-teal-500/15',
+    border: 'border-teal-400/45',
+  },
+};
+
+export const TEST_DERIVATION_SOURCE_META: Record<
+  TestDerivationSource,
+  { label: string; text: string; bg: string; border: string; cardBorder: string }
+> = {
+  base: {
+    label: '基线继承',
+    text: 'text-slate-300',
+    bg: 'bg-slate-500/12',
+    border: 'border-slate-600/40',
+    cardBorder: 'border-[#232c3d]',
+  },
+  overridden: {
+    label: '本渠道覆写',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-400/60',
+    cardBorder: 'border-amber-400/55 bg-amber-500/[0.06]',
+  },
+  added: {
+    label: '渠道新增',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/18',
+    border: 'border-emerald-400/55',
+    cardBorder: 'border-emerald-400/50 bg-emerald-500/[0.05]',
+  },
+  not_applicable_by_variant: {
+    label: '策略跳过',
+    text: 'text-zinc-400',
+    bg: 'bg-zinc-600/20',
+    border: 'border-zinc-600/45',
+    cardBorder: 'border-zinc-700/60 opacity-75',
+  },
+};
+
+export function formatLeaseSeconds(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '-';
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(rem).padStart(2, '0')}s`;
+  if (m > 0) return `${m}m ${String(rem).padStart(2, '0')}s`;
+  return `${rem}s`;
+}
 
 export function formatDurationBetween(
   startIso: string | null | undefined,

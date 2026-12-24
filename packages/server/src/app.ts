@@ -1160,6 +1160,57 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json({ artifact }, 201);
   });
 
+  app.get('/api/test-artifacts/:id/content', requireAuth, async (c) => {
+    const artifactId = requireParam(c, 'id');
+    const pageRaw = c.req.query('page');
+    const pageSizeRaw = c.req.query('page_size');
+    const tailRaw = c.req.query('tail');
+    const qRaw = c.req.query('q');
+
+    let page: number | undefined;
+    if (pageRaw !== undefined && pageRaw !== '') {
+      if (!/^\d+$/.test(pageRaw)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page" must be a positive integer (>= 1)');
+      }
+      page = Number.parseInt(pageRaw, 10);
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page" must be a positive integer (>= 1)');
+      }
+    }
+
+    let pageSize: number | undefined;
+    if (pageSizeRaw !== undefined && pageSizeRaw !== '') {
+      if (!/^\d+$/.test(pageSizeRaw)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page_size" must be a positive integer (>= 1)');
+      }
+      pageSize = Number.parseInt(pageSizeRaw, 10);
+      if (!Number.isSafeInteger(pageSize) || pageSize < 1) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"page_size" must be a positive integer (>= 1)');
+      }
+    }
+
+    let tail = false;
+    if (tailRaw !== undefined && tailRaw !== '') {
+      const normTail = tailRaw.trim().toLowerCase();
+      if (normTail === 'true' || normTail === '1') tail = true;
+      else if (normTail === 'false' || normTail === '0') tail = false;
+      else {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"tail" must be "true", "false", "1", or "0"');
+      }
+    }
+
+    if (qRaw !== undefined && qRaw.length > 500) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '"q" filter cannot exceed 500 characters');
+    }
+
+    const result = await testHub.readTestArtifactContent(
+      artifactId,
+      { page, page_size: pageSize, tail, q: qRaw },
+      c.get('actor'),
+    );
+    return c.json(result);
+  });
+
   app.get('/api/test-artifacts/:id', requireAuth, (c) => {
     const { meta, buffer } = testHub.readTestArtifact(requireParam(c, 'id'), c.get('actor'));
     const inline = meta.mime_type.startsWith('image/') || meta.mime_type.startsWith('video/');

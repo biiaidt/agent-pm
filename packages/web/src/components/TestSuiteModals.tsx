@@ -10,11 +10,20 @@ import {
   FileJson,
   Loader2,
   Sparkles,
+  Plus,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   CreateTestCaseInput,
   ImportTestSuiteInput,
   TestCaseDTO,
+  TestCheckpoint,
+  TestCheckpointExecutionMode,
+  TestCheckpointVerifyType,
   TestFailurePolicy,
   TestRerunMode,
   TestStageDTO,
@@ -26,6 +35,7 @@ import {
   CAPABILITY_PRESETS,
   copyToClipboard,
   PRIORITY_META,
+  TEST_CHECKPOINT_VERIFY_TYPE_LABELS,
   TEST_FAILURE_POLICY_META,
   TEST_STAGE_MODE_META,
 } from '../utils';
@@ -284,6 +294,7 @@ export function StageFormModal({
   const [failurePolicy, setFailurePolicy] = useState<TestFailurePolicy>('block_immediately');
   const [stageOrder, setStageOrder] = useState<string>('');
   const [enabled, setEnabled] = useState(true);
+  const [smoke, setSmoke] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -296,6 +307,7 @@ export function StageFormModal({
       setFailurePolicy(editingStage.failure_policy);
       setStageOrder(String(editingStage.stage_order));
       setEnabled(editingStage.enabled);
+      setSmoke(Boolean(editingStage.smoke));
     } else {
       setStageKey('');
       setName('');
@@ -303,6 +315,7 @@ export function StageFormModal({
       setFailurePolicy('block_immediately');
       setStageOrder('');
       setEnabled(true);
+      setSmoke(false);
     }
     setError(null);
   }, [open, editingStage]);
@@ -345,6 +358,7 @@ export function StageFormModal({
           failure_policy: failurePolicy,
           ...(parsedOrder !== undefined ? { stage_order: parsedOrder } : {}),
           enabled,
+          smoke,
         });
       } else {
         await api.testHub.stages.create(suiteId, {
@@ -354,6 +368,7 @@ export function StageFormModal({
           failure_policy: failurePolicy,
           ...(parsedOrder !== undefined ? { stage_order: parsedOrder } : {}),
           enabled,
+          smoke,
         });
       }
       onSaved();
@@ -512,6 +527,22 @@ export function StageFormModal({
 
             <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] cursor-pointer min-h-[44px]">
               <div>
+                <div className="text-xs font-medium text-slate-200">标记为冒烟阶段 (smoke)</div>
+                <div className="text-[11px] text-slate-500">
+                  开启后在差量+冒烟 (delta_plus_smoke) 模式下始终保留本阶段
+                </div>
+              </div>
+              <input
+                data-testid="stage-smoke-checkbox"
+                type="checkbox"
+                checked={smoke}
+                onChange={(e) => setSmoke(e.target.checked)}
+                className="w-4 h-4 accent-teal-500"
+              />
+            </label>
+
+            <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] cursor-pointer min-h-[44px]">
+              <div>
                 <div className="text-xs font-medium text-slate-200">启用该阶段</div>
                 <div className="text-[11px] text-slate-500">
                   停用后发起新 Test Run 时跳过本阶段下所有用例
@@ -586,6 +617,7 @@ export function CaseFormModal({
   const [featureTagsText, setFeatureTagsText] = useState('');
   const [priority, setPriority] = useState<number>(1);
   const [enabled, setEnabled] = useState(true);
+  const [smoke, setSmoke] = useState(false);
   const [selectedCaps, setSelectedCaps] = useState<string[]>([]);
   const [extraCapsText, setExtraCapsText] = useState('');
   const [selectedDeps, setSelectedDeps] = useState<string[]>([]);
@@ -595,6 +627,8 @@ export function CaseFormModal({
   const [criteriaPassed, setCriteriaPassed] = useState('');
   const [criteriaWarning, setCriteriaWarning] = useState('');
   const [criteriaFailed, setCriteriaFailed] = useState('');
+  const [checkpoints, setCheckpoints] = useState<Array<TestCheckpoint & { _localId: string }>>([]);
+  const [expandedCpIds, setExpandedCpIds] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -630,6 +664,7 @@ export function CaseFormModal({
       setFeatureTagsText(editingCase.feature_tags.join(', '));
       setPriority(editingCase.priority);
       setEnabled(editingCase.enabled);
+      setSmoke(Boolean(editingCase.smoke));
       const presetSet = new Set<string>(CAPABILITY_PRESETS);
       setSelectedCaps(editingCase.required_capabilities.filter((c) => presetSet.has(c)));
       setExtraCapsText(
@@ -645,12 +680,21 @@ export function CaseFormModal({
       setCriteriaPassed(editingCase.expected_criteria.passed ?? '');
       setCriteriaWarning(editingCase.expected_criteria.warning ?? '');
       setCriteriaFailed(editingCase.expected_criteria.failed ?? '');
+      const mappedCps = (editingCase.checkpoints ?? []).map((cp, idx) => ({
+        ...cp,
+        _localId: `${cp.checkpoint_key}-${idx}`,
+      }));
+      setCheckpoints(mappedCps);
+      const initialExpanded: Record<string, boolean> = {};
+      if (mappedCps[0]) initialExpanded[mappedCps[0]._localId] = true;
+      setExpandedCpIds(initialExpanded);
     } else {
       setCaseKey('');
       setTitle('');
       setFeatureTagsText('');
       setPriority(1);
       setEnabled(true);
+      setSmoke(false);
       setSelectedCaps([]);
       setExtraCapsText('');
       setSelectedDeps([]);
@@ -660,6 +704,8 @@ export function CaseFormModal({
       setCriteriaPassed('');
       setCriteriaWarning('');
       setCriteriaFailed('');
+      setCheckpoints([]);
+      setExpandedCpIds({});
     }
     setError(null);
   }, [open, editingCase, candidateDepKeys]);
@@ -703,6 +749,37 @@ export function CaseFormModal({
       ...(criteriaFailed.trim() ? { failed: criteriaFailed.trim() } : {}),
     };
 
+    const normalizedCheckpoints: TestCheckpoint[] = [];
+    const seenCpKeys = new Set<string>();
+    for (let i = 0; i < checkpoints.length; i++) {
+      const cp = checkpoints[i];
+      const ck = cp.checkpoint_key.trim();
+      const ct = cp.title.trim();
+      const ce = cp.expected.trim();
+      if (!ck || !ct || !ce) {
+        setError(`第 ${i + 1} 条检查点缺少必填项（checkpoint_key / title / expected）`);
+        return;
+      }
+      if (seenCpKeys.has(ck)) {
+        setError(`检查点标识 "${ck}" 重复，请保证同一用例内唯一`);
+        return;
+      }
+      seenCpKeys.add(ck);
+      normalizedCheckpoints.push({
+        checkpoint_key: ck,
+        title: ct,
+        precondition: cp.precondition ?? '',
+        action: cp.action ?? '',
+        expected: ce,
+        ...(cp.when && cp.when.trim() ? { when: cp.when.trim() } : {}),
+        verify_type: cp.verify_type ?? 'other',
+        execution_mode: cp.execution_mode ?? 'automated',
+        required: cp.required ?? true,
+        evidence_required: cp.evidence_required ?? false,
+        smoke: cp.smoke ?? false,
+      });
+    }
+
     setSaving(true);
     setError(null);
     try {
@@ -712,10 +789,12 @@ export function CaseFormModal({
           feature_tags: featureTags,
           priority,
           enabled,
+          smoke,
           depends_on: dependsOn,
           required_capabilities: requiredCapabilities,
           instructions,
           expected_criteria: expectedCriteria,
+          checkpoints: normalizedCheckpoints,
           lease_minutes: leaseMinutes,
         });
       } else {
@@ -725,17 +804,23 @@ export function CaseFormModal({
           feature_tags: featureTags,
           priority,
           enabled,
+          smoke,
           depends_on: dependsOn,
           required_capabilities: requiredCapabilities,
           instructions,
           expected_criteria: expectedCriteria,
+          checkpoints: normalizedCheckpoints,
           lease_minutes: leaseMinutes,
         };
         await api.testHub.cases.create(stage.id, payload);
       }
       onSaved();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '保存测试用例失败');
+      if (err instanceof ApiError && err.details) {
+        setError(`${err.message} (${JSON.stringify(err.details)})`);
+      } else {
+        setError(err instanceof ApiError ? err.message : '保存测试用例失败');
+      }
     } finally {
       setSaving(false);
     }
@@ -750,7 +835,7 @@ export function CaseFormModal({
     >
       <div
         data-testid="case-form-modal"
-        className="w-full md:max-w-2xl h-[100dvh] md:h-auto md:max-h-[92dvh] bg-[#11161f] md:border border-[#232c3d] md:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full md:max-w-3xl h-[100dvh] md:h-auto md:max-h-[92dvh] bg-[#11161f] md:border border-[#232c3d] md:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="px-4 md:px-5 py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
           <div className="min-w-0">
@@ -986,21 +1071,361 @@ export function CaseFormModal({
               </div>
             </div>
 
-            <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] cursor-pointer min-h-[44px]">
-              <div>
-                <div className="text-xs font-medium text-slate-200">启用该测试用例</div>
-                <div className="text-[11px] text-slate-500">
-                  停用后发起新 Test Run 时不会冻结执行此用例
+            {/* Structured Atomic Checkpoints Editor (APM-14 AC-1) */}
+            <div
+              data-testid="case-checkpoints-editor"
+              className="space-y-2.5 p-3.5 rounded-xl bg-[#0b0e14] border border-[#232c3d]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-slate-200 flex flex-wrap items-center gap-2">
+                    <span>原子检查点清单 (checkpoints[])</span>
+                    <span className="px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 font-mono text-[10px] text-sky-200">
+                      {checkpoints.length} 项 ·{' '}
+                      {checkpoints.filter((c) => c.execution_mode !== 'manual_signoff').length} 自动 /{' '}
+                      {checkpoints.filter((c) => c.execution_mode === 'manual_signoff').length} 人工
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    期望值与步骤支持 <code className="font-mono text-sky-300">{'{{params.*}}'}</code> 模板变量与安全{' '}
+                    <code className="font-mono text-violet-300">when</code> 条件表达式
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  data-testid="case-add-checkpoint-btn"
+                  onClick={() => {
+                    const nextNum = checkpoints.length + 1;
+                    const localId = `cp-new-${Date.now()}-${nextNum}`;
+                    setCheckpoints((prev) => [
+                      ...prev,
+                      {
+                        _localId: localId,
+                        checkpoint_key: `cp-${String(nextNum).padStart(2, '0')}`,
+                        title: '',
+                        precondition: '',
+                        action: '',
+                        expected: '',
+                        when: '',
+                        verify_type: 'ui_state',
+                        execution_mode: 'automated',
+                        required: true,
+                        evidence_required: false,
+                        smoke: false,
+                      },
+                    ]);
+                    setExpandedCpIds((prev) => ({ ...prev, [localId]: true }));
+                  }}
+                  className="min-h-[40px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/40 text-xs font-semibold text-sky-200 cursor-pointer whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  新增检查点
+                </button>
               </div>
-              <input
-                data-testid="case-enabled-checkbox"
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-                className="w-4 h-4 accent-sky-500"
-              />
-            </label>
+
+              {checkpoints.length === 0 ? (
+                <div className="py-5 px-3 rounded-lg border border-dashed border-[#232c3d] text-center text-[11px] text-slate-500">
+                  暂无结构化检查点（保持空数组将兼容传统自由指令执行模式）
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {checkpoints.map((cp, idx) => {
+                    const isOpen = Boolean(expandedCpIds[cp._localId]);
+                    const updateCp = (patch: Partial<TestCheckpoint>) => {
+                      setCheckpoints((prev) =>
+                        prev.map((item) =>
+                          item._localId === cp._localId ? { ...item, ...patch } : item,
+                        ),
+                      );
+                    };
+                    const moveCp = (dir: -1 | 1) => {
+                      const target = idx + dir;
+                      if (target < 0 || target >= checkpoints.length) return;
+                      setCheckpoints((prev) => {
+                        const copy = [...prev];
+                        const [picked] = copy.splice(idx, 1);
+                        copy.splice(target, 0, picked);
+                        return copy;
+                      });
+                    };
+
+                    return (
+                      <div
+                        key={cp._localId}
+                        data-testid={`checkpoint-editor-row-${idx}`}
+                        className="rounded-xl bg-[#11161f] border border-[#232c3d] overflow-hidden"
+                      >
+                        <div className="px-3 py-2 flex items-center justify-between gap-2 bg-[#141b27]/70">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedCpIds((prev) => ({
+                                ...prev,
+                                [cp._localId]: !isOpen,
+                              }))
+                            }
+                            className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            {isOpen ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            )}
+                            <span className="font-mono text-[11px] font-bold text-sky-300 shrink-0">
+                              #{idx + 1} {cp.checkpoint_key || '(未命名)'}
+                            </span>
+                            <span className="text-xs text-slate-200 truncate">
+                              {cp.title || '点击展开编辑检查点'}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${
+                                cp.execution_mode === 'manual_signoff'
+                                  ? 'bg-fuchsia-500/20 text-fuchsia-200'
+                                  : 'bg-sky-500/15 text-sky-200'
+                              }`}
+                            >
+                              {cp.execution_mode === 'manual_signoff' ? '人工' : '自动'}
+                            </span>
+                          </button>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => moveCp(-1)}
+                              aria-label="上移检查点"
+                              className="p-1 rounded text-slate-400 hover:text-slate-100 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowUp className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === checkpoints.length - 1}
+                              onClick={() => moveCp(1)}
+                              aria-label="下移检查点"
+                              className="p-1 rounded text-slate-400 hover:text-slate-100 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`checkpoint-delete-btn-${idx}`}
+                              onClick={() =>
+                                setCheckpoints((prev) =>
+                                  prev.filter((item) => item._localId !== cp._localId),
+                                )
+                              }
+                              aria-label="删除检查点"
+                              className="p-1 rounded text-slate-400 hover:text-red-300 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {isOpen && (
+                          <div className="p-3 space-y-2.5 border-t border-[#232c3d]">
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                              <div className="sm:col-span-4">
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  检查点标识 (checkpoint_key) *
+                                </label>
+                                <input
+                                  data-testid={`cp-key-input-${idx}`}
+                                  value={cp.checkpoint_key}
+                                  onChange={(e) => updateCp({ checkpoint_key: e.target.value })}
+                                  placeholder="如 cp-reg-channel"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100"
+                                />
+                              </div>
+                              <div className="sm:col-span-8">
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  检查点标题 (title) *
+                                </label>
+                                <input
+                                  data-testid={`cp-title-input-${idx}`}
+                                  value={cp.title}
+                                  onChange={(e) => updateCp({ title: e.target.value })}
+                                  placeholder="如 注册表写入渠道号校验"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  校验类型 (verify_type)
+                                </label>
+                                <select
+                                  data-testid={`cp-verify-type-${idx}`}
+                                  value={cp.verify_type}
+                                  onChange={(e) =>
+                                    updateCp({
+                                      verify_type: e.target.value as TestCheckpointVerifyType,
+                                    })
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
+                                >
+                                  {Object.entries(TEST_CHECKPOINT_VERIFY_TYPE_LABELS).map(
+                                    ([k, lbl]) => (
+                                      <option key={k} value={k}>
+                                        {lbl} ({k})
+                                      </option>
+                                    ),
+                                  )}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  执行模式 (execution_mode)
+                                </label>
+                                <select
+                                  data-testid={`cp-exec-mode-${idx}`}
+                                  value={cp.execution_mode}
+                                  onChange={(e) =>
+                                    updateCp({
+                                      execution_mode: e.target
+                                        .value as TestCheckpointExecutionMode,
+                                    })
+                                  }
+                                  className="w-full px-2 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
+                                >
+                                  <option value="automated">AI 自动 (automated)</option>
+                                  <option value="manual_signoff">
+                                    真机人工签核 (manual_signoff)
+                                  </option>
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  生效条件 (when · 可选)
+                                </label>
+                                <input
+                                  data-testid={`cp-when-input-${idx}`}
+                                  value={cp.when ?? ''}
+                                  onChange={(e) => updateCp({ when: e.target.value })}
+                                  placeholder="如 params.has_promo == true"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100"
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  前置条件 (precondition)
+                                </label>
+                                <input
+                                  data-testid={`cp-precondition-input-${idx}`}
+                                  value={cp.precondition}
+                                  onChange={(e) => updateCp({ precondition: e.target.value })}
+                                  placeholder="如 静默安装退出码为 0"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] text-slate-400 mb-0.5">
+                                  核验操作 (action)
+                                </label>
+                                <input
+                                  data-testid={`cp-action-input-${idx}`}
+                                  value={cp.action}
+                                  onChange={(e) => updateCp({ action: e.target.value })}
+                                  placeholder="如 读取注册表 HKLM\...\Channel"
+                                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
+                                />
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] text-emerald-300 mb-0.5">
+                                确定期望值 (expected · 支持 {'{{params.*}}'}) *
+                              </label>
+                              <input
+                                data-testid={`cp-expected-input-${idx}`}
+                                value={cp.expected}
+                                onChange={(e) => updateCp({ expected: e.target.value })}
+                                placeholder="如 Channel == {{params.channel_id}} 且主进程正常运行"
+                                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-emerald-500/30 text-xs font-mono text-slate-100"
+                              />
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px] text-slate-300">
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={cp.smoke}
+                                  onChange={(e) => updateCp({ smoke: e.target.checked })}
+                                  className="accent-teal-500"
+                                />
+                                <span>smoke (冒烟核心)</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={cp.required}
+                                  onChange={(e) => updateCp({ required: e.target.checked })}
+                                  className="accent-sky-500"
+                                />
+                                <span>required (必检)</span>
+                              </label>
+                              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={cp.evidence_required}
+                                  onChange={(e) =>
+                                    updateCp({ evidence_required: e.target.checked })
+                                  }
+                                  className="accent-amber-500"
+                                />
+                                <span>evidence_required (必传证据)</span>
+                              </label>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] cursor-pointer min-h-[44px]">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">标记为冒烟用例 (smoke)</div>
+                  <div className="text-[11px] text-slate-500">
+                    在差量+冒烟模式下始终纳入验证
+                  </div>
+                </div>
+                <input
+                  data-testid="case-smoke-checkbox"
+                  type="checkbox"
+                  checked={smoke}
+                  onChange={(e) => setSmoke(e.target.checked)}
+                  className="w-4 h-4 accent-teal-500"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] cursor-pointer min-h-[44px]">
+                <div>
+                  <div className="text-xs font-medium text-slate-200">启用该测试用例</div>
+                  <div className="text-[11px] text-slate-500">
+                    停用后发起新 Test Run 时不会冻结执行此用例
+                  </div>
+                </div>
+                <input
+                  data-testid="case-enabled-checkbox"
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                  className="w-4 h-4 accent-sky-500"
+                />
+              </label>
+            </div>
 
             {error && (
               <div

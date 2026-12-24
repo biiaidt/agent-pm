@@ -7,6 +7,8 @@ import {
   Package,
   GitCommit,
   ShieldCheck,
+  GitBranch,
+  Tag,
 } from 'lucide-react';
 import type {
   TestBuildArtifact,
@@ -14,8 +16,10 @@ import type {
   TestRunDTO,
   TestRunStatusResponse,
   TestSuiteDTO,
+  TestVariantScope,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { TEST_VARIANT_SCOPE_META } from '../utils';
 
 function serializeCommits(commits: TestBuildArtifact['commits'] | undefined): string {
   if (!commits || commits.length === 0) return '';
@@ -77,6 +81,9 @@ export function CreateTestRunModal({
 }: CreateTestRunModalProps) {
   const enabledSuites = suites.filter((s) => s.enabled);
   const [suiteId, setSuiteId] = useState('');
+  const [variantKey, setVariantKey] = useState('');
+  const [scope, setScope] = useState<TestVariantScope>('full');
+  const [specRef, setSpecRef] = useState('');
   const [version, setVersion] = useState('');
   const [buildNumber, setBuildNumber] = useState('');
   const [channel, setChannel] = useState('rc');
@@ -87,13 +94,21 @@ export function CreateTestRunModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const selectedSuite = enabledSuites.find((s) => s.id === suiteId) ?? null;
+  const availableVariants = selectedSuite?.variants ?? [];
+
   useEffect(() => {
     if (!open) return;
     const preferred =
       defaultSuiteId && enabledSuites.some((s) => s.id === defaultSuiteId)
         ? defaultSuiteId
         : enabledSuites[0]?.id ?? '';
+    const prefSuite = enabledSuites.find((s) => s.id === preferred);
+    const firstVar = prefSuite?.variants?.[0];
     setSuiteId(preferred);
+    setVariantKey(firstVar ? firstVar.variant_key : '');
+    setScope(firstVar?.test_scope_default ?? 'full');
+    setSpecRef('');
     setVersion('');
     setBuildNumber('');
     setChannel('rc');
@@ -107,6 +122,20 @@ export function CreateTestRunModal({
   }, [open, defaultSuiteId]);
 
   if (!open) return null;
+
+  function handleSuiteChange(nextSuiteId: string) {
+    setSuiteId(nextSuiteId);
+    const nextSuite = enabledSuites.find((s) => s.id === nextSuiteId);
+    const firstVar = nextSuite?.variants?.[0];
+    setVariantKey(firstVar ? firstVar.variant_key : '');
+    setScope(firstVar?.test_scope_default ?? 'full');
+  }
+
+  function handleVariantChange(nextKey: string) {
+    setVariantKey(nextKey);
+    const matched = availableVariants.find((v) => v.variant_key === nextKey);
+    setScope(matched?.test_scope_default ?? 'full');
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -129,6 +158,9 @@ export function CreateTestRunModal({
     try {
       const res = await api.testHub.runs.create(projectId, {
         suite_id: suiteId,
+        ...(variantKey.trim() ? { variant_key: variantKey.trim() } : {}),
+        scope,
+        ...(specRef.trim() ? { spec_ref: specRef.trim() } : {}),
         artifact: {
           version: version.trim(),
           ...(buildNumber.trim() ? { build_number: buildNumber.trim() } : {}),
@@ -185,12 +217,13 @@ export function CreateTestRunModal({
                 <select
                   data-testid="create-run-suite-select"
                   value={suiteId}
-                  onChange={(e) => setSuiteId(e.target.value)}
+                  onChange={(e) => handleSuiteChange(e.target.value)}
                   className="w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
                 >
                   {enabledSuites.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} ({s.suite_key} · {s.stage_count ?? 0} 阶段 / {s.case_count ?? 0} 用例)
+                      {s.name} ({s.suite_key} · {s.stage_count ?? 0} 阶段 / {s.case_count ?? 0} 用例
+                      {(s.variants?.length ?? 0) > 0 ? ` · ${s.variants.length} 变体` : ''})
                     </option>
                   ))}
                 </select>
@@ -199,6 +232,84 @@ export function CreateTestRunModal({
                   当前项目暂无已启用的测试套件，请先在「用例库与流水线编排」中新建或导入 Suite。
                 </div>
               )}
+            </div>
+
+            {/* APM-14 AC-2: Variant / Scope / Spec Ref */}
+            <div className="p-3.5 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-3">
+              <div className="text-[11px] font-semibold text-violet-300 flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                <span>渠道变体、派生范围与需求基线 (Variant / Scope / Spec Ref)</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">
+                    目标渠道变体 (variant_key)
+                  </label>
+                  <select
+                    data-testid="create-run-variant-select"
+                    value={variantKey}
+                    onChange={(e) => handleVariantChange(e.target.value)}
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-violet-500/70"
+                  >
+                    <option value="">公共基线（无变体）</option>
+                    {availableVariants.map((v) => (
+                      <option key={v.variant_key} value={v.variant_key}>
+                        {v.variant_key} · {v.name} (默认 {v.test_scope_default ?? 'full'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1 flex items-center gap-1">
+                    <Tag className="w-3 h-3 text-slate-400" />
+                    <span>来源规格版本 (spec_ref · 可选)</span>
+                  </label>
+                  <input
+                    data-testid="create-run-specref-input"
+                    value={specRef}
+                    onChange={(e) => setSpecRef(e.target.value)}
+                    placeholder="如 specs/v3.2.0@a1b2c3d 或 Git Tag"
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-medium text-slate-400">
+                  派生范围 (scope · 随变体自动默认，支持手动覆盖)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['full', 'delta_plus_smoke'] as const).map((sc) => {
+                    const active = scope === sc;
+                    const meta = TEST_VARIANT_SCOPE_META[sc];
+                    return (
+                      <button
+                        key={sc}
+                        type="button"
+                        data-testid={`create-run-scope-${sc}`}
+                        aria-pressed={active}
+                        onClick={() => setScope(sc)}
+                        className={`min-h-[44px] p-2.5 rounded-xl text-left cursor-pointer ${
+                          active
+                            ? sc === 'full'
+                              ? 'bg-sky-500/18 border-2 border-sky-400 text-sky-100'
+                              : 'bg-teal-500/18 border-2 border-teal-400 text-teal-100'
+                            : 'bg-[#11161f] border border-[#232c3d] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold whitespace-nowrap">
+                          {meta.shortLabel}
+                        </div>
+                        <div className="text-[10px] opacity-80 mt-0.5 line-clamp-2">
+                          {sc === 'full' ? '执行全部适用检查点' : '差量变更 + 冒烟核心'}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -345,6 +456,7 @@ export function CreateTestRunModal({
 interface RerunTestRunModalProps {
   open: boolean;
   parentRun: TestRunDTO | null;
+  suites?: TestSuiteDTO[];
   onClose: () => void;
   onCreated: (created: TestRunStatusResponse) => void;
 }
@@ -352,12 +464,16 @@ interface RerunTestRunModalProps {
 export function RerunTestRunModal({
   open,
   parentRun,
+  suites = [],
   onClose,
   onCreated,
 }: RerunTestRunModalProps) {
   // Initialize state synchronously from parentRun so Frame #1 is pre-populated
   // and no passive effect can race with user toggles.
   const [rerunMode, setRerunMode] = useState<TestRerunMode>('full');
+  const [variantKey, setVariantKey] = useState(() => parentRun?.variant_key ?? '');
+  const [scope, setScope] = useState<TestVariantScope>(() => parentRun?.scope ?? 'full');
+  const [specRef, setSpecRef] = useState(() => parentRun?.spec_ref ?? '');
   const [version, setVersion] = useState(() => parentRun?.artifact.version ?? '');
   const [buildNumber, setBuildNumber] = useState(() => parentRun?.artifact.build_number ?? '');
   const [channel, setChannel] = useState(() => parentRun?.artifact.channel ?? '');
@@ -374,10 +490,15 @@ export function RerunTestRunModal({
 
   const canResumeFromFailed = parentRun?.status === 'blocked';
   const parentId = parentRun?.id ?? null;
+  const parentSuite = suites.find((s) => s.id === parentRun?.suite_id) ?? null;
+  const availableVariants = parentSuite?.variants ?? [];
 
   useEffect(() => {
     if (!open || !parentRun) return;
     setRerunMode('full');
+    setVariantKey(parentRun.variant_key ?? '');
+    setScope(parentRun.scope ?? 'full');
+    setSpecRef(parentRun.spec_ref ?? '');
     setVersion(parentRun.artifact.version ?? '');
     setBuildNumber(parentRun.artifact.build_number ?? '');
     setChannel(parentRun.artifact.channel ?? '');
@@ -393,6 +514,14 @@ export function RerunTestRunModal({
   if (!open || !parentRun) return null;
 
   const nextRound = parentRun.round + 1;
+
+  function handleRerunVariantChange(nextKey: string) {
+    setVariantKey(nextKey);
+    const matched = availableVariants.find((v) => v.variant_key === nextKey);
+    if (matched) {
+      setScope(matched.test_scope_default ?? 'full');
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -412,6 +541,9 @@ export function RerunTestRunModal({
     try {
       const res = await api.testHub.runs.rerun(parentRun.test_task_id, {
         rerun_mode: rerunMode,
+        ...(variantKey.trim() ? { variant_key: variantKey.trim() } : {}),
+        scope,
+        ...(specRef.trim() ? { spec_ref: specRef.trim() } : {}),
         artifact: {
           version: version.trim(),
           ...(buildNumber.trim() ? { build_number: buildNumber.trim() } : {}),
@@ -546,6 +678,86 @@ export function RerunTestRunModal({
                       : '仅父运行处于失败阻断 (blocked) 状态时可启用断点续跑。'}
                   </p>
                 </button>
+              </div>
+            </div>
+
+            {/* APM-14 AC-2: Rerun Variant / Scope / Spec Ref */}
+            <div className="p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-2.5">
+              <div className="text-[11px] font-semibold text-violet-300 flex items-center gap-1.5">
+                <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                <span>变体与派生范围（默认承接父运行，可按需调整）</span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">
+                    渠道变体 (variant_key)
+                  </label>
+                  {availableVariants.length > 0 ? (
+                    <select
+                      data-testid="rerun-variant-select"
+                      value={variantKey}
+                      onChange={(e) => handleRerunVariantChange(e.target.value)}
+                      className="w-full min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-violet-500/70"
+                    >
+                      <option value="">公共基线（无变体）</option>
+                      {availableVariants.map((v) => (
+                        <option key={v.variant_key} value={v.variant_key}>
+                          {v.variant_key} · {v.name}
+                        </option>
+                      ))}
+                      {variantKey &&
+                        !availableVariants.some((v) => v.variant_key === variantKey) && (
+                          <option value={variantKey}>{variantKey} (历史变体)</option>
+                        )}
+                    </select>
+                  ) : (
+                    <input
+                      data-testid="rerun-variant-select"
+                      value={variantKey}
+                      onChange={(e) => setVariantKey(e.target.value)}
+                      placeholder="无变体（留空）"
+                      className="w-full min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-violet-500/70"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-400 mb-1">
+                    来源规格版本 (spec_ref · 可选)
+                  </label>
+                  <input
+                    data-testid="rerun-specref-input"
+                    value={specRef}
+                    onChange={(e) => setSpecRef(e.target.value)}
+                    placeholder="如 specs/v3.2.0@a1b2c3d"
+                    className="w-full min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#11161f] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {(['full', 'delta_plus_smoke'] as const).map((sc) => {
+                  const active = scope === sc;
+                  return (
+                    <button
+                      key={sc}
+                      type="button"
+                      data-testid={`rerun-scope-${sc}`}
+                      aria-pressed={active}
+                      onClick={() => setScope(sc)}
+                      className={`min-h-[44px] md:min-h-[34px] px-2.5 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                        active
+                          ? sc === 'full'
+                            ? 'bg-sky-500/20 border-sky-400 text-sky-100'
+                            : 'bg-teal-500/20 border-teal-400 text-teal-100'
+                          : 'bg-[#11161f] border-[#232c3d] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {sc === 'full' ? '全量 full' : '差量+冒烟 delta_plus_smoke'}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 

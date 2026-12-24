@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import {
   ClaimTestCaseSchema,
   CreateTestCaseSchema,
@@ -21,8 +22,12 @@ import {
   UpdateTestCaseSchema,
   UpdateTestStageSchema,
   UpdateTestSuiteSchema,
+  isTextArtifact,
+  looksLikeBinaryBytes,
   type ActiveTestRunSnapshotDTO,
   type ActorRole,
+  type ArtifactContentLineDTO,
+  type ArtifactContentResponse,
   type BlockedTestRunSnapshotDTO,
   type ClaimTestCaseResponse,
   type DerivedSuitePreviewDTO,
@@ -3520,6 +3525,152 @@ export class TestHubService {
     }
     if (!fs.existsSync(abs)) throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
     return { meta, buffer: fs.readFileSync(abs) };
+  }
+
+  async readTestArtifactContent(
+    artifactId: string,
+    options: {
+      page?: number;
+      page_size?: number;
+      tail?: boolean;
+      q?: string;
+    },
+    actor: AuthActor,
+  ): Promise<ArtifactContentResponse> {
+    assertRole(actor, RUN_STATUS_ROLES);
+    const row = this.db.prepare('SELECT * FROM test_artifacts WHERE id = ?').get(artifactId) as Row | undefined;
+    if (!row) throw new HttpError(404, 'TEST_ARTIFACT_NOT_FOUND', `Test artifact "${artifactId}" not found`);
+    const meta = toTestArtifactDTO(row);
+    if (!hasProjectAccess(actor, meta.project_id)) {
+      throw new HttpError(403, 'PROJECT_SCOPE_DENIED', `Actor is not authorized to access project "${meta.project_id}"`);
+    }
+    const rootDir = path.resolve(this.artifactsDir);
+    const abs = path.resolve(rootDir, String(row.storage_path));
+    if (!abs.startsWith(`${rootDir}${path.sep}`)) {
+      throw new HttpError(400, 'INVALID_PATH', 'Stored artifact path is invalid');
+    }
+    if (!fs.existsSync(abs)) throw new HttpError(404, 'ARTIFACT_FILE_MISSING', 'Artifact file missing on disk');
+
+    const mappedKind =
+      meta.kind === 'log' || meta.kind === 'report_json' ? 'test_log' : 'other';
+    if (!isTextArtifact(meta.filename, meta.mime_type, mappedKind)) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ARTIFACT_CONTENT_TYPE',
+        `Test artifact "${meta.filename}" (${meta.mime_type}) is a non-text/binary file and does not support line pagination.`,
+      );
+    }
+
+    const probeBuf = Buffer.alloc(8192);
+    let probeLen = 0;
+    const fd = fs.openSync(abs, 'r');
+    try {
+      probeLen = fs.readSync(fd, probeBuf, 0, probeBuf.byteLength, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (looksLikeBinaryBytes(probeBuf.subarray(0, probeLen))) {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_ARTIFACT_CONTENT_TYPE',
+        `Test artifact "${meta.filename}" contains binary data and cannot be read as paginated text lines.`,
+      );
+    }
+
+    const pageSize = Math.min(
+      1000,
+      Math.max(1, Math.floor(options.page_size ?? 200)),
+    );
+    const requestedPage = Math.max(1, Math.floor(options.page ?? 1));
+    const tail = Boolean(options.tail);
+    const query = options.q !== undefined && options.q.length > 0 ? options.q : undefined;
+    const queryLower = query !== undefined ? query.toLowerCase() : null;
+
+    let rawTotalLines = 0;
+    let matchedTotalLines = 0;
+    const pageStartMatchIndex = (requestedPage - 1) * pageSize + 1;
+    const pageEndMatchIndex = requestedPage * pageSize;
+    const collected: ArtifactContentLineDTO[] = [];
+
+    const ring: ArtifactContentLineDTO[] = tail ? new Array(pageSize) : [];
+    let ringWriteIdx = 0;
+    let ringCount = 0;
+
+    const stream = fs.createReadStream(abs, {
+      encoding: 'utf8',
+      highWaterMark: 64 * 1024,
+    });
+    const rl = readline.createInterface({
+      input: stream,
+      crlfDelay: Infinity,
+    });
+
+    try {
+      for await (const line of rl) {
+        rawTotalLines += 1;
+        if (queryLower !== null && !line.toLowerCase().includes(queryLower)) {
+          continue;
+        }
+        matchedTotalLines += 1;
+        if (tail) {
+          ring[ringWriteIdx] = { line_number: rawTotalLines, text: line };
+          ringWriteIdx = (ringWriteIdx + 1) % pageSize;
+          if (ringCount < pageSize) ringCount += 1;
+        } else if (
+          matchedTotalLines >= pageStartMatchIndex &&
+          matchedTotalLines <= pageEndMatchIndex
+        ) {
+          collected.push({ line_number: rawTotalLines, text: line });
+        }
+      }
+    } finally {
+      rl.close();
+      stream.destroy();
+    }
+
+    const totalPages = matchedTotalLines === 0 ? 0 : Math.ceil(matchedTotalLines / pageSize);
+    const effectivePage = tail ? (totalPages === 0 ? 1 : totalPages) : requestedPage;
+
+    let lines: ArtifactContentLineDTO[];
+    if (tail) {
+      if (matchedTotalLines === 0) {
+        lines = [];
+      } else {
+        const lastPageItemCount = matchedTotalLines - (totalPages - 1) * pageSize;
+        const startOffsetInRing =
+          ringCount < pageSize
+            ? ringCount - lastPageItemCount
+            : (ringWriteIdx + (pageSize - lastPageItemCount)) % pageSize;
+        lines = new Array(lastPageItemCount);
+        for (let i = 0; i < lastPageItemCount; i++) {
+          lines[i] = ring[(startOffsetInRing + i) % pageSize];
+        }
+      }
+    } else {
+      lines = collected;
+    }
+
+    const startLine = lines.length > 0 ? lines[0].line_number : 0;
+    const endLine = lines.length > 0 ? lines[lines.length - 1].line_number : 0;
+
+    return {
+      artifact_id: meta.id,
+      filename: meta.filename,
+      mime_type: meta.mime_type,
+      file_size: meta.size_bytes,
+      page: effectivePage,
+      page_size: pageSize,
+      total_lines: matchedTotalLines,
+      raw_total_lines: rawTotalLines,
+      total_pages: totalPages,
+      start_line: startLine,
+      end_line: endLine,
+      has_prev: effectivePage > 1 && totalPages > 0,
+      has_next: effectivePage < totalPages,
+      tail,
+      ...(query !== undefined ? { query } : {}),
+      lines,
+    };
   }
 }
 

@@ -23,10 +23,29 @@ import { ARTIFACT_KIND_LABELS, copyToClipboard, formatBytes } from '../utils';
 export const LOG_PAGE_SIZES = [100, 200, 500] as const;
 export type LogPageSize = (typeof LOG_PAGE_SIZES)[number];
 
+export interface ArtifactLogViewerItem {
+  id: string;
+  filename: string;
+  kind: string;
+  size_bytes: number;
+  url: string;
+  attachment_url?: string;
+}
+
 export interface ArtifactLogViewerProps {
-  artifacts: ArtifactDTO[];
+  artifacts: Array<ArtifactDTO | ArtifactLogViewerItem>;
   selectedArtifactId: string | null;
   onSelectArtifact: (artifactId: string) => void;
+  fetchContent?: (
+    artifactId: string,
+    params?: {
+      page?: number;
+      page_size?: number;
+      tail?: boolean;
+      q?: string;
+    },
+  ) => Promise<ArtifactContentResponse>;
+  kindLabels?: Record<string, string>;
 }
 
 interface LogQueryState {
@@ -51,6 +70,8 @@ export function ArtifactLogViewer({
   artifacts,
   selectedArtifactId,
   onSelectArtifact,
+  fetchContent,
+  kindLabels,
 }: ArtifactLogViewerProps) {
   const activeArtifact = useMemo(() => {
     if (artifacts.length === 0) return null;
@@ -147,8 +168,8 @@ export function ArtifactLogViewer({
     setLoading(true);
     setError(null);
 
-    void api.artifacts
-      .content(effectiveQuery.artifactId, {
+    const contentLoader = fetchContent ?? api.artifacts.content;
+    void contentLoader(effectiveQuery.artifactId, {
         page: effectiveQuery.tail ? undefined : effectiveQuery.page,
         page_size: effectiveQuery.pageSize,
         tail: effectiveQuery.tail || undefined,
@@ -183,7 +204,7 @@ export function ArtifactLogViewer({
           setLoading(false);
         }
       });
-  }, [effectiveQuery]);
+  }, [effectiveQuery, fetchContent]);
 
   const handleSelectFile = useCallback(
     (artifactId: string) => {
@@ -434,7 +455,7 @@ export function ArtifactLogViewer({
                       : 'bg-[#161c28] text-slate-400'
                   }`}
                 >
-                  {ARTIFACT_KIND_LABELS[art.kind]} · {formatBytes(art.size_bytes)}
+                  {(kindLabels ?? (ARTIFACT_KIND_LABELS as Record<string, string>))[art.kind] ?? art.kind} · {formatBytes(art.size_bytes)}
                 </span>
               </button>
             );

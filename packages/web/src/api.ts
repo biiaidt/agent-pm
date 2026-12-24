@@ -14,14 +14,17 @@ import type {
   CreateTestSuiteInput,
   CreateTokenInput,
   CreateUserInput,
+  DerivedSuitePreviewDTO,
   ImportTestSuiteInput,
   ImportTestSuitesInput,
   LinkTestExecutionTaskInput,
+  PreviewDerivedSuiteInput,
   ProjectDTO,
   ProjectSnapshot,
   RecoverStaleTestExecutionInput,
   RerunTestRunInput,
   ResetUserPasswordInput,
+  ResumeTestExecutionFromHumanInput,
   ReviewSubmissionInput,
   SubmissionAttachmentDTO,
   SubmissionDTO,
@@ -33,6 +36,7 @@ import type {
   TestExecutionDTO,
   TestRunDTO,
   TestRunLineageResponse,
+  TestRunStatus,
   TestRunStatusResponse,
   TestStageDTO,
   TestSuiteDTO,
@@ -500,6 +504,14 @@ export const api = {
           project_id: string;
           suites: ImportTestSuiteInput[];
         }>(`/api/test-suites/${encodeURIComponent(suiteId)}/export`),
+      previewDerived: (suiteId: string, input?: PreviewDerivedSuiteInput) =>
+        request<DerivedSuitePreviewDTO>(
+          `/api/test-suites/${encodeURIComponent(suiteId)}/preview-derived`,
+          {
+            method: 'POST',
+            body: input ?? {},
+          },
+        ),
     },
 
     stages: {
@@ -613,6 +625,38 @@ export const api = {
             method: 'POST',
             body: input,
           },
+        ),
+      resumeFromHuman: (
+        executionId: string,
+        input: ResumeTestExecutionFromHumanInput,
+      ) =>
+        request<{
+          execution: TestExecutionDTO;
+          run_status: TestRunStatus;
+          restored_lease_seconds: number;
+        }>(`/api/test-executions/${encodeURIComponent(executionId)}/resume-from-human`, {
+          method: 'POST',
+          body: input,
+        }),
+    },
+
+    artifacts: {
+      content: (
+        artifactId: string,
+        params?: {
+          page?: number;
+          page_size?: number;
+          tail?: boolean;
+          q?: string;
+        },
+      ) =>
+        request<ArtifactContentResponse>(
+          `/api/test-artifacts/${encodeURIComponent(artifactId)}/content${buildQuery({
+            page: params?.page !== undefined ? String(params.page) : undefined,
+            page_size: params?.page_size !== undefined ? String(params.page_size) : undefined,
+            tail: params?.tail ? 'true' : undefined,
+            q: params?.q !== undefined && params.q.length > 0 ? params.q : undefined,
+          })}`,
         ),
     },
   },

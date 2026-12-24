@@ -22,6 +22,13 @@ import {
   CheckCircle2,
   ArrowRight,
   Package,
+  GitBranch,
+  Sparkles,
+  Hand,
+  Tag,
+  ChevronDown,
+  ChevronRight,
+  ListChecks,
 } from 'lucide-react';
 import type {
   ProjectDTO,
@@ -30,14 +37,18 @@ import type {
   TestRunDTO,
   TestStageDTO,
   TestSuiteDTO,
+  TestVariantScope,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
 import {
   formatRelativeTime,
+  TEST_CHECKPOINT_EXECUTION_MODE_META,
+  TEST_CHECKPOINT_VERIFY_TYPE_LABELS,
   TEST_FAILURE_POLICY_META,
   TEST_RERUN_MODE_META,
   TEST_RUN_STATUS_META,
   TEST_STAGE_MODE_META,
+  TEST_VARIANT_SCOPE_META,
 } from '../utils';
 import { PriorityBadge } from './Badges';
 import {
@@ -48,8 +59,11 @@ import {
 } from './TestSuiteModals';
 import { CreateTestRunModal, RerunTestRunModal } from './TestRunModals';
 import { TestRunDetailView } from './TestRunDetailView';
+import { SuiteVariantsPanel } from './SuiteVariantsPanel';
+import { SuiteDerivePreviewPanel } from './SuiteDerivePreviewPanel';
 
 type HubSectionTab = 'runs' | 'suites';
+type SuiteSubTab = 'pipeline' | 'variants' | 'preview';
 
 interface TestHubViewProps {
   project: ProjectDTO;
@@ -73,6 +87,12 @@ export function TestHubView({
   onDataMutated,
 }: TestHubViewProps) {
   const [sectionTab, setSectionTab] = useState<HubSectionTab>('runs');
+  const [suiteSubTab, setSuiteSubTab] = useState<SuiteSubTab>('pipeline');
+  const [derivePreviewTarget, setDerivePreviewTarget] = useState<{
+    variantKey?: string;
+    scope?: TestVariantScope;
+  }>({});
+  const [expandedCaseIds, setExpandedCaseIds] = useState<Record<string, boolean>>({});
 
   // Suites & active suite detail
   const [suites, setSuites] = useState<TestSuiteDTO[]>([]);
@@ -221,7 +241,8 @@ export function TestHubView({
     const withWarnings = runs.filter(
       (r) => (r.counts?.warning ?? r.warnings_summary.length) > 0,
     ).length;
-    return { total: runs.length, active, blocked, qualified, withWarnings };
+    const waitingHumanRuns = runs.filter((r) => (r.counts?.waiting_for_human ?? 0) > 0);
+    return { total: runs.length, active, blocked, qualified, withWarnings, waitingHumanRuns };
   }, [runs]);
 
   const filteredRuns = useMemo(() => {
@@ -239,7 +260,7 @@ export function TestHubView({
       }
       if (runSuiteFilter !== 'all' && r.suite_id !== runSuiteFilter) return false;
       if (q) {
-        const hay = `${r.test_task_id} ${r.suite_name} ${r.suite_key} ${r.artifact.version} ${r.artifact.build_number ?? ''} ${r.artifact.channel ?? ''} ${r.note ?? ''}`.toLowerCase();
+        const hay = `${r.test_task_id} ${r.suite_name} ${r.suite_key} ${r.variant_key ?? ''} ${r.spec_ref ?? ''} ${r.scope ?? ''} ${r.artifact.version} ${r.artifact.build_number ?? ''} ${r.artifact.channel ?? ''} ${r.note ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -537,6 +558,41 @@ export function TestHubView({
           />
         ) : (
           <div className="space-y-4 min-w-0">
+            {/* Top Alert Banner on Runs Dashboard if any run has waiting_for_human */}
+            {runStats.waitingHumanRuns.length > 0 && (
+              <section
+                data-testid="dashboard-waiting-human-alert"
+                className="p-3.5 sm:p-4 rounded-xl bg-gradient-to-r from-amber-500/15 via-fuchsia-500/12 to-violet-500/15 border border-amber-400/55 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Hand className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-bold text-amber-100">
+                      有 {runStats.waitingHumanRuns.length} 条测试运行正在等待老板人工配合（倒计时已暂停）
+                    </div>
+                    <div className="text-[11px] text-amber-200/85 mt-0.5">
+                      点击对应单号即可查看指引、高清扫码截图并一键「我已处理，继续执行」
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {runStats.waitingHumanRuns.map((wr) => (
+                    <button
+                      key={wr.id}
+                      type="button"
+                      data-testid={`dashboard-waiting-jump-${wr.test_task_id}`}
+                      onClick={() => setSelectedRunTaskId(wr.test_task_id)}
+                      className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs cursor-pointer whitespace-nowrap"
+                    >
+                      <span className="font-mono">{wr.test_task_id}</span>
+                      <span>去处理 ({wr.counts?.waiting_for_human ?? 1})</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  ))}
+                </div>
+              </section>
+            )}
+
             {/* Summary KPI Strip */}
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
               <div className="p-3.5 rounded-xl bg-[#11161f] border border-[#232c3d]">
@@ -679,6 +735,8 @@ export function TestHubView({
                     counts?.failed ?? (run.blocked_detail?.failed_cases.length ?? 0);
                   const skippedCnt =
                     counts?.skipped ?? (run.blocked_detail?.skipped_execution_count ?? 0);
+                  const waitingHumanCnt = counts?.waiting_for_human ?? 0;
+                  const scopeMeta = TEST_VARIANT_SCOPE_META[run.scope ?? 'full'];
 
                   return (
                     <div
@@ -711,6 +769,44 @@ export function TestHubView({
                             >
                               {rerunMeta.shortLabel}
                             </span>
+
+                            {run.variant_key && (
+                              <span
+                                data-testid={`run-card-variant-${run.test_task_id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/16 border border-violet-400/45 font-mono text-[10px] font-semibold text-violet-200"
+                              >
+                                <GitBranch className="w-3 h-3" />
+                                {run.variant_key}
+                              </span>
+                            )}
+
+                            <span
+                              data-testid={`run-card-scope-${run.test_task_id}`}
+                              className={`px-2 py-0.5 rounded text-[10px] font-mono border ${scopeMeta.bg} ${scopeMeta.text} ${scopeMeta.border}`}
+                            >
+                              范围: {scopeMeta.shortLabel}
+                            </span>
+
+                            {run.spec_ref && (
+                              <span
+                                data-testid={`run-card-specref-${run.test_task_id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[10px] text-slate-300 max-w-[180px] truncate"
+                                title={`spec_ref: ${run.spec_ref}`}
+                              >
+                                <Tag className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                                <span className="truncate">{run.spec_ref}</span>
+                              </span>
+                            )}
+
+                            {waitingHumanCnt > 0 && (
+                              <span
+                                data-testid={`run-card-waiting-human-${run.test_task_id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/22 border border-amber-400/60 text-[11px] font-bold text-amber-200 animate-pulse-soft"
+                              >
+                                <Hand className="w-3 h-3" />
+                                待人工配合 ({waitingHumanCnt})
+                              </span>
+                            )}
 
                             {run.release_qualified ? (
                               <span
@@ -939,6 +1035,12 @@ export function TestHubView({
                           <span>{s.stage_count ?? 0} 阶段</span>
                           <span>·</span>
                           <span>{s.case_count ?? 0} 用例</span>
+                          {(s.variants?.length ?? 0) > 0 && (
+                            <>
+                              <span>·</span>
+                              <span className="text-violet-300">{s.variants.length} 变体</span>
+                            </>
+                          )}
                           <span>·</span>
                           <span>{TEST_RERUN_MODE_META[s.default_rerun_mode].shortLabel}</span>
                         </div>
@@ -1065,25 +1167,84 @@ export function TestHubView({
                     )}
                   </div>
 
-                  {isAdmin && (
-                    <div className="pt-2.5 border-t border-[#232c3d] flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-400">
-                        共 {suiteDetail.stages?.length ?? 0} 个阶段 ·{' '}
-                        {suiteDetail.case_count ?? 0} 条测试用例
-                      </span>
+                  {/* APM-14 AC-1: Suite Detail Sub-Tab Switcher (Instant Single-Active Highlight) */}
+                  <div className="pt-2.5 border-t border-[#232c3d] flex flex-col md:flex-row md:items-center md:justify-between gap-2.5">
+                    <div
+                      role="tablist"
+                      aria-label="套件详情页签"
+                      className="grid grid-cols-3 sm:inline-flex items-center gap-1 bg-[#0b0e14] p-1 rounded-xl border border-[#232c3d]"
+                    >
+                      {(
+                        [
+                          {
+                            id: 'pipeline' as const,
+                            label: '流水线与用例',
+                            count: suiteDetail.case_count ?? 0,
+                          },
+                          {
+                            id: 'variants' as const,
+                            label: '渠道变体',
+                            count: suiteDetail.variants?.length ?? 0,
+                          },
+                          {
+                            id: 'preview' as const,
+                            label: '派生预览',
+                            count: null,
+                          },
+                        ] as const
+                      ).map((tab) => {
+                        const active = suiteSubTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            role="tab"
+                            type="button"
+                            data-testid={`suite-subtab-${tab.id}`}
+                            aria-selected={active}
+                            onClick={() => setSuiteSubTab(tab.id)}
+                            className={`min-h-[44px] md:min-h-[34px] px-2.5 sm:px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                              active
+                                ? tab.id === 'variants'
+                                  ? 'bg-violet-500/20 border-violet-400 text-violet-100'
+                                  : tab.id === 'preview'
+                                    ? 'bg-teal-500/20 border-teal-400 text-teal-100'
+                                    : 'bg-sky-500/20 border-sky-400 text-sky-100'
+                                : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {tab.id === 'variants' && <GitBranch className="w-3.5 h-3.5 shrink-0 hidden sm:inline" />}
+                            {tab.id === 'preview' && <Sparkles className="w-3.5 h-3.5 shrink-0 hidden sm:inline" />}
+                            <span>{tab.label}</span>
+                            {tab.count !== null && (
+                              <span
+                                className={`font-mono text-[10px] px-1.5 rounded-full tabular-nums ${
+                                  active ? 'bg-black/30 text-white' : 'bg-[#161c28] text-slate-400'
+                                }`}
+                              >
+                                {tab.count}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {isAdmin && (
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          data-testid="testhub-add-stage-btn"
-                          onClick={() => {
-                            setEditingStage(null);
-                            setShowStageModal(true);
-                          }}
-                          className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-sky-500/40 text-xs font-medium text-sky-300 cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          新增阶段 (Stage)
-                        </button>
+                        {suiteSubTab === 'pipeline' && (
+                          <button
+                            type="button"
+                            data-testid="testhub-add-stage-btn"
+                            onClick={() => {
+                              setEditingStage(null);
+                              setShowStageModal(true);
+                            }}
+                            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-sky-500/40 text-xs font-medium text-sky-300 cursor-pointer whitespace-nowrap"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            新增阶段 (Stage)
+                          </button>
+                        )}
 
                         {suiteDetail.enabled && (suiteDetail.case_count ?? 0) > 0 && (
                           <button
@@ -1092,19 +1253,38 @@ export function TestHubView({
                               setCreateRunDefaultSuiteId(suiteDetail.id);
                               setShowCreateRunModal(true);
                             }}
-                            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
+                            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer whitespace-nowrap"
                           >
                             <Play className="w-3.5 h-3.5" />
                             以此套件发起测试
                           </button>
                         )}
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </section>
 
-                {/* Ordered Stages & Cases Pipeline */}
-                {(suiteDetail.stages ?? []).length === 0 ? (
+                {/* Sub-Tab Content: Variants | Derive Preview | Pipeline */}
+                {suiteSubTab === 'variants' ? (
+                  <SuiteVariantsPanel
+                    suite={suiteDetail}
+                    isAdmin={isAdmin}
+                    onUpdated={(updated) => {
+                      setSuiteDetail(updated);
+                      void loadSuites(updated.id, true);
+                    }}
+                    onPreviewVariant={(variantKey, defaultScope) => {
+                      setDerivePreviewTarget({ variantKey, scope: defaultScope });
+                      setSuiteSubTab('preview');
+                    }}
+                  />
+                ) : suiteSubTab === 'preview' ? (
+                  <SuiteDerivePreviewPanel
+                    suite={suiteDetail}
+                    initialVariantKey={derivePreviewTarget.variantKey}
+                    initialScope={derivePreviewTarget.scope}
+                  />
+                ) : (suiteDetail.stages ?? []).length === 0 ? (
                   <div className="py-12 bg-[#11161f] border border-dashed border-[#2d394f] rounded-xl text-center space-y-2">
                     <div className="text-xs text-slate-400">
                       该套件暂无流水线阶段，请新增串行或并行阶段后添加测试用例
@@ -1282,6 +1462,47 @@ export function TestHubView({
                                         {tc.case_key}
                                       </span>
                                       <PriorityBadge priority={tc.priority} />
+                                      {tc.smoke && (
+                                        <span className="px-1.5 py-0.5 rounded bg-teal-500/15 border border-teal-500/35 font-mono text-[10px] text-teal-200">
+                                          smoke
+                                        </span>
+                                      )}
+                                      {(tc.checkpoints?.length ?? 0) > 0 && (
+                                        <button
+                                          type="button"
+                                          data-testid={`case-cp-badge-${tc.case_key}`}
+                                          onClick={() =>
+                                            setExpandedCaseIds((prev) => ({
+                                              ...prev,
+                                              [tc.id]: !prev[tc.id],
+                                            }))
+                                          }
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 font-mono text-[10px] text-sky-200 cursor-pointer"
+                                          title="点击展开/收起结构化检查点清单"
+                                        >
+                                          <ListChecks className="w-3 h-3 shrink-0" />
+                                          <span>
+                                            {tc.checkpoints.length} 项 ·{' '}
+                                            {
+                                              tc.checkpoints.filter(
+                                                (c) => c.execution_mode !== 'manual_signoff',
+                                              ).length
+                                            }{' '}
+                                            自动 /{' '}
+                                            {
+                                              tc.checkpoints.filter(
+                                                (c) => c.execution_mode === 'manual_signoff',
+                                              ).length
+                                            }{' '}
+                                            人工
+                                          </span>
+                                          {expandedCaseIds[tc.id] ? (
+                                            <ChevronDown className="w-3 h-3 shrink-0" />
+                                          ) : (
+                                            <ChevronRight className="w-3 h-3 shrink-0" />
+                                          )}
+                                        </button>
+                                      )}
                                       {!tc.enabled && (
                                         <span className="px-1.5 py-0.5 rounded bg-zinc-500/20 text-[10px] text-zinc-400">
                                           停用
@@ -1399,6 +1620,48 @@ export function TestHubView({
                                       指令：{tc.instructions}
                                     </div>
                                   )}
+
+                                  {expandedCaseIds[tc.id] && (tc.checkpoints?.length ?? 0) > 0 && (
+                                    <div
+                                      data-testid={`case-cp-preview-${tc.case_key}`}
+                                      className="pt-2 border-t border-[#232c3d] space-y-1.5"
+                                    >
+                                      {tc.checkpoints.map((cp) => {
+                                        const execModeMeta =
+                                          TEST_CHECKPOINT_EXECUTION_MODE_META[cp.execution_mode];
+                                        return (
+                                          <div
+                                            key={cp.checkpoint_key}
+                                            className="p-2 rounded-lg bg-[#11161f] border border-[#232c3d] text-[11px] space-y-1 min-w-0"
+                                          >
+                                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                              <span className="font-mono font-semibold text-sky-300">
+                                                {cp.checkpoint_key} · {cp.title}
+                                              </span>
+                                              <div className="flex flex-wrap items-center gap-1">
+                                                <span
+                                                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${execModeMeta.bg} ${execModeMeta.text} ${execModeMeta.border}`}
+                                                >
+                                                  {execModeMeta.shortLabel}
+                                                </span>
+                                                <span className="px-1.5 py-0.5 rounded bg-[#0b0e14] text-[10px] text-slate-400">
+                                                  {TEST_CHECKPOINT_VERIFY_TYPE_LABELS[cp.verify_type]}
+                                                </span>
+                                                {cp.when && (
+                                                  <span className="px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-200 font-mono text-[10px]">
+                                                    when: {cp.when}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                            <div className="text-emerald-300/90 font-mono break-words">
+                                              期望：{cp.expected}
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
                                 </div>
                               ))}
                             </div>
@@ -1513,6 +1776,7 @@ export function TestHubView({
               key={rerunParentRun.id}
               open={true}
               parentRun={rerunParentRun}
+              suites={suites}
               onClose={() => setRerunParentRun(null)}
               onCreated={async (created) => {
                 setRerunParentRun(null);
