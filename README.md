@@ -4,17 +4,19 @@
 
 ## 核心能力
 
-- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势（含 `active_runs` / `stale_runs` 轻量任务预览字段、`pending_submissions_count`，以及 Test Hub 活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs` 与未关联缺陷单的失败项 `unlinked_failed_executions`）及 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
+- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势（含 `active_runs` / `stale_runs` 轻量任务预览字段、`pending_submissions_count`，以及 Test Hub 活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联缺陷单的失败项 `unlinked_failed_executions` 与等待人工介入的 `waiting_human_executions`）及 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
 - **问题收件箱（Submission）与 AI 分拣审核闭环**：多用户成员可在 Web 端提交问题与截图/日志附件（单文件上限 10MB、文本附件自动敏感扫描），经 7 态审核状态机（`pending_review` / `in_review` / `approved` / `rejected` / `already_resolved` / `duplicate` / `withdrawn`）流转；具备项目 `project_ids` 权限的 AI 分拣 Agent 可通过 MCP / REST / CLI 拉取待审队列、查重拆解、调用 `create_task(source_submission_id)` 建正式单并透传原始提交人，再回写审核结论。
 - **原子领单与租约回收**：`claim_task` 使用 SQLite `BEGIN IMMEDIATE` 原子抢占锁 + 并发上限控制 + `lease_expires_at` 租约 TTL；超时任务进入 `stale_runs` 并支持安全回收。
 - **强制结构化实测报告**：Worker 提交报告须通过 Zod 强校验（需求逐条对照矩阵、强制声明与需求的实现差异或 `no_diff_confirmed`、编译命令与退出码、L1/L2/L3 分层实测、`diff_summary` 与 `conversation_id`），并自动进行敏感信息扫描（发现泄漏返回 `422`）。
 - **三轴防造假审计与完全自动放行**：Orchestrator 提交合理性 / 遗漏 / 真实性（`transcript.jsonl` + 证据）审计结论。审计 `pass` 时任务**自动流转至 `done` 并标为 `human_verification = "pending"`**，进入控制台「待真机试测」队列。
 - **真机反馈闭环**：在 Web 控制台一键执行「真机实测通过」、「有问题：回炉重做」或「有问题：提关联 Bug」。
-- **Test Hub 正式版流水线测试编排与多轮自动修复闭环**：
-  - **流水线模板与幂等 JSON 导入导出**：按项目编排 `Suite → Stage（serial / parallel）→ Case`（支持 `depends_on` DAG、`required_capabilities`、独立租约时长与 `passed/warning/failed` 判定标准），支持 `agent-pm.test-suites/v1` JSON 批量导入（可选 `prune`）与导出；发起 `Test Run` 时冻结快照并分配全局测试任务号 `TR-<KEY_PREFIX>-<SEQ>`。
+- **Test Hub Spec-Driven 正式版流水线测试编排、Base+Variant 派生与人工协同闭环**：
+  - **原子检查点（`checkpoints[]`）与 Base+Variant 派生引擎**：按项目编排 `Suite（variants[] 多层 extends 继承、params 参数与 override/disable/add 差量覆写）→ Stage（serial / parallel、smoke）→ Case（depends_on DAG、required_capabilities、smoke、checkpoints[]）`，支持 `{{params.*}}` 模板渲染、零 `eval` 安全 `when` 条件表达式、`execution_mode`（`automated | manual_signoff`）与 `agent-pm.test-suites/v1` 幂等 JSON 导入导出（100% 向后兼容传统 0-checkpoint 用例）。支持只读预览 `preview_derived_suite` 及发起 `Test Run` 时指定 `variant_key` / `spec_ref` / `scope`（`full` 全量 vs `delta_plus_smoke` 差量+冒烟精准裁剪）并冻结 100% 确定值检查点快照，分配全局测试任务号 `TR-<KEY_PREFIX>-<SEQ>`。
+  - **422 防漏测 / 防敷衍 / 防假通过硬门禁**：上报 `report_test_result.checkpoint_results[]` 时服务端强制校验必填自动化检查点覆盖率（`CHECKPOINT_COVERAGE_INCOMPLETE`）、键合法性（`CHECKPOINT_INVALID_KEY`）、实测值具体度防敷衍（`CHECKPOINT_OBSERVED_INSUFFICIENT`）、必需证据绑定（`CHECKPOINT_EVIDENCE_REQUIRED`）与顶层结论一致性（`CHECKPOINT_VERDICT_MISMATCH`）；`manual_signoff` 支持自动合并且不死锁自动化流程。
+  - **人工配合挂起（`waiting_for_human`）与租约倒计时暂停协议**：遇真机扫码/支付等人工步骤，Worker 调用 `pause_test_execution_for_human` 挂起并冻结租约（`lease_expires_at = null`、保存 `remaining_lease_seconds`），`recover_stale_test_execution` 严格跳过（直接回收返回 `409 EXECUTION_WAITING_FOR_HUMAN`）；主控通过 `waiting_human_executions[]` 第一时间呼叫老板处理，完成后由 `admin`/`orchestrator` 调用 `resume_test_execution_from_human` 恢复执行（`lease_expires_at = now + max(remaining_lease_seconds, 600)s`）并可附带 `manual_checkpoint_results[]`。
   - **4 条核心测试策略**：① 串行阶段（`serial`）失败**立即阻断**（`block_immediately`）并锁死后续节点；② 并行阶段（`parallel`）默认**跑完当前阶段全部无依赖冲突用例后再阻断**（`finish_stage_then_block`，可选 `fail_fast`），一次性暴露同阶段全部问题且支持多 VM / 多 Agent 并发防冲突领单；③ `warning` **永不阻断流水线**，全绿含告警收敛为 `passed_with_warnings`（满足 `release_qualified = true`）并聚合 `warnings_summary` 供发版前高亮复核；④ 多轮重测默认**全量回归**（`full`），支持从失败阶段续跑（`from_failed`，只读继承上游已通过阶段快照）。
-  - **双向缺陷关联与多轮版本谱系（Lineage）**：主控巡检 `unlinked_failed_executions` 调用 `create_task(source_test_execution_id)` 自动建修复单（内置 `409 DUPLICATE_TEST_FIX_TASK` 防重）或 `link_test_execution_task` 合并同根因失败，修复重出包后调用 `rerun_test_run` 推进 Round N+1，直至 `get_test_run_lineage` 确认 `release_qualified === true`。
-- **内置 MCP Streamable HTTP（`/mcp`，32 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` 直接上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 流式分页读取大日志。
+  - **双向缺陷关联与多轮版本谱系（Lineage）**：主控巡检 `unlinked_failed_executions` 消费逐条 `failed_checkpoints[]` 调用 `create_task(source_test_execution_id)` 自动建精准修复单（内置 `409 DUPLICATE_TEST_FIX_TASK` 防重）或 `link_test_execution_task` 合并同根因失败，修复重出包后调用 `rerun_test_run`（自动继承或覆写 `variant_key` / `spec_ref` / `scope`）推进 Round N+1，直至 `get_test_run_lineage` 确认 `release_qualified === true`。
+- **内置 MCP Streamable HTTP（`/mcp`，35 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
 
 ## 环境要求
 
@@ -78,14 +80,14 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 }
 ```
 
-> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **32 个 MCP 工具**（13 个项目管理/研发调度审计与 Run 证据上传工具［含 `upload_run_artifact`］ + 3 个问题收件箱分拣工具 + 16 个 Test Hub 流水线编排、跑测领单与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、AI 跑测 Worker 协同协议及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **35 个 MCP 工具**（13 个项目管理/研发调度审计与 Run 证据上传工具［含 `upload_run_artifact`］ + 3 个问题收件箱分拣工具 + 19 个 Test Hub 流水线编排、Base+Variant 派生预览、跑测领单、人工挂起/恢复与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、Checkpoints & 422 防漏测门禁、人工挂起倒计时暂停协议、AI 跑测 Worker 打卡规范及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
 
 ## 内置 Skills 与 30 秒长期循环
 
 仓库 `skills/` 目录提供三套可直接跨机复用的 Skill：
 - `agent-pm`：`agent-pm` 控制面完整协同协议（双角色 MCP/REST 连接解析、渐进式上下文、问题收件箱 AI 分拣流程、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范、Test Hub AI 跑测 Worker 协议与自动修复循环）。
 - `agent-pm-loop`：基于 `schedule(DurationSeconds=30, TimerCondition="any")` 自续期定时器的 30 秒长期自治巡检与调度循环（子 Agent 完工零延迟唤醒、Test Hub 阻断失败建单与多轮重测推进、落盘 `scratch/loop-state.json` 抗 `/compact`、静默心跳保洁）。
-- `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 外部提单、分拣与发版测试管理 Agent** 的轻量技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持建单并透传 `source_submission_id` / `source_test_*`、查态势、问题收件箱查询/审核回写、Test Hub 用例套件导入导出/发起测试/查状态报告/多轮重测/双向关联缺陷单/查版本谱系，以及转达真机反馈；不执行业务代码、不抢研发 Run、不审计）。
+- `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 外部提单、分拣与发版测试管理 Agent** 的轻量技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持建单并透传 `source_submission_id` / `source_test_*`、查态势［含 `waiting_human_executions`］、问题收件箱查询/审核回写、Test Hub 用例套件导入导出/Base+Variant 派生预览 `test-suite-preview`/按 `--variant`/`--scope`/`--spec-ref` 发起与重测/查状态与检查点统计/人工挂起与恢复 `test-execution-pause` & `test-execution-resume`/双向关联缺陷单/查版本谱系，以及转达真机反馈；不执行业务代码、不抢研发 Run、不审计）。
 
 在另一台机器（Mac / Windows）安装到全局技能目录：
 
@@ -145,7 +147,7 @@ server {
 
 ```text
 packages/
-  shared/   # Zod Schema（含 Test Hub 契约）、状态机、敏感信息扫描与共享类型
-  server/   # Hono REST API、node:sqlite WAL、Test Hub 调度引擎、MCP Streamable HTTP（32 工具）、静态托管
-  web/      # React 19 + Vite + Tailwind v4 控制台（任务驾驶舱、问题收件箱、Test Hub 编排与发版大盘）
+  shared/   # Zod Schema（含 Test Hub Checkpoints/Variants/Human-Wait 契约）、状态机、敏感信息扫描与共享类型
+  server/   # Hono REST API、node:sqlite WAL、Test Hub Derive/抗漏测/调度引擎、MCP Streamable HTTP（35 工具）、静态托管
+  web/      # React 19 + Vite + Tailwind v4 控制台（任务驾驶舱、问题收件箱、Test Hub 派生预览与逐条检查点核验大盘）
 ```

@@ -1,20 +1,20 @@
 # `agent-pm` MCP 工具、REST API 与 Test Hub 协同协议参考
 
-> 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts`、`packages/server/src/service.ts`、`packages/server/src/test-hub.ts`、`packages/shared/src/schemas.ts`、`packages/shared/src/artifacts.ts`、`packages/shared/src/test-hub.ts` 与 `packages/shared/src/state-machine.ts`。
+> 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts`、`packages/server/src/service.ts`、`packages/server/src/test-hub.ts`、`packages/server/src/test-hub-engine.ts`、`packages/shared/src/schemas.ts`、`packages/shared/src/artifacts.ts`、`packages/shared/src/test-hub.ts` 与 `packages/shared/src/state-machine.ts`。
 
 ---
 
-## 1. 32 个 MCP 工具全量速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
+## 1. 35 个 MCP 工具全量速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
 
 > 服务端 `/mcp` 为**无状态仅 POST 端点**（`GET` / `DELETE` 返回 `405 Method Not Allowed` 与 `Allow: POST`），请求头需携带 `Accept: application/json, text/event-stream`、`Content-Type: application/json` 与 `Authorization: Bearer <TOKEN>`（仅接受 API Bearer Token；Web Session Cookie 访问 `/mcp` 返回 `401`）。
-> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 **32 个工具 Schema**，由各自的 Bearer Token 在服务端强制执行角色 RBAC（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）校验；调用 `call_mcp_tool` 时务必选对 `ServerName`。
+> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 **35 个工具 Schema**，由各自的 Bearer Token 在服务端强制执行角色 RBAC（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）校验；调用 `call_mcp_tool` 时务必选对 `ServerName`。
 
 ### 1.1 项目管理、研发调度审计与问题收件箱工具（#1 ~ #16）
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `list_projects` | `agent-pm-orchestrator`（或 `worker` 只读） | `admin` / `orchestrator` / `worker` | `{}` | 返回 `{ projects: ProjectDTO[] }`（仅限当前 Token `project_ids` 允许访问的项目） |
-| 2 | `get_project_snapshot` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `project_id`, `capabilities?`, `host?` | 返回 `ProjectSnapshot`：容量、`active_runs`/`stale_runs`、各队列、`counts`、`pending_submissions_count`、`context_index`，以及 Test Hub `active_test_runs`、`blocked_test_runs`、`unlinked_failed_executions` |
+| 2 | `get_project_snapshot` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `project_id`, `capabilities?`, `host?` | 返回 `ProjectSnapshot`：容量、`active_runs`/`stale_runs`、各队列、`counts`、`pending_submissions_count`、`context_index`，以及 Test Hub `active_test_runs`、`blocked_test_runs`、`unlinked_failed_executions`、`waiting_human_executions` |
 | 3 | `get_project_context` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / `worker` | `project_id`, `slugs?`, `tags?`, `category?` | 返回 `{ blocks: ContextBlockDTO[] }`，按需读取完整 Markdown 上下文块 |
 | 4 | `upsert_project_context` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `slug`, `title`, `category?`, `summary`, `content`, `tags?` | 返回 `ContextBlockDTO`；新增或幂等更新上下文块（敏感扫描 `422`） |
 | 5 | `create_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `title`, `description?`, `type?`, `priority?` (`0..3`), `status?` (`draft\|ready\|blocked`), `auto_dispatch?`, `acceptance_criteria?`, `required_capabilities?`, `target_repos?`, `blocked_by?`, `related_to?`, `max_retries?`, `source_submission_id?`, `reporter_name?`, `source_test_run_id?`, `source_test_execution_id?`, `source_test_case_key?`, `allow_duplicate_test_ticket?` | 返回 `TaskDTO`；原子分配 Key（如 `SV-1`），支持收件箱提交人透传及 Test Hub 失败用例双向绑定与 `409 DUPLICATE_TEST_FIX_TASK` 防重 |
@@ -30,26 +30,29 @@
 | 15 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id` | 返回单条 `SubmissionDTO`（含完整描述、附件元信息与 `download_url`） |
 | 16 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?` | 返回更新后的 `SubmissionDTO`（遵循 7 态审核状态机与敏感扫描 `422`） |
 
-### 1.2 Test Hub 流水线编排、跑测领单与多轮修复谱系工具（#17 ~ #32）
+### 1.2 Test Hub 流水线编排、Base+Variant 派生、人工挂起/恢复与多轮修复谱系工具（#17 ~ #35）
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 17 | `list_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id` | 返回 `{ suites: TestSuiteDTO[] }`（含 `stage_count`、`case_count`） |
-| 18 | `get_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回完整 `TestSuiteDTO`（含按 `stage_order` 排序的 `stages[]` 与按 `case_order` 排序的 `cases[]`） |
-| 19 | `import_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suites`（`1..50` 个套件树）, `prune?`（默认 `false`） | 返回 `{ project_id, prune, suites: [{ suite_id, suite_key, created, stages: {created,updated,pruned}, cases: {created,updated,pruned} }] }`；按 `suite_key/stage_key/case_key` 幂等 Upsert，校验 `failure_policy`、`depends_on` DAG 与敏感扫描（`400`/`422`） |
-| 20 | `export_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`） | 返回 `{ format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`，可直接回传 `import_test_suites` |
+| 17 | `list_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id` | 返回 `{ suites: TestSuiteDTO[] }`（含 `variants[]`、`stage_count`、`case_count`） |
+| 18 | `get_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回完整 `TestSuiteDTO`（含 `variants[]`、按 `stage_order` 排序的 `stages[]`［含 `smoke`］与按 `case_order` 排序的 `cases[]`［含 `smoke`、`checkpoints[]`］） |
+| 19 | `import_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suites`（`1..50` 个套件树，含 `variants[]`、`stages[].smoke`、`cases[].smoke` 与 `cases[].checkpoints[]`）, `prune?`（默认 `false`） | 返回 `{ project_id, prune, suites: [{ suite_id, suite_key, created, stages: {created,updated,pruned}, cases: {created,updated,pruned} }] }`；按 `suite_key/stage_key/case_key` 幂等 Upsert，校验 `failure_policy`、`depends_on` DAG、`variants[]` 继承环/父节点存在性、`when` 表达式与敏感扫描（`400`/`422`） |
+| 20 | `export_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`） | 返回 `{ format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`（完整保留 `variants[]`、`smoke` 与 `checkpoints[]`），可直接回传 `import_test_suites` |
 | 21 | `delete_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回 `{ deleted: true, id }`；删除模板不影响既有 Test Run 已冻结的快照 |
-| 22 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `note?` | 返回 `TestRunStatusResponse`；冻结当前启用阶段与用例快照，原子分配唯一 `test_task_id`（`TR-<KEY_PREFIX>-<SEQ>`）；禁用套件返 `409 TEST_SUITE_DISABLED`，无启用用例返 `422 TEST_SUITE_EMPTY` |
-| 23 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，每条附带 `counts` 执行统计） |
-| 24 | `get_test_run_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`（`TR-<PREFIX>-<SEQ>` 或 Run UUID，大小写不敏感） | 返回 `TestRunStatusResponse`：包含 `run`、`release_qualified`、`warnings_summary`、`progress`、`current_stage_key`、分组 `stages[].executions[]`、`warnings`、`failures`、`pending_block`、`blocked`、`stale_executions`、`artifacts` |
-| 25 | `claim_next_test_case` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`, `agent_name`, `host`, `capabilities?` (`string[]`), `lease_minutes?` (`1..240`) | 返回 `ClaimTestCaseResponse`：`status` 为 `assigned`（附带 `execution` 与 `artifact`）\| `wait_dependencies`（附带 `reason` 与 `waiting_on`）\| `pipeline_blocked`（附带 `blocked`）\| `run_completed` |
-| 26 | `heartbeat_test_execution` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `phase_note?`, `extend_minutes?` (`1..240`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, should_abort: boolean }`；非 `running` 状态返 `409 EXECUTION_NOT_RUNNING`；当 `run_status === "blocked"` 时 `should_abort: true` |
-| 27 | `report_test_result` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `result` (`passed\|warning\|failed`), `summary`, `error_detail?`, `metrics?`, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run: TestRunDTO, blocked: TestRunBlockedDetail \| null }`；自动推进阶段与整轮状态机，敏感信息返 `422`，非法 `artifact_ids` 返 `400 INVALID_ARTIFACT_IDS` |
-| 28 | `recover_stale_test_execution` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id?`, `test_task_id?`（二选一）, `action?` (`requeue\|fail`, 默认 `requeue`), `force?`（默认 `false`）, `reason` | 返回 `{ recovered: TestExecutionDTO[], run: TestRunDTO \| null }`；单条未过期且 `force=false` 时返 `409 LEASE_NOT_EXPIRED`；`attempt >= 3` 或 `action="fail"` 自动记为 `failed` |
+| 22 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?` | 返回 `TestRunStatusResponse`；执行 Base+Variant Derive（渲染 `{{params.*}}`、评估 `when`、按 `scope` 裁剪）并冻结 100% 确定值检查点快照，原子分配唯一 `test_task_id`（`TR-<KEY_PREFIX>-<SEQ>`）；变体不存在返 `404 VARIANT_NOT_FOUND`，未解析参数返 `422 UNRESOLVED_TEMPLATE_PARAM`，禁用套件返 `409 TEST_SUITE_DISABLED`，无适用用例返 `422 TEST_SUITE_EMPTY` |
+| 23 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，含 `variant_key`/`spec_ref`/`scope` 与 `counts`） |
+| 24 | `get_test_run_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`（`TR-<PREFIX>-<SEQ>` 或 Run UUID，大小写不敏感） | 返回 `TestRunStatusResponse`：包含 `run`（含 `variant_key`/`spec_ref`/`scope`）、`release_qualified`、`warnings_summary`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`、`waiting_human_executions[]`、`progress`、`current_stage_key`、分组 `stages[].executions[]`、`warnings`、`failures`、`pending_block`、`blocked`、`stale_executions`、`artifacts` |
+| 25 | `claim_next_test_case` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`, `agent_name`, `host`, `capabilities?` (`string[]`), `lease_minutes?` (`1..240`) | 返回 `ClaimTestCaseResponse`：`status` 为 `assigned`（附带 `execution`［`snapshot.checkpoints[]` 全部为已渲染确定值］与 `artifact`）\| `wait_dependencies`（含 `reason`: `waiting_for_human` / `serial_in_progress` / `depends_on_pending` / `capability_mismatch` / `parallel_stage_converging` / `stage_converging_to_block`）\| `pipeline_blocked` \| `run_completed` |
+| 26 | `heartbeat_test_execution` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `phase_note?`, `extend_minutes?` (`1..240`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, should_abort: boolean }`；非 `running` 状态（含 `waiting_for_human`）返 `409 EXECUTION_NOT_RUNNING`；当 `run_status === "blocked"` 时 `should_abort: true` |
+| 27 | `report_test_result` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `result` (`passed\|warning\|failed`), `summary`, `error_detail?`, `metrics?`, `artifact_ids?` (`string[]`), `checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run: TestRunDTO, blocked: TestRunBlockedDetail \| null }`；有适用冻结检查点时强制执行 422 防漏测/防敷衍/防假通过硬门禁（并自动合并 `manual_checkpoint_results[]`）；敏感信息返 `422 SECRET_LEAK_DETECTED`，非法 `artifact_ids` 返 `400 INVALID_ARTIFACT_IDS` |
+| 28 | `recover_stale_test_execution` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id?`, `test_task_id?`（二选一）, `action?` (`requeue\|fail`, 默认 `requeue`), `force?`（默认 `false`）, `reason` | 返回 `{ recovered: TestExecutionDTO[], run: TestRunDTO \| null }`；**严格跳过 `waiting_for_human` 执行项**（按 `execution_id` 定向调用返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**）；未过期且 `force=false` 返 `409 LEASE_NOT_EXPIRED`；`attempt >= 3` 或 `action="fail"` 自动记为 `failed` |
 | 29 | `upload_test_artifact` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `filename`, `mime_type?`, `kind?` (`screenshot\|storyboard\|video\|log\|report_json\|other`), `content_base64` | 返回 `{ artifact: TestArtifactDTO }`（含 `id`、`sha256`、`download_url`）；单文件上限 **25MB**（`413`），空文件 `400 EMPTY_ARTIFACT`，非法扩展名 `415 UNSUPPORTED_ARTIFACT_TYPE`，文本类自动敏感扫描（`422`） |
-| 30 | `link_test_execution_task` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id`, `task_key`, `note?` | 返回 `{ execution, task_key, linked_task_keys, already_linked }`；将已有修复 Ticket 双向绑定到 `failed` 执行项（支持多条并行同根因失败共享同一修复单；非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消单返 `409 TASK_CANCELED`） |
-| 31 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?` | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id` 与 `root_run_id`、`round = parent.round + 1`；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
+| 30 | `link_test_execution_task` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id`, `task_key`, `note?` | 返回 `{ execution, task_key, linked_task_keys, already_linked }`；将已有修复 Ticket 双向绑定到 `failed` 执行项（非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消单返 `409 TASK_CANCELED`） |
+| 31 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?` | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`（均可显式覆写）、`round = parent.round + 1`；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
 | 32 | `get_test_run_lineage` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `root_run_id?`（Run UUID 或任意轮次 `TR-KEY`）, `version?`, `suite_id?`（`root_run_id` 与 `version` 至少传一个） | 返回 `TestRunLineageResponse`：串联 R1 失败项、关联修复 Ticket 实时状态（`status`、`human_verification`）、R2..RN 重测结果、`warnings_summary` 与 `release_qualified` 门禁结论 |
+| 33 | `preview_derived_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（REST 含 `member`；`worker` `403`） | `suite_id`（套件 UUID）, `variant_key?`, `scope?` (`full\|delta_plus_smoke`) | 返回 `DerivedSuitePreviewDTO`（只读预览）：解析多层 `inheritance_chain`、合并 `effective_params`、计算 `changed_params`、渲染 `{{params.*}}`、评估 `when`、应用 `overrides` 并输出 `pruned_stage_keys`、`summary` 与每个检查点的 `applicable` / `derivation_source` / `matched_by` |
+| 34 | `pause_test_execution_for_human` | `agent-pm-worker`（或 `orchestrator`） | `admin` / `orchestrator` / **`worker`**（`member` `403`） | `execution_id`, `checkpoint_key?`, `instruction_for_human`（必填）, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus }`；将 `running` 执行项置为 **`waiting_for_human`**，记录 `paused_at` 与 `remaining_lease_seconds`，将 **`lease_expires_at` 冻结为 `null`**（僵死回收自动跳过）；非 `running` 返 `409 EXECUTION_NOT_RUNNING`，非法 `checkpoint_key` 返 `422 CHECKPOINT_INVALID_KEY` |
+| 35 | `resume_test_execution_from_human` | `agent-pm-orchestrator` | **`admin` / `orchestrator` ONLY**（`worker` 与 `member` 均 `403`） | `execution_id`, `human_response_note?`, `manual_checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, restored_lease_seconds: number }`；将 `waiting_for_human` 恢复为 `running`（`human_resumed: true`），租约按 `now + max(remaining_lease_seconds, 600)s` 恢复；可选校验并持久化 `manual_checkpoint_results[]` 供最终上报自动合并；非挂起态返 `409 EXECUTION_NOT_WAITING_FOR_HUMAN` |
 
 ### 1.3 `get_project_snapshot` 扩展字段详解
 
@@ -57,9 +60,11 @@
 
 - **`pending_submissions_count`（`number`）**：处于 `pending_review` 状态的问题收件箱条目数。
 - **`active_runs` / `stale_runs` 轻量任务预览字段**：`task_title`、`task_type`、`task_priority`、`task_summary`、`task_reporter_name`。
-- **`active_test_runs`（`ActiveTestRunSnapshotDTO[]`）**：当前项目所有处于 `queued` 或 `running` 状态的 Test Run，每项含 `test_run_id`、`test_task_id`、`root_run_id`、`suite_id`、`suite_key`、`suite_name`、`status`、`round`、`rerun_mode`、`version`、`build_number`、`channel`、`current_stage`、`current_stage_name`、`progress`（`total`/`finished`/`percent`/`counts`）、`stale_executions_count`、`pending_block`（是否处于并行 `finish_stage_then_block` 收敛阻断中）。
-- **`blocked_test_runs`（`BlockedTestRunSnapshotDTO[]`）**：当前处于 `blocked` **且尚未发起任何子轮次重测**（`child_test_task_ids` 为空）的阻断测试单，含 `test_task_id`、`round`、`version`、`blocked_stage_key`、`mode`、`failure_policy`、`blocked_reason`、`failed_count`、`unlinked_failed_count`、`failed_case_keys`、`linked_task_keys`、`blocked_at`。（注：一旦发起 Round N+1 重测，父轮次自动从 `blocked_test_runs` 退场，避免主控重复触发重测。）
-- **`unlinked_failed_executions`（`UnlinkedFailedExecutionSnapshotDTO[]`）**：所属 `root_run_id` 版本谱系**尚未达成 `release_qualified`** 且**尚未绑定任何修复 Ticket**（`linked_task_keys` 为空）的全部 `failed` 执行项，含 `execution_id`、`test_run_id`、`test_task_id`、`root_run_id`、`round`、`suite_key`、`stage_key`、`case_key`、`case_title`、`summary`、`error_detail`、`artifact_ids`、`artifact_urls`、`version`、`build_number`、`channel`、`commits`、`finished_at`。
+- **`active_test_runs`（`ActiveTestRunSnapshotDTO[]`）**：当前项目所有处于 `queued` 或 `running` 状态的 Test Run，每项含 `test_run_id`、`test_task_id`、`root_run_id`、`suite_id`、`suite_key`、`suite_name`、**`variant_key`、`spec_ref`、`scope`**、`status`、`round`、`rerun_mode`、`version`、`build_number`、`channel`、`current_stage`、`current_stage_name`、`progress`（`total`/`finished`/`percent`/`counts`）、**`checkpoint_stats`**、**`waiting_human_count`**、`stale_executions_count`、`pending_block`。
+- **`blocked_test_runs`（`BlockedTestRunSnapshotDTO[]`）**：当前处于 `blocked` **且尚未发起任何子轮次重测**（`child_test_task_ids` 为空）的阻断测试单，含 `test_task_id`、`round`、`version`、**`variant_key`、`spec_ref`、`scope`**、`blocked_stage_key`、`mode`、`failure_policy`、`blocked_reason`、`failed_count`、`unlinked_failed_count`、`failed_case_keys`、`linked_task_keys`、**`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`**、`blocked_at`。
+- **`unlinked_failed_executions`（`UnlinkedFailedExecutionSnapshotDTO[]`）**：所属 `root_run_id` 版本谱系**尚未达成 `release_qualified`** 且**尚未绑定任何修复 Ticket**（`linked_task_keys` 为空）的全部 `failed` 执行项，含 `execution_id`、`test_run_id`、`test_task_id`、`root_run_id`、`round`、`suite_key`、**`variant_key`、`spec_ref`、`scope`**、`stage_key`、`case_key`、`case_title`、`summary`、`error_detail`、`artifact_ids`、`artifact_urls`、**`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`**、`version`、`build_number`、`channel`、`commits`、`finished_at`。
+- **`waiting_human_executions`（`WaitingHumanExecutionDTO[]`）**：当前项目所有处于 **`waiting_for_human`** 挂起态、等待人类真机配合的执行项列表（同时也在 `get_test_run_status` 中按轮次返回），每项含：
+  `test_task_id`、`test_run_id`、`execution_id`、`case_key`、`case_title`、`stage_key`、`stage_name`、`checkpoint_key`、`instruction_for_human`、`artifact_ids`、`artifact_urls`、`paused_at`、`remaining_lease_seconds`、`variant_key`、`spec_ref`。
 
 ### 1.4 `create_task` 溯源与双向缺陷关联参数
 
@@ -103,47 +108,52 @@
 | 单条详情 / 审核回写 | `GET /api/submissions/:id`、`POST /api/submissions/:id/review` | 详情限 `admin`/`orchestrator`/`member`；审核仅限 `admin`/`orchestrator` | `rejected` 时 `review_note` 必填非空（`400`）；重复置 `in_review` 返 `409 SUBMISSION_ALREADY_IN_REVIEW`。 |
 | 上传 / 删除 / 下载问题附件 | `POST /api/submissions/:id/attachments`、`DELETE /api/submissions/:id/attachments/:attachmentId`、`GET /api/submission-attachments/:id` | 上传/删除限原提交人或 `admin`（`pending_review`）；下载限 `admin`/`orchestrator`/`member` | 单文件上限 **10MB**（`413`）；仅限图片与文本日志（`415`）；文本敏感扫描（`422`）。 |
 
-### 2.3 Test Hub 流水线模板、跑测调度、缺陷关联与版本谱系接口（30 个端点）
+### 2.3 Test Hub 流水线模板、Base+Variant 派生、跑测调度、人工挂起与版本谱系接口（36 个端点）
 
-#### A. 流水线模板管理与 JSON 批量导入导出（14 个端点）
+#### A. 流水线模板管理、Base+Variant 派生预览与 JSON 批量导入导出（16 个端点）
 
 | 能力 | 方法与路径 | 允许角色 | 请求参数 / Body 与返回值 |
 | :--- | :--- | :--- | :--- |
-| 列出项目测试套件 | `GET /api/projects/:id/test-suites` | `admin` / `orchestrator` / `member`（`worker` `403`） | 返回 `200 { suites: TestSuiteDTO[] }`（按 `suite_key ASC` 排序，含 `stage_count`、`case_count`）。 |
-| 新建测试套件 | `POST /api/projects/:id/test-suites` | `admin` / `orchestrator` | Body：`{ suite_key, name, description?, default_rerun_mode?: "full"\|"from_failed", enabled?: boolean }`。返回 `201 TestSuiteDTO`；重名返 `409 TEST_SUITE_EXISTS`。 |
-| JSON 幂等批量导入 | `POST /api/projects/:id/test-suites/import` | `admin` / `orchestrator` | Body：`{ suites: ImportTestSuiteInput[], prune?: boolean }`。按 `suite_key` / `stage_key` / `case_key` 幂等 Upsert；`prune=true` 时清理该套件下未出现在本次 JSON 中的旧阶段与旧用例；校验重复 Key（`400 DUPLICATE_KEY`）、失败策略（`400 INVALID_FAILURE_POLICY`）、依赖 DAG（`400 INVALID_DEPENDENCY`）及敏感信息（`422`）。 |
+| 列出项目测试套件 | `GET /api/projects/:id/test-suites` | `admin` / `orchestrator` / `member`（`worker` `403`） | 返回 `200 { suites: TestSuiteDTO[] }`（按 `suite_key ASC` 排序，含 `variants[]`、`stage_count`、`case_count`）。 |
+| 新建测试套件 | `POST /api/projects/:id/test-suites` | `admin` / `orchestrator` | Body：`{ suite_key, name, description?, default_rerun_mode?: "full"\|"from_failed", enabled?: boolean, variants?: TestVariant[] }`。返回 `201 TestSuiteDTO`；重名返 `409 TEST_SUITE_EXISTS`，变体继承环/父节点缺失返 `422`。 |
+| JSON 幂等批量导入 | `POST /api/projects/:id/test-suites/import` | `admin` / `orchestrator` | Body：`{ suites: ImportTestSuiteInput[], prune?: boolean }`（支持 `variants[]`、`stages[].smoke`、`cases[].smoke`、`cases[].checkpoints[]`）。按 `suite_key` / `stage_key` / `case_key` 幂等 Upsert；`prune=true` 时清理该套件下未出现在本次 JSON 中的旧阶段与旧用例；校验重复 Key（`400 DUPLICATE_KEY`）、失败策略（`400 INVALID_FAILURE_POLICY`）、依赖 DAG（`400 INVALID_DEPENDENCY`）、变体/检查点合法性（`422`）及敏感信息（`422`）。 |
 | 导出项目套件 JSON | `GET /api/projects/:id/test-suites/export?suite_id=...` | `admin` / `orchestrator` / `member` | 可选 `suite_id` 支持套件 UUID 或 `suite_key`。返回 `200 { format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`。 |
-| 获取单个套件详情 | `GET /api/test-suites/:suiteId` | `admin` / `orchestrator` / `member` | `:suiteId` 为套件 UUID。返回 `200 TestSuiteDTO`（含完整 `stages[].cases[]`）。 |
+| 获取单个套件详情 | `GET /api/test-suites/:suiteId` | `admin` / `orchestrator` / `member` | `:suiteId` 为套件 UUID。返回 `200 TestSuiteDTO`（含 `variants[]` 与完整 `stages[].cases[]`）。 |
 | 按套件 ID 导出 JSON | `GET /api/test-suites/:suiteId/export` | `admin` / `orchestrator` / `member` | `:suiteId` 为套件 UUID。返回 `agent-pm.test-suites/v1` 导出结构。 |
-| 更新 / 删除测试套件 | `PATCH /api/test-suites/:suiteId`、`DELETE /api/test-suites/:suiteId` | `admin` / `orchestrator` | `PATCH` 可改 `name`、`description`、`default_rerun_mode`、`enabled`；`DELETE` 返回 `{ deleted: true, id }`（既有 Test Run 保留冻结快照不受影响）。 |
-| 新建测试阶段 | `POST /api/test-suites/:suiteId/stages` | `admin` / `orchestrator` | Body：`{ stage_key, name, stage_order?, mode: "serial"\|"parallel", failure_policy?, enabled? }`。`serial` 仅支持 `block_immediately`（默认）；`parallel` 支持 `finish_stage_then_block`（默认）或 `fail_fast`；非法组合返 `400 INVALID_FAILURE_POLICY`，重名返 `409 TEST_STAGE_EXISTS`。返回 `201 TestStageDTO`。 |
-| 更新 / 删除测试阶段 | `PATCH /api/test-stages/:stageId`、`DELETE /api/test-stages/:stageId` | `admin` / `orchestrator` | 修改 `mode` 未显式指定 `failure_policy` 时自动重置为新模式的默认策略，并重验套件依赖 DAG。 |
-| 新建测试用例 | `POST /api/test-stages/:stageId/cases` | `admin` / `orchestrator` | Body：`{ case_key, title, feature_tags?, priority? (0..3), enabled?, case_order?, depends_on?, required_capabilities?, instructions?, expected_criteria?: { passed?, warning?, failed? }, lease_minutes? (1..240\|null) }`。校验依赖不可指向后置阶段、串行不可指向同阶段后置用例、并行同阶段无环（否则返 `400 INVALID_DEPENDENCY`），重名返 `409 TEST_CASE_EXISTS`。返回 `201 TestCaseDTO`。 |
-| 更新 / 删除测试用例 | `PATCH /api/test-cases/:caseId`、`DELETE /api/test-cases/:caseId` | `admin` / `orchestrator` | 更新后自动校验依赖图合法性；删除返回 `{ deleted: true, id }`。 |
+| Base+Variant 只读派生预览（双方法） | `GET /api/test-suites/:suiteId/preview-derived?variant_key=...&scope=...`、`POST /api/test-suites/:suiteId/preview-derived` | `admin` / `orchestrator` / `member`（`worker` `403`） | Query（`GET`）或 JSON Body（`POST`）：`{ variant_key?, scope?: "full"\|"delta_plus_smoke" }`。返回 `200 DerivedSuitePreviewDTO`（`inheritance_chain`、`effective_params`、`changed_params`、`pruned_stage_keys`、`summary`、`stages[]`）；变体不存在返 `404 VARIANT_NOT_FOUND`，未解析参数返 `422 UNRESOLVED_TEMPLATE_PARAM`。 |
+| 更新 / 删除测试套件 | `PATCH /api/test-suites/:suiteId`、`DELETE /api/test-suites/:suiteId` | `admin` / `orchestrator` | `PATCH` 可改 `name`、`description`、`default_rerun_mode`、`enabled`、`variants`；`DELETE` 返回 `{ deleted: true, id }`（既有 Test Run 保留冻结快照不受影响）。 |
+| 新建测试阶段 | `POST /api/test-suites/:suiteId/stages` | `admin` / `orchestrator` | Body：`{ stage_key, name, stage_order?, mode: "serial"\|"parallel", failure_policy?, enabled?, smoke?: boolean }`。`serial` 仅支持 `block_immediately`（默认）；`parallel` 支持 `finish_stage_then_block`（默认）或 `fail_fast`；非法组合返 `400 INVALID_FAILURE_POLICY`，重名返 `409 TEST_STAGE_EXISTS`。返回 `201 TestStageDTO`。 |
+| 更新 / 删除测试阶段 | `PATCH /api/test-stages/:stageId`、`DELETE /api/test-stages/:stageId` | `admin` / `orchestrator` | 可更新 `smoke` 等字段；修改 `mode` 未显式指定 `failure_policy` 时自动重置为新模式的默认策略，并重验套件依赖 DAG。 |
+| 新建测试用例 | `POST /api/test-stages/:stageId/cases` | `admin` / `orchestrator` | Body：`{ case_key, title, feature_tags?, priority? (0..3), enabled?, smoke?: boolean, case_order?, depends_on?, required_capabilities?, instructions?, expected_criteria?: { passed?, warning?, failed? }, checkpoints?: TestCheckpoint[], lease_minutes? (1..240\|null) }`。校验依赖 DAG（`400 INVALID_DEPENDENCY`）、检查点键唯一性与 `when` 语法（`422`），重名返 `409 TEST_CASE_EXISTS`。返回 `201 TestCaseDTO`。 |
+| 更新 / 删除测试用例 | `PATCH /api/test-cases/:caseId`、`DELETE /api/test-cases/:caseId` | `admin` / `orchestrator` | 更新后自动校验依赖图、检查点唯一性与 `when` 合法性；删除返回 `{ deleted: true, id }`。 |
 
 #### B. Test Run 创建、状态查询、领单调度、多轮重测与版本谱系（10 个端点）
 
 | 能力 | 方法与路径 | 允许角色 | 请求参数 / Body 与返回值 |
 | :--- | :--- | :--- | :--- |
-| 列出项目 Test Run | `GET /api/projects/:id/test-runs?suite_id=...&status=...&limit=...` | `admin` / `orchestrator` / `member`（`worker` `403`） | `suite_id` 支持 UUID 或 `suite_key`；`status` 为 5 态之一；`limit` `1..200`（默认 `50`）。返回 `200 { runs: TestRunDTO[] }`（含 `counts`）。 |
-| 创建 Test Run（冻结快照） | `POST /api/projects/:id/test-runs` | `admin` / `orchestrator` | Body：`{ suite_id (UUID 或 suite_key), artifact: { version, build_number?, channel?, installer_url?, sha256?, commits? }, round?, parent_run_id?, rerun_mode?, note? }`。冻结启用阶段与用例，分配 `TR-<KEY_PREFIX>-<SEQ>`，返回 `201 TestRunStatusResponse`。 |
-| 查询单轮实时状态（双路由别名） | `GET /api/test-runs/:testTaskId`、`GET /api/test-runs/:testTaskId/status` | `admin` / `orchestrator` / `member` / **`worker`** | `:testTaskId` 支持 `TR-<PREFIX>-<SEQ>`（大小写不敏感）或 Run UUID。返回 `200 TestRunStatusResponse`。 |
+| 列出项目 Test Run | `GET /api/projects/:id/test-runs?suite_id=...&status=...&limit=...` | `admin` / `orchestrator` / `member`（`worker` `403`） | `suite_id` 支持 UUID 或 `suite_key`；`status` 为 5 态之一；`limit` `1..200`（默认 `50`）。返回 `200 { runs: TestRunDTO[] }`（含 `variant_key`/`spec_ref`/`scope` 与 `counts`）。 |
+| 创建 Test Run（派生并冻结快照） | `POST /api/projects/:id/test-runs` | `admin` / `orchestrator` | Body：`{ suite_id (UUID 或 suite_key), artifact: { version, build_number?, channel?, installer_url?, sha256?, commits? }, round?, parent_run_id?, rerun_mode?, variant_key?, spec_ref?, scope?: "full"\|"delta_plus_smoke", note? }`。执行 Base+Variant Derive 并冻结确定值检查点快照，分配 `TR-<KEY_PREFIX>-<SEQ>`，返回 `201 TestRunStatusResponse`。 |
+| 查询单轮实时状态（双路由别名） | `GET /api/test-runs/:testTaskId`、`GET /api/test-runs/:testTaskId/status` | `admin` / `orchestrator` / `member` / **`worker`** | `:testTaskId` 支持 `TR-<PREFIX>-<SEQ>`（大小写不敏感）或 Run UUID。返回 `200 TestRunStatusResponse`（含 `checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`、`waiting_human_executions[]`）。 |
 | 原子领取下一条可执行用例 | `POST /api/test-runs/:testTaskId/claim` | `admin` / `orchestrator` / **`worker`**（`member` `403`） | Body：`{ agent_name, host, capabilities?: string[], lease_minutes?: 1..240 }`。返回 `200 ClaimTestCaseResponse`（`status`: `assigned` \| `wait_dependencies` \| `pipeline_blocked` \| `run_completed`）。 |
-| 批量回收本轮过期租约 | `POST /api/test-runs/:testTaskId/recover-stale` | `admin` / `orchestrator` | Body：`{ action?: "requeue"\|"fail", force?: boolean, reason }`。返回 `200 { recovered: TestExecutionDTO[], run: TestRunDTO \| null }`。 |
-| 发起 Round N+1 重测（按父 Run 路由） | `POST /api/test-runs/:testTaskId/rerun` | `admin` / `orchestrator` | Body（可选）：`{ rerun_mode?: "full"\|"from_failed", round?, note?, artifact?, version?, build_number?, channel?, installer_url?, sha256?, commits? }`。自动继承 `suite_id` 与 `root_run_id`、`round = parent.round + 1`，返回 `201 TestRunStatusResponse`。 |
+| 批量回收本轮过期租约 | `POST /api/test-runs/:testTaskId/recover-stale` | `admin` / `orchestrator` | Body：`{ action?: "requeue"\|"fail", force?: boolean, reason }`。严格跳过 `waiting_for_human`，返回 `200 { recovered: TestExecutionDTO[], run: TestRunDTO \| null }`。 |
+| 发起 Round N+1 重测（按父 Run 路由） | `POST /api/test-runs/:testTaskId/rerun` | `admin` / `orchestrator` | Body（可选）：`{ rerun_mode?: "full"\|"from_failed", round?, variant_key?, spec_ref?, scope?: "full"\|"delta_plus_smoke", note?, artifact?, version?, build_number?, channel?, installer_url?, sha256?, commits? }`。自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`、`round = parent.round + 1`，返回 `201 TestRunStatusResponse`。 |
 | 发起 Round N+1 重测（按项目路由） | `POST /api/projects/:id/test-runs/rerun` | `admin` / `orchestrator` | Body 同上且必填 `parent_run_id`（支持 UUID 或 `TR-KEY`；跨项目返 `403 PROJECT_SCOPE_DENIED`）。返回 `201 TestRunStatusResponse`。 |
 | 查询版本 / 根轮次测试谱系 | `GET /api/projects/:id/test-runs/lineage?root_run_id=...&version=...&suite_id=...` | `admin` / `orchestrator` / `member`（`worker` `403`） | `root_run_id`（支持任意轮次 `TR-KEY` 或 UUID）与 `version` 至少传一个（否则返 `400 VALIDATION_ERROR`）。返回 `200 TestRunLineageResponse`。 |
 | 按单轮 ID 反查所属完整谱系 | `GET /api/test-runs/:testTaskId/lineage` | `admin` / `orchestrator` / `member`（`worker` `403`） | 自动解析 `:testTaskId` 对应的 `root_run_id` 并返回 `200 TestRunLineageResponse`。 |
 
-#### C. 用例执行心跳、结果上报、缺陷绑单与跑测证据附件（6 个端点）
+#### C. 用例执行查询、心跳、人工挂起/恢复、结果上报、缺陷绑单与跑测证据附件（10 个端点）
 
 | 能力 | 方法与路径 | 允许角色 | 请求参数 / Body 与返回值 |
 | :--- | :--- | :--- | :--- |
+| 查询单条跑测执行项详情 | `GET /api/test-executions/:executionId` | `admin` / `orchestrator` / `member` / **`worker`** | 返回 `200 { execution: TestExecutionDTO, run_status: TestRunStatus }`（含冻结 `snapshot.checkpoints[]`、`checkpoint_results[]`、`checkpoint_stats`、`paused_at`/`resumed_at`/`remaining_lease_seconds`/`human_resumed`/`manual_checkpoint_results[]`），供 Worker 轮询是否已被人类恢复或控制台钻取。 |
 | 跑测执行心跳续租 | `POST /api/test-executions/:executionId/heartbeat` | `admin` / `orchestrator` / **`worker`** | Body：`{ phase_note?, extend_minutes?: 1..240 }`。返回 `200 { execution, run_status, should_abort }`（当 `run_status === "blocked"` 时 `should_abort: true`；非 `running` 返 `409 EXECUTION_NOT_RUNNING`）。 |
-| 上报单条用例跑测结果 | `POST /api/test-executions/:executionId/report` | `admin` / `orchestrator` / **`worker`** | Body：`{ result: "passed"\|"warning"\|"failed", summary, error_detail?, metrics?, artifact_ids?: string[] }`。返回 `200 { execution, run, blocked }`。 |
-| 回收单条跑测执行租约 | `POST /api/test-executions/:executionId/recover` | `admin` / `orchestrator` | Body：`{ action?: "requeue"\|"fail", force?: boolean, reason }`。未过期且 `force !== true` 时返 `409 LEASE_NOT_EXPIRED`。 |
-| 手动关联既有修复 Ticket | `POST /api/test-executions/:executionId/link-task` | `admin` / `orchestrator` | Body：`{ task_key, note? }`。双向写入 `test_executions.linked_task_keys` 并按需回填 `tasks.source_test_*`；幂等返回 `200 { execution, task_key, linked_task_keys, already_linked }`（非 `failed` 执行项返 `409 EXECUTION_NOT_FAILED`，已取消任务返 `409 TASK_CANCELED`，跨项目任务返 `400 TASK_PROJECT_MISMATCH`）。 |
-| 上传跑测证据附件 | `POST /api/test-executions/:executionId/artifacts` | `admin` / `orchestrator` / **`worker`** | 支持 `multipart/form-data`（`file` + 可选 `kind`、`filename`）或 `application/json`（`{ filename, mime_type?, kind?, content_base64 }`）。`kind`：`screenshot\|storyboard\|video\|log\|report_json\|other`；单文件上限 **25MB**（`413 ARTIFACT_TOO_LARGE`）；仅允许图片（`.png/.jpg/.jpeg/.webp/.gif/.bmp`）、视频（`.mp4/.webm/.mov/.mkv`）与文本/日志/报告（`.log/.txt/.md/.json/.csv/.xml/.yaml/.yml/.har/.crash/.ips/.trace/.html`），其余返 `415 UNSUPPORTED_ARTIFACT_TYPE`；`pending`/`skipped`/`inherited` 执行项禁止挂载（`409 EXECUTION_NOT_ATTACHABLE`）；文本类自动敏感扫描（`422`）。返回 `201 { artifact: TestArtifactDTO }`。 |
+| 挂起执行项等待人工操作 | `POST /api/test-executions/:executionId/pause-for-human` | `admin` / `orchestrator` / **`worker`**（`member` `403`） | Body：`{ checkpoint_key?, instruction_for_human, artifact_ids?: string[] }`。将 `running` 置为 `waiting_for_human`、保存 `paused_at` 与 `remaining_lease_seconds`、冻结 `lease_expires_at = null`；返回 `200 { execution, run_status }`。 |
+| 人工处理完毕恢复执行 | `POST /api/test-executions/:executionId/resume-from-human` | **`admin` / `orchestrator` ONLY**（`worker`/`member` `403`） | Body（可选）：`{ human_response_note?, manual_checkpoint_results?: TestCheckpointResultDTO[] }`。将 `waiting_for_human` 恢复为 `running`（`human_resumed: true`）并按 `now + max(remaining_lease_seconds, 600)s` 恢复租约；返回 `200 { execution, run_status, restored_lease_seconds }`。 |
+| 上报单条用例跑测结果 | `POST /api/test-executions/:executionId/report` | `admin` / `orchestrator` / **`worker`** | Body：`{ result: "passed"\|"warning"\|"failed", summary, error_detail?, metrics?, artifact_ids?: string[], checkpoint_results?: TestCheckpointResultDTO[] }`。触发 422 防漏测/防敷衍/防假通过门禁并自动合并 `manual_checkpoint_results[]`；返回 `200 { execution, run, blocked }`。 |
+| 回收单条跑测执行租约 | `POST /api/test-executions/:executionId/recover` | `admin` / `orchestrator` | Body：`{ action?: "requeue"\|"fail", force?: boolean, reason }`。若执行项处于 `waiting_for_human` 返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**；未过期且 `force !== true` 返 `409 LEASE_NOT_EXPIRED`。 |
+| 手动关联既有修复 Ticket | `POST /api/test-executions/:executionId/link-task` | `admin` / `orchestrator` | Body：`{ task_key, note? }`。双向写入 `test_executions.linked_task_keys` 并按需回填 `tasks.source_test_*`；幂等返回 `200 { execution, task_key, linked_task_keys, already_linked }`（非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消任务返 `409 TASK_CANCELED`，跨项目任务返 `400 TASK_PROJECT_MISMATCH`）。 |
+| 上传跑测证据附件 | `POST /api/test-executions/:executionId/artifacts` | `admin` / `orchestrator` / **`worker`** | 支持 `multipart/form-data`（`file` + 可选 `kind`、`filename`）或 `application/json`（`{ filename, mime_type?, kind?, content_base64 }`）。`kind`：`screenshot\|storyboard\|video\|log\|report_json\|other`；单文件上限 **25MB**（`413 ARTIFACT_TOO_LARGE`）；仅允许图片（`.png/.jpg/.jpeg/.webp/.gif/.bmp`）、视频（`.mp4/.webm/.mov/.mkv`）与文本/日志/报告（`.log/.txt/.md/.json/.csv/.xml/.yaml/.yml/.har/.crash/.ips/.trace/.html`），其余返 `415 UNSUPPORTED_ARTIFACT_TYPE`；`pending`/`skipped`/`inherited` 禁止挂载（`409 EXECUTION_NOT_ATTACHABLE`）；文本类自动敏感扫描（`422`）。返回 `201 { artifact: TestArtifactDTO }`。 |
+| 流式分页读取跑测文本/日志证据 | `GET /api/test-artifacts/:id/content?page=1&page_size=200&tail=true&q=...` | `admin` / `orchestrator` / `member` / **`worker`** | 校验 `project_ids`（越权 `403 PROJECT_SCOPE_DENIED`）；支持 `page`（1-based）、`page_size`（默认 `200`，最大自动裁剪 `1000`）、`tail=true\|1`、`q`（≤500 字符关键词过滤并保留原始 `line_number`）；对非文本或二进制附件返回 `415 UNSUPPORTED_ARTIFACT_CONTENT_TYPE`。返回 `200 ArtifactContentResponse`。 |
 | 下载跑测证据附件 | `GET /api/test-artifacts/:id` | `admin` / `orchestrator` / `member` / **`worker`** | 校验所属项目 `project_ids`（越权 `403 PROJECT_SCOPE_DENIED`）。图片与视频返回 `Content-Disposition: inline`，文本/日志返回 `attachment`（所有文本强制以纯文本/JSON MIME 返回，杜绝主动 HTML 执行），附带 `X-Content-Type-Options: nosniff` 与 `X-Content-SHA256`。 |
 
 ---
@@ -211,7 +221,154 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/submissions/<SUBMISSION_ID>/review" \
    - **默认 `rerun_mode: "full"`**：冻结最新启用模板并全量重新排队所有阶段与用例（推荐用于最终封板发版门禁）；
    - **可选 `rerun_mode: "from_failed"`**：仅当父 Run 处于 `blocked` 时允许（父 Run 非 `blocked` 返 **`409 PARENT_NOT_BLOCKED`**，无父 Run 返 **`400 PARENT_RUN_REQUIRED`**）。服务端将父 Run 阻断阶段**之前**所有已全部通过（`passed` / `warning`）的阶段以 **`inherited: true` 只读快照**原样继承到新轮次（无需也不可重新认领或挂载附件），并从父 Run 失败的那个阶段起重新排队全量执行。
 
-### 4.2 Test Hub 状态机流转图
+### 4.2 原子检查点（`checkpoints[]`）、`variants[]` 与 Base+Variant Derive 派生引擎
+
+#### A. 原子检查点（`test_cases.checkpoints[]`）与 0-Checkpoint 向后兼容
+
+每条测试用例可选声明最多 200 条原子检查点 `checkpoints[]`（同用例内 `checkpoint_key` 必须唯一，重复返 `422 DUPLICATE_CHECKPOINT_KEY`），同时 `test_stages.smoke`（默认 `false`）与 `test_cases.smoke`（默认 `false`）用于标记冒烟范围：
+
+| 字段 | 类型与默认值 | 说明 |
+| :--- | :--- | :--- |
+| `checkpoint_key` | `TestKey`（必填，`^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$`） | 检查点稳定唯一键（同用例内不可重复）。 |
+| `title` | `string`（1..200，必填） | 检查点简明标题，支持 `{{params.*}}` 模板占位符。 |
+| `precondition` | `string`（≤5000，默认 `""`） | 前置条件，支持 `{{params.*}}`。 |
+| `action` | `string`（≤10000，默认 `""`） | 执行步骤/检测命令，支持 `{{params.*}}`。 |
+| `expected` | `string`（1..2000，必填） | 明确可判定的期望标准，支持 `{{params.*}}`。 |
+| `when` | `string?`（≤500，可选） | **零 `eval` 安全条件表达式**：仅允许 `params.<key>`、字面量（字符串/数字/布尔/`null`）、括号 `()`、比较符（`==`/`===`/`!=`/`!==`/`>`/`>=`/`<`/`<=`）与逻辑符（`&&`/`||`/`!`）；禁止任意函数调用与原型链键（`__proto__`/`constructor`/`prototype`），非法语法返 **`422 INVALID_WHEN_EXPRESSION`**。求值为 `false` 时自动标记 `applicable: false`、`derivation_source: "not_applicable_by_variant"`。 |
+| `verify_type` | `enum`（默认 `other`） | `registry \| file \| service \| process \| ui_state \| popup \| ui_geometry \| telemetry \| network \| command \| manual \| other`。 |
+| `execution_mode` | `enum`（默认 `automated`） | `automated`（自动化检查点，若 `required: true` 上报时**必须覆盖**）或 `manual_signoff`（人工确认检查点，**不死锁**自动化上报流程；人类通过 `resume_test_execution_from_human.manual_checkpoint_results[]` 提交后自动合并）。 |
+| `required` | `boolean`（默认 `true`） | 必填项；`required: true` 且 `execution_mode: "automated"` 的适用检查点不可漏报，且上报为 `failed`/`skipped` 时顶层 `result` 必须为 `failed`。 |
+| `evidence_required` | `boolean`（默认 `false`） | 设为 `true` 时，只要检查点状态非 `skipped`，`checkpoint_results[].artifact_ids` 至少绑定 1 个归属本执行项的有效证据 ID，否则返 `422 CHECKPOINT_EVIDENCE_REQUIRED`。 |
+| `smoke` | `boolean`（默认 `false`） | 标记为核心冒烟检查点；在 `scope: "delta_plus_smoke"` 下始终保留。 |
+
+- **100% 向后兼容传统 0-checkpoint 用例**：若用例冻结后的适用检查点数量为 `0`，`report_test_result` 允许省略 `checkpoint_results`（维持原有 `result + summary + artifact_ids` 行为）；若此时误传非空 `checkpoint_results`，返 `422 CHECKPOINT_INVALID_KEY`。
+
+#### B. 套件变体（`test_suites.variants[]`）与多层继承
+
+每个 Suite 可配置最多 100 个 `variants[]`：
+
+| 字段 | 类型与默认值 | 说明 |
+| :--- | :--- | :--- |
+| `variant_key` | `TestKey`（必填，套件内唯一） | 变体标识（如 `default`、`promo-base`、`ch-1008`）；重名返 `422 DUPLICATE_VARIANT_KEY`。未指定 `variant_key` 发起预览或测试时，若套件定义了 `default` 变体则自动选用。 |
+| `name` / `description` | `string`（`name` 1..160 必填） | 变体名称与说明。 |
+| `extends` | `TestKey?`（可选） | 父变体 `variant_key`，支持**任意多层继承**（如 `default -> promo-base -> ch-1008`）；父节点缺失返 **`422 VARIANT_PARENT_NOT_FOUND`**，存在循环继承返 **`422 VARIANT_INHERITANCE_CYCLE`**。 |
+| `test_scope_default` | `full \| delta_plus_smoke`（默认 `full`） | 该变体的默认测试裁剪范围（可在 `preview_derived_suite` / `create_test_run` / `rerun_test_run` 显式传 `scope` 覆写）。 |
+| `params` | `Record<ParamKey, string \| number \| boolean>`（默认 `{}`） | 参数键值对，沿继承链从根到子依次浅合并（子变体覆盖父变体同名键）。 |
+| `overrides` | `TestVariantOverride[]`（≤300，默认 `[]`） | 沿继承链按顺序应用的 3 类差量操作：<br>• `op: "override"`：覆写已有用例（省略 `checkpoint_key`）或指定检查点（传 `checkpoint_key`）的字段（支持平铺字段或 `patch: {...}`）；<br>• `op: "disable"`：将指定用例或检查点置为 `applicable: false`、`derivation_source: "not_applicable_by_variant"`，**必须填写 `reason`**；<br>• `op: "add"`：向已有 `case_key` 追加新检查点（传 `checkpoint` 或平铺字段），或向 `stage_key` 追加变体专属新用例（传 `case`，目标阶段不存在时可附带 `stage_name`/`stage_order`/`stage_mode`/`stage_failure_policy` 自动创建阶段）。引用不存在用例/检查点返 `422 INVALID_VARIANT_OVERRIDE`。 |
+
+#### C. Derive & Freeze 引擎：`full` vs `delta_plus_smoke` 精准裁剪规则
+
+调用 `preview_derived_suite`（只读预览）或 `create_test_run` / `rerun_test_run`（派生并冻结快照）时，引擎按严格 5 步执行：
+1. **继承链与参数合并**：解析 `inheritance_chain`（根 → 子），合并 `effective_params`；同时对比基线参数计算 `changed_params`（多层链以根祖先 `chain[0]` 为基线；独立子变体以 `default` 为基线；`default` 自身 `changed_params = []`）。
+2. **应用 `overrides`**：按根 → 子顺序应用 `add` / `override` / `disable`，并记录差量变体触及标记（`delta_touched`）。
+3. **评估 `when` 与严格渲染 `{{params.*}}`**：
+   - 先评估每个检查点的 `when`；求值 `false` 则置 `applicable: false`、`derivation_source: "not_applicable_by_variant"`（非适用项即使引用未定义参数也不会阻断）；
+   - 对所有 **`applicable === true`** 的用例 `instructions` 与检查点 `title` / `precondition` / `action` / `expected` 严格渲染 `{{params.<key>}}`；若任意占位符缺失或格式非法，**立即抛出 `422 UNRESOLVED_TEMPLATE_PARAM`**（绝不把未替换的 `{{params.*}}` 模板漏给跑测 Worker！）；
+   - 若某用例原本有检查点，但派生后所有检查点均 `applicable === false`，则整条用例自动置为 `applicable: false`。
+4. **按 `scope` 裁剪（`full` vs `delta_plus_smoke`）**：
+   - **`scope: "full"`**：保留全部含用例阶段及全部适用检查点（同时在预览与冻结快照中保留 `not_applicable_by_variant` 标注以供审计展示）。
+   - **`scope: "delta_plus_smoke"`**（多渠道快速回归利器）：对每条适用用例的每个适用检查点，**仅当命中以下 3 类规则之一时保留**（并在 `matched_by[]` 中注明命中原因）：
+     1. **`smoke`**：检查点自身 `cp.smoke === true`、所属用例 `case.smoke === true` 或所属阶段 `stage.smoke === true`；
+     2. **`override`**：被差量变体 `override` / `add` 触及；
+     3. **`param_delta:<key>`**：检查点文本或 `when` 表达式引用了本次变体发生变化的 `changed_params` 之一。
+     - （传统 0-checkpoint 用例同样按 `smoke`、`override` 或 `instructions` 引用 `changed_params` 判定。）
+     - 裁剪后没有任何保留用例的整个阶段会被精准移除，其 `stage_key` 记录到 `pruned_stage_keys[]`。
+5. **冻结快照交付**：`create_test_run` 将派生结果过滤出 `applicable === true` 的用例冻结进 `test_executions.snapshot_json`（无适用用例返 `422 TEST_SUITE_EMPTY`）。此后 `claim_next_test_case` 返回给跑测 Worker 的 `execution.snapshot.checkpoints[]` 全是 100% 确定值，不受后续模板修改影响。
+
+---
+
+### 4.3 422 防漏测 / 防敷衍 / 防假通过硬门禁（Anti-Skip Hard Gate）
+
+当跑测执行项存在 `applicable === true` 的冻结检查点时，服务端在 `report_test_result` 内强制执行 4 级校验，任何违规均直接返回 **HTTP `422`** 拒收（不推进执行状态，Worker 必须补齐真实核验后重交）：
+
+| 校验顺序 | 错误码 (`error`) | 触发条件与防作弊细则 |
+| :--- | :--- | :--- |
+| 1 | `CHECKPOINT_INVALID_KEY` | `checkpoint_results[]` 含重复 `checkpoint_key`、未知键，或误报了 `not_applicable_by_variant`（`applicable: false`）的检查点；或 0-checkpoint 用例误传非空 `checkpoint_results`。 |
+| 2 | `CHECKPOINT_OBSERVED_INSUFFICIENT` | 非 `skipped` 项的 `observed` 去除首尾空白后长度 `< 4` 字符，或命中敷衍词黑名单（忽略大小写及末尾标点：`ok`/`okay`/`pass`/`passed`/`done`/`good`/`fine`/`yes`/`yep`/`true`/`lgtm`/`works`/`worked`/`success`/`succeeded`/`verified`/`checked`/`normal`/`n/a`/`na`/`none`/`null`/`test`/`通过`/`已通过`/`已验证`/`验证通过`/`正常`/`没问题`/`无问题`/`无异常`/`完成`/`已完成`/`好的`/`可以`/`符合`/`符合预期`）；或 `skipped` 项既未填 `skip_reason` 也未填 `observed`。 |
+| 3 | `CHECKPOINT_EVIDENCE_REQUIRED` | 检查点声明 `evidence_required: true` 且上报状态非 `skipped`，但 `checkpoint_results[].artifact_ids` 为空；或引用了不存在/不属于当前执行项的 `artifact_id`。 |
+| 4 | `CHECKPOINT_COVERAGE_INCOMPLETE` | 存在 `applicable: true && required: true && execution_mode === "automated"` 的检查点既未在本次 `checkpoint_results[]` 中上报，也未在已存储的 `manual_checkpoint_results[]` 中出现。 |
+| 5 | `CHECKPOINT_VERDICT_MISMATCH` | **防假通过**：① 任一 `required: true` 检查点为 `failed` 或 `skipped`，而顶层 `result !== "failed"`；② 任一检查点为 `warning`，而顶层 `result === "passed"`（此时顶层仅允许 `warning` 或 `failed`）。 |
+
+- **`manual_signoff` 防死锁与自动合并语义**：
+  - `execution_mode: "manual_signoff"` 的检查点不计入第 4 步自动化覆盖率阻断，确保纯自动化跑测不会因等待人工签核而死锁（未签核数统计在 `checkpoint_stats.pending_manual_signoff`）；
+  - 当人类或主控在 `resume_test_execution_from_human` 传入 `manual_checkpoint_results[]` 后，服务端会立即按第 1~3 步校验并持久化；随后 Worker 调用 `report_test_result` 时，服务端**自动将已存储的 `manual_checkpoint_results[]` 与 Worker 提交的 `checkpoint_results[]` 合并**（同键以 Worker 显式提交为准），统一参与第 5 步结论一致性校验并按冻结顺序落库。
+- **其他 422 校验错误码**：
+  - `VARIANT_INHERITANCE_CYCLE`（变体 `extends` 成环）
+  - `VARIANT_PARENT_NOT_FOUND`（变体 `extends` 指向不存在的父变体）
+  - `UNRESOLVED_TEMPLATE_PARAM`（适用检查点/指引存在未解析或畸形的 `{{params.*}}`）
+  - `DUPLICATE_CHECKPOINT_KEY` / `DUPLICATE_VARIANT_KEY` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`
+  - `SECRET_LEAK_DETECTED`（命中真实 `apm_*` 令牌、API Key、私钥、密码连接串等）
+
+---
+
+### 4.4 人工配合挂起（`waiting_for_human`）与租约倒计时暂停协议
+
+当自动化测试遇到必须由真机/人工介入的环节（如手机微信扫码登录/支付、短信验证码、物理外设确认）时，严禁让 Worker 死等直至租约超时被错误回收，必须使用**挂起 → 冻结倒计时 → 人工介入 → 恢复续期**协议：
+
+#### A. 执行项状态流转图与人工协同时序图
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> running: claim_next_test_case (分配 lease_expires_at)
+    running --> waiting_for_human: pause_test_execution_for_human\n(worker / orchestrator / admin)\n保存 paused_at & remaining_lease_seconds\nlease_expires_at = null (冻结倒计时)
+    waiting_for_human --> running: resume_test_execution_from_human\n(admin / orchestrator ONLY)\nhuman_resumed = true\nlease_expires_at = now + max(remaining, 600s)
+    running --> pending: 租约过期回收且 attempt < 3\n(waiting_for_human 严格跳过!)
+    running --> passed: report_test_result (422 门禁通过)
+    running --> warning: report_test_result (422 门禁通过)
+    running --> failed: report_test_result 或回收 fail/attempt>=3
+    pending --> skipped: pipeline_blocked / dependency_failed
+```
+
+```mermaid
+sequenceDiagram
+    participant W as Test Runner Worker (agent-pm-worker)
+    participant S as agent-pm Server
+    participant O as Orchestrator (agent-pm-orchestrator)
+    participant H as 老板 / 人类测试员
+
+    W->>S: 1. upload_test_artifact (上传扫码二维码截图 qr.png)
+    S-->>W: artifact.id
+    W->>S: 2. pause_test_execution_for_human(exec_id, cp_key, instruction, [artifact.id])
+    Note over S: status = waiting_for_human<br/>paused_at = now<br/>remaining_lease_seconds = floor(lease - now)<br/>lease_expires_at = NULL (跳过僵死回收)
+    S-->>W: { execution(status="waiting_for_human", lease_expires_at=null) }
+
+    Note over S: Sweeper / recover_stale_test_execution<br/>严格跳过 waiting_for_human (定向回收返 409)
+
+    O->>S: 3. get_project_snapshot (30s 巡检)
+    S-->>O: waiting_human_executions: [{ test_task_id, execution_id, checkpoint_key, instruction_for_human, artifact_urls, ... }]
+    O->>H: 4. 第一时间推送二维码与指引呼叫介入
+    H-->>O: 5. 真机扫码支付完成，回复订单号与结果
+    O->>S: 6. resume_test_execution_from_human(exec_id, human_response_note, manual_checkpoint_results)
+    Note over S: status = running, human_resumed = true<br/>lease_expires_at = now + max(remaining, 600s)<br/>持久化 manual_checkpoint_results[]
+    S-->>O: { execution(status="running"), restored_lease_seconds >= 600 }
+
+    W->>S: 7. GET /api/test-executions/:id 或 get_test_run_status 检测到 status="running" & human_resumed=true
+    W->>S: 8. 完成剩余自动化检查点 -> report_test_result(checkpoint_results[])
+    Note over S: 自动合并 manual_checkpoint_results[] + 422 门禁校验
+    S-->>W: { execution(status="passed"), run }
+```
+
+#### B. 租约计算、回收跳过与串并行阶段语义
+
+1. **挂起时的租约冻结（`pause_test_execution_for_human`）**：
+   - 允许角色：`worker` / `orchestrator` / `admin`（`member` 返回 `403`）；执行项当前必须为 `running`（否则 `409 EXECUTION_NOT_RUNNING`）；
+   - `remaining_lease_seconds = max(0, floor((lease_expires_at - paused_at) / 1000))`（若原租约缺失则回退 `lease_minutes * 60`）；
+   - 将 `lease_expires_at` 置为 **`null`**、`status = "waiting_for_human"`、`paused_at = now`、`human_resumed = false`。
+2. **僵死租约回收严格跳过**：
+   - 后台 Sweeper（`sweepExpiredExecutions`）、`claim_next_test_case` 惰性回收与批量 `recover_stale_test_execution(test_task_id=...)` 仅查询 `status = 'running'`，**严格跳过所有 `waiting_for_human`**；
+   - 按单条 `execution_id` 定向调用 `recover_stale_test_execution`（即使 `force: true`）直接拒绝并返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**。
+3. **挂起期间的串行 vs 并行阶段调度语义**：
+   - **串行阶段（`serial`）**：当前用例处于 `waiting_for_human` 时，本阶段后续用例不可认领；其他 Worker 调用 `claim_next_test_case` 返回 `status: "wait_dependencies", reason: "waiting_for_human"`；
+   - **并行阶段（`parallel`）**：某用例处于 `waiting_for_human` 时，**同阶段其他无依赖冲突（不 `depends_on` 该用例）的自动化用例继续正常被并发认领与执行**；仅当同阶段没有剩余可领 `pending` 用例且仍有 `waiting_for_human` 时，阶段收敛等待（后续 Worker 收到 `reason: "waiting_for_human"`），不提前解锁下一阶段。
+4. **恢复时的租约保护与 RBAC（`resume_test_execution_from_human`）**：
+   - 允许角色：**仅 `admin` / `orchestrator`**（`worker` 与 `member` 均返回 **`403 FORBIDDEN`**，防止子 Agent 绕过人工擅自放行！）；
+   - 必须处于 `waiting_for_human`（否则 `409 EXECUTION_NOT_WAITING_FOR_HUMAN`）；
+   - `restored_lease_seconds = Math.max(remaining_lease_seconds ?? 0, 600)`（至少保障 **10 分钟 / 600 秒** 宽裕续跑窗口），更新 `lease_expires_at = now + restored_lease_seconds`、`resumed_at = now`、`last_heartbeat_at = now`、`human_resumed = true`。
+5. **`waiting_human_executions[]` 推送字段说明**（同时出现在 `get_project_snapshot` 与 `get_test_run_status`）：
+   - `test_task_id`、`test_run_id`、`execution_id`、`stage_key`、`stage_name`、`case_key`、`case_title`、`checkpoint_key`、`instruction_for_human`、`artifact_ids`、`artifact_urls`、`paused_at`、`remaining_lease_seconds`、`variant_key`、`spec_ref`。
+
+### 4.5 Test Hub 状态机流转图与 RBAC 权限矩阵
 
 ```mermaid
 stateDiagram-v2
@@ -230,20 +387,20 @@ stateDiagram-v2
 各层级状态枚举对照：
 - **`TestRunStatus`（5 态）**：`queued` → `running` → 终态 `blocked`（`release_qualified=false`）| `passed`（`release_qualified=true`）| `passed_with_warnings`（`release_qualified=true`）。
 - **`TestStageStatus`（7 态，实时计算）**：`pending` | `running` | `converging_to_block`（并行阶段已出现 `failed`，正在等待同阶段其余在途用例跑完后阻断）| `passed` | `passed_with_warnings` | `failed` | `skipped`。
-- **`TestExecutionStatus`（6 态）**：`pending` → `running`（被 `claim_next_test_case` 认领；租约过期且 `attempt < 3` 时回收退回 `pending`）→ 终态 `passed` | `warning` | `failed`（上报失败，或租约过期 `attempt >= 3` / `action="fail"`）| `skipped`（`skip_reason` 为 `pipeline_blocked`、`dependency_failed:<case_key>` 或 `lease_expired_after_block`）。（注：`from_failed` 继承项创建即处于只读终态 `passed`/`warning` 且 `inherited: true`。）
+- **`TestExecutionStatus`（7 态）**：`pending` → `running` ⇄ **`waiting_for_human`**（人工挂起冻结倒计时）→ 终态 `passed` | `warning` | `failed`（上报失败，或租约过期 `attempt >= 3` / `action="fail"`）| `skipped`（`skip_reason` 为 `pipeline_blocked`、`dependency_failed:<case_key>` 或 `lease_expired_after_block`）。（注：`from_failed` 继承项创建即处于只读终态 `passed`/`warning` 且 `inherited: true`。）
 - **`ClaimTestCaseStatus`（4 态返回值）**：`assigned` | `wait_dependencies` | `pipeline_blocked` | `run_completed`。
 
-### 4.3 Test Hub 角色与 `project_ids` 作用域权限矩阵
+#### Test Hub 角色与 `project_ids` 作用域权限矩阵
 
 | 操作类别 | 具体端点 / MCP 工具 | `admin` | `orchestrator` | `member`（Web 会话） | `worker` | 越权项目（不在 `project_ids`） |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **套件模板读取与导出** | `list_test_suites`, `get_test_suite`, `export_test_suites` 及对应 `GET` REST | 允许 | 允许 | 允许（仅 REST） | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
+| **套件模板读取、导出与派生预览** | `list_test_suites`, `get_test_suite`, `export_test_suites`, **`preview_derived_suite`** 及对应 `GET/POST` REST | 允许 | 允许 | 允许（仅 REST） | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
 | **套件/阶段/用例写操作与批量导入** | `import_test_suites`, `delete_test_suite` 及 Suite/Stage/Case `POST/PATCH/DELETE` | 允许 | 允许 | **`403 FORBIDDEN`** | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
 | **发起 Test Run 与多轮重测** | `create_test_run`, `rerun_test_run` 及对应 `POST` REST | 允许 | 允许 | **`403 FORBIDDEN`** | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
 | **项目 Test Run 列表与版本谱系** | `list_test_runs`, `get_test_run_lineage` 及 `/test-runs`, `/lineage` `GET` REST | 允许 | 允许 | 允许（仅 REST） | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
-| **查询单轮实时状态与下载跑测证据** | `get_test_run_status`, `GET /api/test-runs/:testTaskId[/status]`, `GET /api/test-artifacts/:id` | 允许 | 允许 | 允许（仅 REST） | **允许** | **`403 PROJECT_SCOPE_DENIED`** |
-| **跑测领单 / 心跳 / 上传证据 / 上报结果** | `claim_next_test_case`, `heartbeat_test_execution`, `upload_test_artifact`, `report_test_result` 及对应 `POST` REST | 允许 | 允许 | **`403 FORBIDDEN`** | **允许** | **`403 PROJECT_SCOPE_DENIED`** |
-| **回收过期租约与缺陷双向绑单** | `recover_stale_test_execution`, `link_test_execution_task`, `create_task(source_test_*)` | 允许 | 允许 | **`403 FORBIDDEN`** | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
+| **单轮状态、单执行项与跑测证据读取/分页** | `get_test_run_status`, `GET /api/test-runs/:testTaskId[/status]`, `GET /api/test-executions/:executionId`, `GET /api/test-artifacts/:id[/content]` | 允许 | 允许 | 允许（仅 REST） | **允许** | **`403 PROJECT_SCOPE_DENIED`** |
+| **跑测领单 / 心跳 / 挂起等待人工 / 传证据 / 上报** | `claim_next_test_case`, `heartbeat_test_execution`, **`pause_test_execution_for_human`**, `upload_test_artifact`, `report_test_result` 及对应 `POST` REST | 允许 | 允许 | **`403 FORBIDDEN`** | **允许** | **`403 PROJECT_SCOPE_DENIED`** |
+| **人工恢复放行、回收过期租约与缺陷绑单** | **`resume_test_execution_from_human`**, `recover_stale_test_execution`, `link_test_execution_task`, `create_task(source_test_*)` | 允许 | 允许 | **`403 FORBIDDEN`** | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
 
 > 说明：`/mcp` 端点强制要求 `Authorization: Bearer <API_TOKEN>`（Web Session Cookie 访问 `/mcp` 直接返回 `401 UNAUTHORIZED`）；REST `/api/*` 同时支持 Bearer Token 与 Web Session Cookie。
 
@@ -251,7 +408,7 @@ stateDiagram-v2
 
 ## 5. AI 跑测 Worker 协同协议（Test Runner Worker Protocol）
 
-### 5.1 标准跑测循环（凭 `test_task_id` 自驱动执行）
+### 5.1 标准跑测循环与 Checkpoints 逐条打卡协议
 
 跑测 Worker（物理机、macOS/Windows 测试 VM 或容器内的执行 Agent）仅使用 **`agent-pm-worker` MCP**（或 `worker` 角色 Bearer Token），接收到主控或发版流水线传入的 `test_task_id`（如 `TR-SV-1`）后，严格按以下状态循环执行：
 
@@ -260,28 +417,41 @@ flowchart TD
     Start(["收到 test_task_id (如 TR-SV-1)"]) --> Claim["调用 claim_next_test_case\n(test_task_id, agent_name, host, capabilities)"]
     Claim --> Branch{"检查返回 status"}
 
-    Branch -- "assigned" --> Exec["读取 artifact 构建信息与\nexecution.snapshot (instructions + expected_criteria)"]
-    Exec --> RunTest["安装/启动被测包执行用例\n长耗时期间定时调 heartbeat_test_execution"]
-    RunTest --> CheckAbort{"heartbeat 返回\nshould_abort == true?"}
+    Branch -- "assigned" --> Exec["读取 artifact 与冻结快照\nexecution.snapshot.checkpoints[] (全部已渲染确定值)"]
+    Exec --> CheckHuman{"当前步骤需人工真机配合?\n(如扫码登录/支付)"}
+    CheckHuman -- "是" --> UploadQR["upload_test_artifact 上传二维码/指引截图"]
+    UploadQR --> Pause["pause_test_execution_for_human\n(冻结租约 lease_expires_at=null)"]
+    Pause --> PollResume["低频轮询 GET /api/test-executions/:id\n或 get_test_run_status 等待 status=running & human_resumed=true"]
+    PollResume --> RunAuto["读取 human_response_note 继续执行剩余检查点"]
+    CheckHuman -- "否" --> RunAuto["逐条执行 applicable=true 检查点\n采集真实 observed 实测值; 长耗时调 heartbeat_test_execution"]
+    RunAuto --> CheckAbort{"heartbeat 返回\nshould_abort == true?"}
     CheckAbort -- "是 (如 fail_fast 已阻断)" --> AbortClean["中止当前本地测试并清理环境"] --> ExitBlocked(["干净退出跑测循环"])
-    CheckAbort -- "否" --> Upload["调 upload_test_artifact 上传截图/分镜/录屏/日志\n收集返回的 artifact.id 列表"]
-    Upload --> Report["对照 expected_criteria 调 report_test_result\n(passed | warning | failed + summary + artifact_ids)"]
+    CheckAbort -- "否" --> Upload["调 upload_test_artifact 上传 evidence_required 证据\n收集 artifact.id 绑定到对应 checkpoint_results[]"]
+    Upload --> Report["调 report_test_result\n(result + summary + checkpoint_results[] + artifact_ids)\n遵守 422 防漏测/防敷衍/防假通过门禁"]
     Report --> NextCheck{"report 返回\nrun.status == blocked?"}
     NextCheck -- "是" --> ExitBlocked
     NextCheck -- "否" --> Claim
 
     Branch -- "wait_dependencies" --> WaitReason{"检查 reason"}
     WaitReason -- "capability_mismatch 且本机无其他匹配能力" --> ExitCap(["如无其他可跑阶段/能力，按调度约定退避或退出"])
-    WaitReason -- "serial_in_progress / depends_on_pending /\nparallel_stage_converging / stage_converging_to_block" --> Backoff["非阻塞定时器退避等待 (如 10~20s)"] --> Claim
+    WaitReason -- "waiting_for_human / serial_in_progress / depends_on_pending /\nparallel_stage_converging / stage_converging_to_block" --> Backoff["非阻塞定时器退避等待 (如 10~20s)"] --> Claim
 
     Branch -- "pipeline_blocked" --> ExitBlocked
     Branch -- "run_completed" --> ExitDone(["测试轮次已完成 (passed / passed_with_warnings)\n干净退出跑测循环"])
 ```
 
 关键执行细则：
-1. **严格依据冻结快照判定**：始终读取 `claim_next_test_case` 返回的 `execution.snapshot.instructions` 与 `execution.snapshot.expected_criteria`（`passed` / `warning` / `failed` 三档标准）及 `artifact`（`version`、`build_number`、`installer_url`、`sha256`），严禁自行臆测通过标准。
-2. **先传证据、再交结果**：所有截图（`screenshot`）、分镜拼图（`storyboard`）、录屏（`video`）、运行日志（`log`）或结构化指标（`report_json`）先通过 `upload_test_artifact`（MCP Base64 JSON，或大体积视频走 REST `multipart/form-data` `POST /api/test-executions/:executionId/artifacts`）上传，将返回的 `artifact.id` 数组填入 `report_test_result.artifact_ids`。**任何失败（`failed`）或告警（`warning`）用例必须附上可核查的日志/截图证据与清晰 `summary` / `error_detail`**，且日志须先脱敏（含密钥/Token 会触发 `422 SECRET_LEAK_DETECTED`）。
+1. **严格依据冻结快照逐条打卡**：
+   - 读取 `claim_next_test_case` 返回的 `execution.snapshot.checkpoints[]`（所有 `{{params.*}}` 已由服务端渲染为确定值），仅执行 `applicable === true` 的检查点（`applicable === false` 已标为 `not_applicable_by_variant`，不要提交）；若 `checkpoints` 为空数组，则按传统 `instructions` + `expected_criteria` 执行；
+   - 每条已执行检查点必须填写真实、可核查的 `observed`（如实际读出的注册表键值、启动毫秒数、HTTP 状态码、文件哈希），禁止敷衍词或 `< 4` 字符；
+   - `evidence_required === true` 的检查点必须先传证据，并将 `artifact.id` 写入对应 `checkpoint_results[].artifact_ids`；
+   - 结论严格一致：任一必填检查点为 `failed` 或 `skipped` → 顶层 `result` 必须为 `failed`；存在 `warning` 检查点 → 顶层 `result` 禁止为 `passed`（只能为 `warning` 或 `failed`）。
+2. **人工真机配合步骤标准操作**：
+   - 先调用 `upload_test_artifact` 上传二维码截图或操作指引；
+   - 调用 `pause_test_execution_for_human(execution_id, checkpoint_key?, instruction_for_human, artifact_ids)`，确认返回 `status: "waiting_for_human"` 且 `lease_expires_at: null`；
+   - 挂起期间**不要调用 `heartbeat_test_execution`**（挂起态心跳会返回 `409 EXECUTION_NOT_RUNNING`），改为低频查询 `GET /api/test-executions/:executionId` 或 `get_test_run_status`；一旦观察到 `status === "running"` 且 `human_resumed === true`，读取 `human_response_note` 并继续完成剩余步骤，最终调用 `report_test_result`（服务端会自动合并人工提交的 `manual_checkpoint_results[]`）。
 3. **`wait_dependencies` 细分原因（`reason`）说明**：
+   - `waiting_for_human`：当前串行阶段正有前置用例在等待人工配合，或当前并行阶段无剩余可领 `pending` 用例且仅剩 `waiting_for_human` 用例等待人类恢复；
    - `serial_in_progress`：当前串行阶段正有其他 Worker 执行前序用例，等其 `passed`/`warning` 后解锁；
    - `depends_on_pending`：待领用例的 `depends_on` 前置依赖尚未完成；
    - `capability_mismatch`：当前阶段剩余可领用例要求的 `required_capabilities` 不在当前 Worker 申报的 `capabilities` 中（由具备对应能力的异构节点领取）；
@@ -299,13 +469,14 @@ flowchart TD
   3. **主控显式强制/定向回收**：主控看到 `stale_executions` 或确认某测试 VM 已宕机时，可调用 `recover_stale_test_execution(execution_id | test_task_id, action="requeue"|"fail", force=true|false, reason="...")`。
   - **收敛语义**：当 Run 尚未终态时，若 `action === "requeue"`（默认）且当前 `attempt < 3`，执行项自动重置为 `pending` 由健康节点续跑；一旦 **`attempt >= 3`**（连续 3 次租约超时崩溃）或主控指定 **`action === "fail"`**，服务端自动将该执行项记为 `failed`（`summary: "Recovered as failed: ..."`）并立即触发所属阶段的阻断策略，杜绝死循环卡死流水线。
 
-### 5.3 跑测 Worker 脱敏 `curl` 与 MCP JSON-RPC 示例
+### 5.3 跑测 Worker 脱敏 `curl` 与 MCP JSON-RPC 示例（含 422 拦截负向示例与人工扫码全链路）
 
 ```bash
 export AGENT_PM_URL="http://127.0.0.1:3200"
 export AGENT_PM_WORKER_TOKEN="<WORKER_TOKEN>"
+export AGENT_PM_ORCH_TOKEN="<ORCHESTRATOR_TOKEN>"
 
-# 1. 原子领取下一条可执行测试用例（REST）
+# 1. 原子领取下一条可执行测试用例（返回冻结且已渲染确定值的 snapshot.checkpoints[]）
 curl -fsS -X POST "${AGENT_PM_URL}/api/test-runs/TR-SV-1/claim" \
   -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -316,19 +487,7 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/test-runs/TR-SV-1/claim" \
     "lease_minutes": 20
   }'
 
-# 2. 执行期间发送心跳续租（检查返回 should_abort）
-curl -fsS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/heartbeat" \
-  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
-  -H "Content-Type: application/json" \
-  -d '{"phase_note": "已完成安装包挂载，正在采集首屏渲染耗时", "extend_minutes": 20}'
-
-# 3a. 上传跑测证据（REST multipart/form-data，适合截图/录屏/大日志，上限 25MB）
-curl -fsS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/artifacts" \
-  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
-  -F "kind=screenshot" \
-  -F "file=@/tmp/cold-boot-screen.png;type=image/png"
-
-# 3b. 或通过 MCP JSON-RPC 上传 Base64 跑测证据（upload_test_artifact）
+# 2. 上传二维码截图/日志文件（MCP JSON-RPC: upload_test_artifact）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -342,14 +501,14 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
       "arguments": {
         "execution_id": "<EXECUTION_ID>",
         "kind": "log",
-        "filename": "cold-boot.log",
+        "filename": "qr-checkout.log",
         "mime_type": "text/plain",
-        "content_base64": "W0lORk9dIGNvbGQgYm9vdCBmaW5pc2hlZCBpbiAyMzIwbXMK"
+        "content_base64": "W0lORk9dIFFSIGNvZGUgcmVuZGVyZWQgb24gY2hlY2tvdXQgZGlhbG9nCg=="
       }
     }
   }'
 
-# 4. 通过 MCP JSON-RPC 上报用例测试结果（report_test_result: passed | warning | failed）
+# 3. 人工扫码挂起全链路 — Step A: Worker 挂起等待人工并冻结租约（MCP: pause_test_execution_for_human）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -359,16 +518,143 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
     "id": 11,
     "method": "tools/call",
     "params": {
-      "name": "report_test_result",
+      "name": "pause_test_execution_for_human",
       "arguments": {
         "execution_id": "<EXECUTION_ID>",
-        "result": "warning",
-        "summary": "冷启动成功但耗时 2320ms（落入 2000~3500ms 告警区间）",
-        "metrics": { "cold_boot_ms": 2320 },
-        "artifact_ids": ["<TEST_ARTIFACT_ID>"]
+        "checkpoint_key": "cp-qr-pay",
+        "instruction_for_human": "请使用真机微信扫描附件中的支付二维码并确认测试订单扣款成功",
+        "artifact_ids": ["<QR_ARTIFACT_ID>"]
       }
     }
   }'
+# -> 此时 get_project_snapshot 与 get_test_run_status 的 waiting_human_executions[] 立即出现该条目，lease_expires_at 为 null
+
+# 4. 人工扫码挂起全链路 — Step B: 老板真机处理后由 Orchestrator 恢复执行并注入人工检查点结论（MCP: resume_test_execution_from_human）
+# （注意：若 Worker Token 调用此接口会被服务端直接返回 403 FORBIDDEN）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_ORCH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 12,
+    "method": "tools/call",
+    "params": {
+      "name": "resume_test_execution_from_human",
+      "arguments": {
+        "execution_id": "<EXECUTION_ID>",
+        "human_response_note": "老板已于测试机扫码支付 0.01 元，订单号 #99102 成功回调",
+        "manual_checkpoint_results": [
+          {
+            "checkpoint_key": "cp-qr-pay",
+            "status": "passed",
+            "observed": "真机扫码支付回调成功，客户端订单状态变为 paid (#99102)",
+            "artifact_ids": ["<QR_ARTIFACT_ID>"]
+          }
+        ]
+      }
+    }
+  }'
+# -> status 恢复为 running，human_resumed=true，restored_lease_seconds >= 600
+
+# 5. Worker 轮询确认已恢复（REST: GET /api/test-executions/:executionId）
+curl -fsS "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}"
+
+# 6. 上报自动化检查点结果（服务端自动合并已保存的 manual_checkpoint_results[]）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 13,
+    "method": "tools/call",
+    "params": {
+      "name": "report_test_result",
+      "arguments": {
+        "execution_id": "<EXECUTION_ID>",
+        "result": "passed",
+        "summary": "渠道 ch-1008 冷启动、渠道标识与扫码支付检查点全部实测通过",
+        "metrics": { "cold_boot_ms": 1820 },
+        "artifact_ids": ["<BOOT_LOG_ARTIFACT_ID>"],
+        "checkpoint_results": [
+          {
+            "checkpoint_key": "cp-boot-speed",
+            "status": "passed",
+            "observed": "冷启动实测耗时 1820ms，低于阈值 2500ms",
+            "artifact_ids": ["<BOOT_LOG_ARTIFACT_ID>"]
+          },
+          {
+            "checkpoint_key": "cp-ch1008-tag",
+            "status": "passed",
+            "observed": "配置文件读取 channel_id = \"1008\"，与预期一致"
+          }
+        ]
+      }
+    }
+  }'
+
+# 7. 流式分页查看跑测日志附件（REST: GET /api/test-artifacts/:id/content）
+curl -fsS "${AGENT_PM_URL}/api/test-artifacts/<BOOT_LOG_ARTIFACT_ID>/content?tail=true&page_size=50&q=INFO" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}"
+```
+
+#### 5.4 422 防漏测 / 防敷衍 / 防假通过拦截负向示例（验证服务端强约束）
+
+以下 4 种违规上报均会被服务端返回 **HTTP `422`** 拒收（原执行项保持 `running`，不推进流水线）：
+
+```bash
+# 负向示例 A：漏报必填自动化检查点 -> 422 CHECKPOINT_COVERAGE_INCOMPLETE
+curl -sS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/report" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" -H "Content-Type: application/json" \
+  -d '{
+    "result": "passed",
+    "summary": "漏报 cp-ch1008-tag",
+    "checkpoint_results": [
+      { "checkpoint_key": "cp-boot-speed", "status": "passed", "observed": "冷启动耗时 1820ms", "artifact_ids": ["<BOOT_LOG_ARTIFACT_ID>"] }
+    ]
+  }'
+# => HTTP 422 { "error": "CHECKPOINT_COVERAGE_INCOMPLETE", "details": { "missing_checkpoint_keys": ["cp-ch1008-tag"] } }
+
+# 负向示例 B：observed 填敷衍词 "ok" -> 422 CHECKPOINT_OBSERVED_INSUFFICIENT
+curl -sS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/report" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" -H "Content-Type: application/json" \
+  -d '{
+    "result": "passed",
+    "summary": "敷衍上报测试",
+    "checkpoint_results": [
+      { "checkpoint_key": "cp-boot-speed", "status": "passed", "observed": "ok", "artifact_ids": ["<BOOT_LOG_ARTIFACT_ID>"] },
+      { "checkpoint_key": "cp-ch1008-tag", "status": "passed", "observed": "channel_id = 1008 verified" }
+    ]
+  }'
+# => HTTP 422 { "error": "CHECKPOINT_OBSERVED_INSUFFICIENT", ... }
+
+# 负向示例 C：evidence_required=true 的检查点未绑定 artifact_ids -> 422 CHECKPOINT_EVIDENCE_REQUIRED
+curl -sS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/report" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" -H "Content-Type: application/json" \
+  -d '{
+    "result": "passed",
+    "summary": "缺失必需证据测试",
+    "checkpoint_results": [
+      { "checkpoint_key": "cp-boot-speed", "status": "passed", "observed": "冷启动耗时 1820ms" },
+      { "checkpoint_key": "cp-ch1008-tag", "status": "passed", "observed": "channel_id = 1008 verified" }
+    ]
+  }'
+# => HTTP 422 { "error": "CHECKPOINT_EVIDENCE_REQUIRED", ... }
+
+# 负向示例 D：必填检查点 failed 却上报顶层 passed -> 422 CHECKPOINT_VERDICT_MISMATCH
+curl -sS -X POST "${AGENT_PM_URL}/api/test-executions/<EXECUTION_ID>/report" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" -H "Content-Type: application/json" \
+  -d '{
+    "result": "passed",
+    "summary": "结论不一致测试",
+    "checkpoint_results": [
+      { "checkpoint_key": "cp-boot-speed", "status": "passed", "observed": "冷启动耗时 1820ms", "artifact_ids": ["<BOOT_LOG_ARTIFACT_ID>"] },
+      { "checkpoint_key": "cp-ch1008-tag", "status": "failed", "observed": "配置文件读取 channel_id = \"official\" 与预期 1008 不符" }
+    ]
+  }'
+# => HTTP 422 { "error": "CHECKPOINT_VERDICT_MISMATCH", "details": { "reported_result": "passed", "expected_result": "failed", ... } }
 ```
 
 ---
@@ -393,31 +679,30 @@ flowchart LR
 ```
 
 分步操作规范：
-1. **Step 1 — 态势巡检（零轮询大表）**：
+1. **Step 1 — 态势巡检与人工挂起优先呼叫（零轮询大表）**：
    - 调用 `get_project_snapshot(project_id)`：
-     - 若 `active_test_runs` 中存在 `stale_executions_count > 0`，按需调用 `recover_stale_test_execution` 回收僵死跑测租约；
-     - 若 `blocked_test_runs` 或 `unlinked_failed_executions` 非空，进入失败分诊闭环。
-2. **Step 2 — 失败用例自动建单与同根因归并（防重闭环）**：
-   - 遍历 `unlinked_failed_executions`（每项直接携带 `execution_id`、`test_task_id`、`stage_key`、`case_key`、`summary`、`error_detail`、`artifact_urls`、`version`、`commits`），必要时读取对应日志/截图证据做根因归类：
-     - **独立根因**：调用 `create_task(project_id, type="bug", priority=0|1, title=..., description=..., acceptance_criteria=[...], source_test_execution_id="<EXEC_ID>")`。服务端原子完成双向绑定；若并发循环尝试对同一失败项重复建单，服务端默认以 **`409 DUPLICATE_TEST_FIX_TASK`** 拦截；
+     - **优先检查 `waiting_human_executions[]`**：若非空，立即将 `test_task_id`、`execution_id`、`case_key`、`checkpoint_key`、`instruction_for_human`、`artifact_urls`、`variant_key`/`spec_ref` 与已冻结的 `remaining_lease_seconds` 推送呼叫老板；收到老板确认完成后调用 `resume_test_execution_from_human(execution_id, human_response_note, manual_checkpoint_results?)` 放行续跑；
+     - 若 `active_test_runs` 中存在 `stale_executions_count > 0`，按需调用 `recover_stale_test_execution` 回收僵死跑测租约（`waiting_for_human` 自动跳过）；
+     - 若 `blocked_test_runs` 或 `unlinked_failed_executions` 非空，进入精准失败分诊闭环。
+2. **Step 2 — 消费 `failed_checkpoints[]` 自动精准建单与同根因归并（防重闭环）**：
+   - 遍历 `unlinked_failed_executions`（每项直接携带 `execution_id`、`test_task_id`、`variant_key`/`spec_ref`/`scope`、`stage_key`、`case_key`、`checkpoint_stats`、逐条 **`failed_checkpoints[]`**［`checkpoint_key`、`checkpoint_title`、`expected`、`observed`、`artifact_urls`］、`summary`、`error_detail`、`version`、`commits`），必要时用 `GET /api/test-artifacts/:id/content` 分页查日志做根因归类：
+     - **独立根因**：调用 `create_task(project_id, type="bug", priority=0|1, title=..., description=..., acceptance_criteria=[...], source_test_execution_id="<EXEC_ID>")`，直接将每条 `failed_checkpoints[]` 的「期望 vs 实测」和所属 `variant_key`/`spec_ref` 写入缺陷单与 `acceptance_criteria`。服务端原子完成双向绑定；若并发循环尝试对同一失败项重复建单，服务端默认以 **`409 DUPLICATE_TEST_FIX_TASK`** 拦截；
      - **同根因合并**：例如并行阶段 `finish_stage_then_block` 同时跑出 3 条因同一底层模块崩溃导致的失败，对第 1 条调 `create_task` 拿到 `SV-20` 后，对第 2、3 条调 `link_test_execution_task(execution_id, task_key="SV-20", note="共享同一根因")`。绑定后 `unlinked_failed_executions` 清零，且研发 Worker 读取 `get_task_detail("SV-20")` 时可在 `linked_test_executions` 中一次看到全部 3 条受影响用例。
 3. **Step 3 — 研发修复、三轴审计与重新出包**：
    - 正常通过 `claim_task` 派发研发 Worker 修复缺陷、本地编译并补齐回归测试，经主控 `submit_audit_verdict(decision="pass")` 自动流转至 `done`；
    - 通过 `get_test_run_lineage(project_id, root_run_id)` 确认 `all_linked_tasks_resolved === true` 且 `unlinked_failed_count === 0`，随后由打包流水线或人工打出包含修复提交的新构建包（新 `build_number` / `installer_url` / `sha256` / `commits`）。**切勿在未出新包时拿旧构建空跑重测。**
 4. **Step 4 — 发起 Round N+1 重测并核验发版门禁**：
-   - 调用 `rerun_test_run(parent_run_id="<上一轮 TR-KEY>", rerun_mode="full"|"from_failed", version=..., build_number=..., installer_url=..., commits=[...])`：
-     - 快速验证深层阶段修复时，可先用 `rerun_mode: "from_failed"`（只读继承阻塞阶段之前的已通过阶段快照，省去漫长前置阶段）；
-     - 最终候选发版封板时，使用默认的 `rerun_mode: "full"` 做完整全量回归；
+   - 调用 `rerun_test_run(parent_run_id="<上一轮 TR-KEY>", rerun_mode="full"|"from_failed", variant_key?, spec_ref?, scope?, version=..., build_number=..., installer_url=..., commits=[...])`（自动继承父轮次 `variant_key`/`spec_ref`/`scope`，也可显式覆写，例如首轮 `delta_plus_smoke` 发现问题修复后，终轮改用 `scope: "full"` 封板签收）；
    - 派发跑测 Worker 针对新返回的 `TR-<PREFIX>-<SEQ>` 执行跑测；
-   - 调用 `get_test_run_lineage(project_id, root_run_id | version)` 检查全链路谱系：确认 `release_qualified === true`（最新轮次状态为 `passed` 或 `passed_with_warnings`），并将 `warnings_summary` 完整呈交人类负责人做发版前最终确认。
+   - 调用 `get_test_run_lineage(project_id, root_run_id | version)` 检查全链路谱系：确认 `release_qualified === true`（最新轮次状态为 `passed` 或 `passed_with_warnings`），并将 `warnings_summary` 与 `warning_checkpoints[]` 完整呈交人类负责人做发版前最终确认。
 
-### 6.2 Orchestrator Test Hub 脱敏 `curl` 与 MCP JSON-RPC 示例
+### 6.2 Orchestrator Test Hub 脱敏 `curl` 与 MCP JSON-RPC 示例（Base+Variant 三层继承、Derive 预览与多渠道提测）
 
 ```bash
 export AGENT_PM_URL="http://127.0.0.1:3200"
 export AGENT_PM_TOKEN="<ORCHESTRATOR_TOKEN>"
 
-# 1. 幂等批量导入测试套件流水线（REST）
+# 1. 幂等导入 Base+Variant 三层继承（default -> promo-base -> ch-1008）与原子检查点套件（REST）
 curl -fsS -X POST "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/test-suites/import" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -426,8 +711,57 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/test-suites/import"
     "suites": [
       {
         "suite_key": "desktop-release-gate",
-        "name": "桌面端正式版发版流水线",
+        "name": "桌面端多渠道发版流水线",
         "default_rerun_mode": "full",
+        "variants": [
+          {
+            "variant_key": "default",
+            "name": "官网标准包",
+            "test_scope_default": "full",
+            "params": {
+              "channel_id": "official",
+              "payment_mode": "none",
+              "boot_limit_ms": 2000
+            },
+            "overrides": []
+          },
+          {
+            "variant_key": "promo-base",
+            "name": "推广渠道公共基线",
+            "extends": "default",
+            "test_scope_default": "delta_plus_smoke",
+            "params": {
+              "payment_mode": "wechat_qr"
+            },
+            "overrides": []
+          },
+          {
+            "variant_key": "ch-1008",
+            "name": "渠道 1008 推广包",
+            "extends": "promo-base",
+            "test_scope_default": "delta_plus_smoke",
+            "params": {
+              "channel_id": "1008",
+              "boot_limit_ms": 2500
+            },
+            "overrides": [
+              {
+                "op": "add",
+                "case_key": "clean-install-boot",
+                "checkpoint": {
+                  "checkpoint_key": "cp-ch1008-tag",
+                  "title": "校验渠道标识 {{params.channel_id}}",
+                  "expected": "配置文件 channel_id == {{params.channel_id}}",
+                  "verify_type": "file",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": false,
+                  "smoke": false
+                }
+              }
+            ]
+          }
+        ],
         "stages": [
           {
             "stage_key": "stage-install-serial",
@@ -435,30 +769,65 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/test-suites/import"
             "stage_order": 10,
             "mode": "serial",
             "failure_policy": "block_immediately",
+            "smoke": true,
             "cases": [
               {
                 "case_key": "clean-install-boot",
-                "title": "全新安装并冷启动进入主界面",
+                "title": "全新安装、冷启动与渠道付费核验",
                 "priority": 0,
+                "smoke": true,
                 "required_capabilities": ["macos"],
-                "instructions": "卸载旧版后静默安装新包，冷启动应用并记录首屏耗时。",
-                "expected_criteria": {
-                  "passed": "首屏正常渲染且耗时 < 2000ms",
-                  "warning": "首屏正常渲染但耗时介于 2000ms~3500ms",
-                  "failed": "安装失败、崩溃或首屏耗时 > 3500ms"
-                }
+                "checkpoints": [
+                  {
+                    "checkpoint_key": "cp-boot-speed",
+                    "title": "冷启动耗时达标",
+                    "expected": "冷启动首屏耗时 <= {{params.boot_limit_ms}}ms",
+                    "verify_type": "telemetry",
+                    "execution_mode": "automated",
+                    "required": true,
+                    "evidence_required": true,
+                    "smoke": true
+                  },
+                  {
+                    "checkpoint_key": "cp-qr-pay",
+                    "title": "渠道真机扫码支付确认",
+                    "expected": "通过 {{params.payment_mode}} 完成 0.01 元测试单支付",
+                    "when": "params.payment_mode != \"none\"",
+                    "verify_type": "manual",
+                    "execution_mode": "manual_signoff",
+                    "required": true,
+                    "evidence_required": false,
+                    "smoke": false
+                  }
+                ]
               }
             ]
           },
           {
             "stage_key": "stage-regression-parallel",
-            "name": "核心特性并行回归（跑完本阶段再阻断）",
+            "name": "核心特性并行回归（非冒烟、无渠道差异时在 delta_plus_smoke 中自动裁剪）",
             "stage_order": 20,
             "mode": "parallel",
             "failure_policy": "finish_stage_then_block",
+            "smoke": false,
             "cases": [
-              { "case_key": "export-pdf", "title": "导出 PDF 报告", "priority": 1 },
-              { "case_key": "export-csv", "title": "导出 CSV 报表", "priority": 1 }
+              {
+                "case_key": "export-pdf",
+                "title": "导出 PDF 报告",
+                "priority": 1,
+                "smoke": false,
+                "checkpoints": [
+                  {
+                    "checkpoint_key": "cp-pdf-nonempty",
+                    "title": "生成非空 PDF 文件",
+                    "expected": "输出文件字节数 > 1024 且含 %PDF- 头",
+                    "verify_type": "file",
+                    "execution_mode": "automated",
+                    "required": true,
+                    "smoke": false
+                  }
+                ]
+              }
             ]
           }
         ]
@@ -466,7 +835,32 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/test-suites/import"
     ]
   }'
 
-# 2. 为新构建创建 Round 1 Test Run（MCP JSON-RPC: create_test_run）
+# 2a. 只读派生预览 — full 全量范围（MCP JSON-RPC: preview_derived_suite）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 20,
+    "method": "tools/call",
+    "params": {
+      "name": "preview_derived_suite",
+      "arguments": {
+        "suite_id": "<SUITE_UUID>",
+        "variant_key": "ch-1008",
+        "scope": "full"
+      }
+    }
+  }'
+
+# 2b. 只读派生预览 — delta_plus_smoke 精准裁剪范围（pruned_stage_keys 将包含 stage-regression-parallel）
+curl -fsS -X POST "${AGENT_PM_URL}/api/test-suites/<SUITE_UUID>/preview-derived" \
+  -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"variant_key":"ch-1008","scope":"delta_plus_smoke"}'
+
+# 3. 为渠道 1008 新构建发起 Round 1 Test Run（MCP JSON-RPC: create_test_run + variant_key / scope / spec_ref）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -480,19 +874,22 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
       "arguments": {
         "project_id": "<PROJECT_ID>",
         "suite_id": "desktop-release-gate",
+        "variant_key": "ch-1008",
+        "scope": "delta_plus_smoke",
+        "spec_ref": "spec/channels/ch-1008-v2.4.md",
         "artifact": {
           "version": "2.4.0",
           "build_number": "2401",
-          "channel": "rc",
-          "installer_url": "https://artifacts.example.invalid/builds/app-2.4.0-2401.dmg",
-          "commits": [{ "repo": "desktop-app", "sha": "a1b2c3d4", "message": "chore: cut 2.4.0-rc1" }]
+          "channel": "ch-1008",
+          "installer_url": "https://artifacts.example.invalid/builds/app-2.4.0-2401-ch1008.dmg",
+          "commits": [{ "repo": "desktop-app", "sha": "a1b2c3d4", "message": "chore: cut 2.4.0-rc1 ch-1008" }]
         },
-        "note": "2.4.0 RC1 首次提测"
+        "note": "2.4.0 RC1 渠道 1008 差量+冒烟提测"
       }
     }
   }'
 
-# 3. 阻断后从失败执行项创建修复 Ticket（MCP JSON-RPC: create_task + source_test_execution_id，内置 409 防重）
+# 4. 阻断后消费 failed_checkpoints[] 创建精准修复 Ticket（MCP JSON-RPC: create_task + source_test_execution_id，内置 409 防重）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -505,18 +902,19 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
       "name": "create_task",
       "arguments": {
         "project_id": "<PROJECT_ID>",
-        "title": "修复导出模块共享编码器空指针导致 PDF/CSV 导出失败",
+        "title": "修复渠道 ch-1008 配置文件写入错误 channel_id",
+        "description": "来自 TR-SV-1 (variant=ch-1008, spec_ref=spec/channels/ch-1008-v2.4.md) 失败检查点 cp-ch1008-tag：期望 channel_id == 1008，实测读取为 official。",
         "type": "bug",
         "priority": 0,
         "source_test_execution_id": "<FAILED_EXECUTION_ID_1>",
         "acceptance_criteria": [
-          { "id": "AC-1", "text": "无自定义字体表时导出 PDF 与 CSV 均成功且文件非空" }
+          { "id": "AC-1", "text": "ch-1008 安装包落盘配置文件中 channel_id 严格等于 1008" }
         ]
       }
     }
   }'
 
-# 4. 将同阶段另一条同根因失败用例合并关联到同一修复 Ticket（MCP JSON-RPC: link_test_execution_task）
+# 5. 将同阶段另一条同根因失败用例合并关联到同一修复 Ticket（MCP JSON-RPC: link_test_execution_task）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -530,12 +928,12 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
       "arguments": {
         "execution_id": "<FAILED_EXECUTION_ID_2>",
         "task_key": "<CREATED_FIX_TASK_KEY>",
-        "note": "与 export-pdf 共享同一编码器初始化根因"
+        "note": "共享同一渠道配置生成根因"
       }
     }
   }'
 
-# 5. 研发修复重出包后发起 Round 2 重测（MCP JSON-RPC: rerun_test_run）
+# 6. 研发修复重出包后发起 Round 2 重测（MCP JSON-RPC: rerun_test_run，可继承或切 scope="full" 封板）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -549,16 +947,17 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
       "arguments": {
         "parent_run_id": "<ROUND_1_TEST_TASK_ID>",
         "rerun_mode": "full",
+        "scope": "full",
         "version": "2.4.0",
         "build_number": "2402",
-        "installer_url": "https://artifacts.example.invalid/builds/app-2.4.0-2402.dmg",
+        "installer_url": "https://artifacts.example.invalid/builds/app-2.4.0-2402-ch1008.dmg",
         "commits": ["e5f6a7b8"],
-        "note": "合入修复单后 RC2 全量回归"
+        "note": "合入修复单后 RC2 全量封板回归"
       }
     }
   }'
 
-# 6. 查询版本完整测试与修复单谱系，确认 release_qualified 与 warnings_summary（MCP JSON-RPC: get_test_run_lineage）
+# 7. 查询版本完整测试与修复单谱系，确认 release_qualified 与 warnings_summary（MCP JSON-RPC: get_test_run_lineage）
 curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   -H "Authorization: Bearer ${AGENT_PM_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -707,7 +1106,12 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **Test Hub `TestCaseOutcome`**：`passed | warning | failed`
 - **Test Hub `TestRunStatus`（5 态）**：`queued | running | blocked | passed | passed_with_warnings`
 - **Test Hub `TestStageStatus`（7 态）**：`pending | running | converging_to_block | passed | passed_with_warnings | failed | skipped`
-- **Test Hub `TestExecutionStatus`（6 态）**：`pending | running | passed | warning | failed | skipped`
+- **Test Hub `TestExecutionStatus`（7 态）**：`pending | running | waiting_for_human | passed | warning | failed | skipped`
+- **Test Hub `TestCheckpointVerifyType`（12 类）**：`registry | file | service | process | ui_state | popup | ui_geometry | telemetry | network | command | manual | other`
+- **Test Hub `TestCheckpointExecutionMode`**：`automated | manual_signoff`
+- **Test Hub `TestCheckpointResultStatus`**：`passed | warning | failed | skipped`
+- **Test Hub `TestVariantScope`**：`full | delta_plus_smoke`
+- **Test Hub `TestDerivationSource`**：`base | overridden | added | not_applicable_by_variant`
 - **Test Hub `ClaimTestCaseStatus`（4 态）**：`assigned | wait_dependencies | pipeline_blocked | run_completed`
 - **Test Hub `TestArtifactKind`（6 类）**：`screenshot | storyboard | video | log | report_json | other`
 
@@ -718,22 +1122,25 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   - `INVALID_DEPENDENCY`（`depends_on` 指向不存在用例、后置阶段、同串行阶段后置用例，或并行阶段存在循环依赖）
   - `DUPLICATE_KEY`（批量导入 JSON 内存在重复 `suite_key` / `stage_key` / `case_key`）
   - `PARENT_RUN_REQUIRED` / `PARENT_RUN_MISMATCH`（`from_failed` 或 `rerun` 缺少/不匹配 `parent_run_id`）
-  - `INVALID_ARTIFACT_IDS`（`report_test_result` 传入未知或跨执行项的 `artifact_ids`）
+  - `INVALID_ARTIFACT_IDS`（`report_test_result` 或 `pause_test_execution_for_human` 传入未知或跨执行项的 `artifact_ids`）
   - `EMPTY_ATTACHMENT` / `EMPTY_ARTIFACT` / `MISSING_FILE`（上传空文件或缺失 `file` 字段）
   - `SUBMISSION_PROJECT_MISMATCH` / `TEST_EXECUTION_PROJECT_MISMATCH` / `TEST_RUN_PROJECT_MISMATCH` / `TASK_PROJECT_MISMATCH` / `SOURCE_TEST_MISMATCH`（关联实体跨项目或归属不一致）
 - **`401`**：`UNAUTHORIZED` / `INVALID_CREDENTIALS`（缺失或无效的 Bearer Token / Session Cookie）
 - **`403`**：
-  - `FORBIDDEN`（角色越权，如 `worker` 访问模板/收件箱/谱系/审计，或 `member` 执行写操作/领单）
+  - `FORBIDDEN`（角色越权，如 `worker` 访问模板/`preview_derived_suite`/`resume_test_execution_from_human`/收件箱/谱系/审计，或 `member` 执行写操作/领单/挂起/恢复）
   - `PROJECT_SCOPE_DENIED`（Token 或用户的 `project_ids` 未授权目标项目）
-- **`404`**：`PROJECT_NOT_FOUND` / `TASK_NOT_FOUND` / `SUBMISSION_NOT_FOUND` / `ATTACHMENT_NOT_FOUND` / `TEST_SUITE_NOT_FOUND` / `TEST_STAGE_NOT_FOUND` / `TEST_CASE_NOT_FOUND` / `TEST_RUN_NOT_FOUND` / `TEST_EXECUTION_NOT_FOUND` / `TEST_ARTIFACT_NOT_FOUND` / `ARTIFACT_FILE_MISSING`
+- **`404`**：`PROJECT_NOT_FOUND` / `TASK_NOT_FOUND` / `SUBMISSION_NOT_FOUND` / `ATTACHMENT_NOT_FOUND` / `TEST_SUITE_NOT_FOUND` / `TEST_STAGE_NOT_FOUND` / `TEST_CASE_NOT_FOUND` / `TEST_RUN_NOT_FOUND` / `TEST_EXECUTION_NOT_FOUND` / `TEST_ARTIFACT_NOT_FOUND` / `VARIANT_NOT_FOUND` / `ARTIFACT_FILE_MISSING`
 - **`405`**：`/mcp` 收到非 `POST` 请求（返回 `Allow: POST`）
 - **`409`**（状态机或并发/防重冲突）：
   - 研发任务与收件箱：并发领单冲突、槽位已满、`SUBMISSION_ALREADY_IN_REVIEW`、`SUBMISSION_WITHDRAWN`、`SUBMISSION_NOT_EDITABLE`、`SUBMISSION_NOT_WITHDRAWABLE`、`INVALID_SUBMISSION_TRANSITION`
-  - Test Hub：`TEST_SUITE_EXISTS`、`TEST_STAGE_EXISTS`、`TEST_CASE_EXISTS`、`TEST_SUITE_DISABLED`、`PARENT_SUITE_MISMATCH`、`PARENT_NOT_BLOCKED`（对非 `blocked` 父轮次请求 `from_failed`）、`CLAIM_CONFLICT`、`EXECUTION_NOT_RUNNING`、`LEASE_NOT_EXPIRED`（未过期且 `force=false`）、`EXECUTION_NOT_ATTACHABLE`（对 `pending`/`skipped`/`inherited` 传证据）、`EXECUTION_NOT_FAILED`（对非 `failed` 执行项建修复单或绑单）、`TASK_CANCELED`（试图绑定已取消 Ticket）、**`DUPLICATE_TEST_FIX_TASK`**（失败执行项已关联活跃修复单，防重拦截）
+  - Test Hub：`TEST_SUITE_EXISTS`、`TEST_STAGE_EXISTS`、`TEST_CASE_EXISTS`、`TEST_SUITE_DISABLED`、`PARENT_SUITE_MISMATCH`、`PARENT_NOT_BLOCKED`（对非 `blocked` 父轮次请求 `from_failed`）、`CLAIM_CONFLICT`、`EXECUTION_NOT_RUNNING`、**`EXECUTION_WAITING_FOR_HUMAN`**（定向回收处于 `waiting_for_human` 的执行项被拒）、**`EXECUTION_NOT_WAITING_FOR_HUMAN`**（对非 `waiting_for_human` 执行项调用 `resume`）、`LEASE_NOT_EXPIRED`（未过期且 `force=false`）、`EXECUTION_NOT_ATTACHABLE`（对 `pending`/`skipped`/`inherited` 传证据）、`EXECUTION_NOT_FAILED`（对非 `failed` 执行项建修复单或绑单）、`TASK_CANCELED`（试图绑定已取消 Ticket）、**`DUPLICATE_TEST_FIX_TASK`**（失败执行项已关联活跃修复单，防重拦截）
 - **`413`**：`ATTACHMENT_TOO_LARGE`（问题收件箱附件 > 10MB）| `ARTIFACT_TOO_LARGE`（研发 Run 或 Test Hub 跑测证据附件 > 25MB）
-- **`415`**：`UNSUPPORTED_MEDIA_TYPE` / `UNSUPPORTED_ATTACHMENT_TYPE` / `UNSUPPORTED_ARTIFACT_TYPE` / `UNSUPPORTED_ARTIFACT_CONTENT_TYPE`（非 `multipart/form-data` / `application/json`，扩展名/MIME 不在图片/视频/文本白名单内，或对二进制/图片附件请求 `/api/artifacts/:id/content`）
-- **`422`**：
+- **`415`**：`UNSUPPORTED_MEDIA_TYPE` / `UNSUPPORTED_ATTACHMENT_TYPE` / `UNSUPPORTED_ARTIFACT_TYPE` / `UNSUPPORTED_ARTIFACT_CONTENT_TYPE`（非 `multipart/form-data` / `application/json`，扩展名/MIME 不在图片/视频/文本白名单内，或对二进制/图片附件请求 `/api/artifacts/:id/content` 或 `/api/test-artifacts/:id/content`）
+- **`422`**（敏感扫描、派生引擎与检查点防漏测硬门禁）：
   - `SECRET_LEAK_DETECTED`（命中敏感信息扫描：API Key、`apm_*` 真实令牌、私钥、含密码连接串等）
-  - `TEST_SUITE_EMPTY`（创建 Test Run 时套件无任何已启用用例）
+  - `TEST_SUITE_EMPTY`（创建 Test Run 时当前变体/范围下无任何适用用例）
   - `TEST_TEMPLATE_INVALID`（冻结快照时依赖图校验不合法）
+  - `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `DUPLICATE_VARIANT_KEY` / `INVALID_VARIANT_OVERRIDE`
+  - `DUPLICATE_CHECKPOINT_KEY` / `INVALID_WHEN_EXPRESSION` / `UNRESOLVED_TEMPLATE_PARAM`
+  - `CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`
 - **`429`**：`TOO_MANY_ATTEMPTS`（登录接口触发账号或 IP 频率限制）

@@ -7,7 +7,7 @@ description: >-
   pipelines & multi-round reruns, linking failed test executions to fix tickets,
   and relaying real-device verification feedback. Does NOT execute repo code,
   claim agent coding runs, or audit worker reports.
-version: 1.1.0
+version: 1.2.0
 platforms: [macos, windows, linux]
 metadata:
   hermes:
@@ -21,9 +21,9 @@ prerequisites:
 
 面向 **Hermes（飞书/聊天机器人）、Antigravity、Claude Code、Codex、打包/发版机器人与 AI 分拣 Agent** 的轻量单据与测试管理入口技能。自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持：
 - 结构化提单（含 `--source-submission-id` 问题溯源与 `--source-test-*` 失败用例双向关联及 `409` 防重）；
-- 项目态势查询（含待审问题数 `pending_submissions_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs` 与未关联失败项 `unlinked_failed_executions`）；
+- 项目态势查询（含待审问题数 `pending_submissions_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联失败项 `unlinked_failed_executions` 与等待人工配合 `waiting_human_executions`）；
 - 问题收件箱查询、附件读取与 7 态审核结论回写；
-- **Test Hub 流水线套件查询/导入/导出、发起发版测试、实时状态与 JSON 报告导出、同根因失败手动绑单、多轮重测（`full` / `from_failed`）与版本测试谱系（`lineage`）查询**；
+- **Test Hub 流水线套件查询/导入/导出、Base+Variant 派生预览（`test-suite-preview`）、按 `--variant`/`--scope`/`--spec-ref` 发起与重测、实时状态与检查点统计导出、人工配合挂起与恢复（`test-execution-pause` / `test-execution-resume`）、同根因失败手动绑单、多轮重测（`full` / `from_failed`）与版本测试谱系（`lineage`）查询**；
 - 转达人类真机验收反馈（`verified` / `reopen` / `file_bug`）。
 
 ---
@@ -34,7 +34,7 @@ prerequisites:
   1. 在指定项目中创建结构化 Ticket（需求 / 优化 / Bug / 杂项），支持通过 `--source-submission-id` / `--reporter-name` 透传原始提交人，或通过 `--source-test-execution-id`（或 `--source-test-run-id` + `--source-test-case-key`）绑定失败测试用例；
   2. 查询项目整体队列、运行中 Agent、Test Hub 活跃/阻断/未关联失败态势，以及单条 Ticket 详情（含 `linked_test_executions`、实现差异与待真机清单）；
   3. 按 Token 的 `project_ids` 权限查询问题收件箱（`submissions` / `submission-get` / `submission-attachment`）并回写审核结论（`submission-review`）；
-  4. 按 Token 的 `project_ids` 权限管理与查询 Test Hub（`test-suites` / `test-suite-get` / `test-suite-import` / `test-suite-export` / `test-runs` / `test-run-create` / `test-run-status` / `test-run-rerun` / `test-run-lineage` / `test-link-task`）；
+  4. 按 Token 的 `project_ids` 权限管理与查询 Test Hub（`test-suites` / `test-suite-get` / `test-suite-preview`［别名 `preview-derived`］ / `test-suite-import` / `test-suite-export` / `test-runs` / `test-run-create` / `test-run-status` / `test-run-rerun` / `test-run-lineage` / `test-link-task` / `test-execution-pause` / `test-execution-resume`）；
   5. 仅在人类明确表态后，转达真机验收反馈（`verified` / `reopen` / `file_bug`）。
 - **严格禁止的事**：
   - 严禁调用 `claim_task`、`heartbeat_run`、`submit_run_report`、`submit_audit_verdict`、`recover_stale_run`；
@@ -59,8 +59,8 @@ prerequisites:
 3. 项目目录兜底：`./.local/agent-pm.json`。
 
 **推荐 Token 最小权限**：
-- **提单 + 查进度 + 问题收件箱分拣 + Test Hub 套件管理/发起测试/重测/绑单/查谱系**：签发 **`orchestrator`** 角色 Token（强烈建议限定目标 `project_ids`；越权访问其他项目服务端直接返回 `403 PROJECT_SCOPE_DENIED`）；
-- **仅查询单轮跑测状态（`test-run-status`）**：`worker` / `orchestrator` / `admin` 均可；但 `worker` 调用 `test-suites`、`test-runs`、`test-run-lineage`、重测或收件箱接口均会返回 `403 FORBIDDEN`；
+- **提单 + 查进度 + 问题收件箱分拣 + Test Hub 套件管理/派生预览/发起测试/重测/人工恢复放行（`test-execution-resume`）/绑单/查谱系**：签发 **`orchestrator`** 角色 Token（强烈建议限定目标 `project_ids`；越权访问其他项目服务端直接返回 `403 PROJECT_SCOPE_DENIED`）；
+- **单轮跑测状态查询（`test-run-status`）与人工配合挂起（`test-execution-pause`）**：`worker` / `orchestrator` / `admin` 均可；但 `worker` 调用 `test-suites`、`test-suite-preview`、`test-runs`、`test-run-lineage`、`test-execution-resume`、重测或收件箱接口均会返回 `403 FORBIDDEN`；
 - **代为转达真机反馈（`feedback` 子命令）**：服务端限制仅 **`admin`** 角色可调用。
 
 ---
@@ -125,9 +125,10 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" status --project <PROJECT_ID>
 1. **运行中 Agent**（`active_runs` / `stale_runs`）
 2. **待审问题收件箱**（`pending_submissions_count`）
 3. **Test Hub 发版测试态势**：
-   - `active_test_runs`（在跑测试单号 `test_task_id`、版本、当前阶段、完成百分比、`stale_executions_count`、`pending_block`）
-   - `blocked_test_runs`（阻断且未发起下一轮重测的测试单号、阻断阶段、`failed_count`、`unlinked_failed_count`）
-   - `unlinked_failed_executions`（尚未关联修复单的失败用例列表，`> 0` 时提醒建单或绑单）
+   - `waiting_human_executions`（**最高优先**：处于 `waiting_for_human` 挂起态、等待人工介入的执行项，含 `test_task_id`、`execution_id`、`case_key`、`checkpoint_key`、`instruction_for_human`、`artifact_urls`、`remaining_lease_seconds`、`variant_key`、`spec_ref`）
+   - `active_test_runs`（在跑测试单号 `test_task_id`、版本、`variant_key`/`spec_ref`/`scope`、当前阶段、完成百分比、`checkpoint_stats`、`waiting_human_count`、`stale_executions_count`、`pending_block`）
+   - `blocked_test_runs`（阻断且未发起下一轮重测的测试单号、阻断阶段、`variant_key`/`scope`、`failed_count`、`unlinked_failed_count`、`checkpoint_stats`、`failed_checkpoints[]`）
+   - `unlinked_failed_executions`（尚未关联修复单的失败用例列表及逐条 `failed_checkpoints[]`，`> 0` 时提醒建单或绑单）
 4. **待真机试测**（`awaiting_device_test`） / **待审核**（`pending_audit`） / **待派发**（`dispatchable`） / **阻塞**（`blocked`）
 
 ### B. 查单条 Ticket 详情
@@ -171,34 +172,63 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-suite-import --project <PROJECT_I
 
 # 导出整个项目或单个套件为兼容导入的 JSON（agent-pm.test-suites/v1）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-suite-export --project <PROJECT_ID> --suite <SUITE_KEY_OR_UUID> --out /tmp/suite-export.json
+
+# Base+Variant 只读派生预览（支持别名 preview-derived；预览 full 或 delta_plus_smoke 裁剪结果与 changed_params）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-suite-preview \
+  --project <PROJECT_ID> \
+  --suite <SUITE_KEY_OR_UUID> \
+  --variant ch-1008 \
+  --scope delta_plus_smoke \
+  --out /tmp/preview-ch-1008.json
 ```
 
 ### B. 发起发版测试、查询实时状态与导出测试报告
 ```bash
-# 为新出包版本创建 Test Run（冻结当前启用的阶段与用例快照，返回唯一 test_task_id 如 TR-SV-1）
+# 为新出包版本创建 Test Run（支持 --variant / --scope / --spec-ref；冻结确定值检查点快照，返回唯一 test_task_id 如 TR-SV-1）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-create \
   --project <PROJECT_ID> \
   --suite <SUITE_KEY_OR_UUID> \
   --version "2.4.0" \
   --build-number "2401" \
   --channel "rc" \
+  --variant "ch-1008" \
+  --scope "delta_plus_smoke" \
+  --spec-ref "spec/ch-1008-v2.4.md" \
   --installer-url "https://artifacts.example.invalid/builds/2.4.0-2401.dmg" \
   --commit "a1b2c3d4" \
-  --note "2.4.0 RC1 提测"
+  --note "2.4.0 RC1 渠道 1008 差量+冒烟提测"
 
 # 列出项目的历史/在跑 Test Run（可按 --suite 和 --status 过滤）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-runs --project <PROJECT_ID> --status blocked --limit 20
 
-# 查询单轮 Test Run 实时阶段进度、告警汇总（warnings_summary）、失败明细，并可选 --out 导出完整报告 JSON
+# 查询单轮 Test Run 实时阶段进度、variant/scope/spec_ref、checkpoint_stats、failed_checkpoints、waiting_human_executions 与告警汇总，并可选 --out 导出完整报告 JSON
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-status --test-task-id TR-SV-1 --out /tmp/tr-sv-1-report.json
 ```
 
-### C. 修复重出包后发起 Round N+1 重测与查询版本谱系（Lineage）
+### C. 人工配合挂起与恢复（`waiting_for_human`）
 ```bash
-# 默认 full 全量回归重测（自动继承 suite_id 与 root_run_id，round 自增为 N+1）
+# 1. 挂起执行项等待人工操作（worker/orchestrator/admin 均可调用；冻结租约倒计时 lease_expires_at = null）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-execution-pause \
+  --execution-id "<EXECUTION_UUID>" \
+  --checkpoint-key "cp-qr-pay" \
+  --instruction "请使用真机微信扫描附件中的二维码完成支付验证" \
+  --artifact-id "<QR_ARTIFACT_UUID>"
+
+# 2. 老板操作完成后恢复执行（仅 admin/orchestrator 可调用，worker 返回 403；自动恢复 lease >= 600s 并可注入人工检查点结论）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-execution-resume \
+  --execution-id "<EXECUTION_UUID>" \
+  --note "老板已完成真机扫码支付，订单号 #99102" \
+  --manual-results-file /tmp/manual-checkpoints.json
+```
+
+### D. 修复重出包后发起 Round N+1 重测与查询版本谱系（Lineage）
+```bash
+# 默认 full 全量回归重测（自动继承 suite_id、root_run_id、variant_key、spec_ref 与 scope，也可通过 --variant/--scope/--spec-ref 显式覆写）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-rerun \
   --parent-run-id TR-SV-1 \
   --rerun-mode full \
+  --scope full \
+  --spec-ref "spec/ch-1008-v2.4-final.md" \
   --version "2.4.0" \
   --build-number "2402" \
   --commit "e5f6a7b8" \
@@ -239,6 +269,7 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" feedback --key SV-12 --action file_bug
 - `MISSING_TOKEN` / 参数缺失或非法枚举（退出码 `2`）：按返回的 `error` 与 `message` 补齐配置或修正参数，**不要编造结果**。
 - `NETWORK_ERROR`（退出码 `3`）：明确告知 `agent-pm` 服务当前不可达及目标 URL。
 - `400`：参数或跨项目校验失败（如 `INVALID_FAILURE_POLICY`、`INVALID_DEPENDENCY`、`DUPLICATE_KEY`、`PARENT_RUN_REQUIRED`、`SUBMISSION_PROJECT_MISMATCH`、`TEST_EXECUTION_PROJECT_MISMATCH`、`TASK_PROJECT_MISMATCH`、`SOURCE_TEST_MISMATCH`）。
-- `403`：角色或项目作用域不足（`FORBIDDEN` 或 `PROJECT_SCOPE_DENIED`）。
-- `409`：状态或防重冲突（如 `DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
-- `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）或空/非法套件快照（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID`），脱敏或修正后再重试。
+- `403`：角色或项目作用域不足（`FORBIDDEN` 如 `worker` 调用 `test-suite-preview`/`test-execution-resume`，或 `PROJECT_SCOPE_DENIED`）。
+- `404`：目标实体不存在（含 `VARIANT_NOT_FOUND` 等）。
+- `409`：状态或防重冲突（如 `DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
+- `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）、套件模板/派生错误（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID` / `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `UNRESOLVED_TEMPLATE_PARAM` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`）或检查点防漏测门禁（`CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`），按返回 `details` 修正后再重试。

@@ -15,23 +15,23 @@ description: >-
 
 本技能定义主控（`Orchestrator`）、研发子 Agent（`Dev Worker`）与跑测子 Agent（`Test Runner Worker`）如何通过 **`agent-pm`** 完成：
 1. **研发交付闭环**：「读取态势 → 按需加载上下文 → 原子领单派发 → 自编译自测交卷 → 无代码审查三轴证据审计 → 自动放行待真机试测」；
-2. **Test Hub 正式版测试与自动修复闭环**：「导入/编排流水线 → 冻结快照创建 `TR-<PREFIX>-<SEQ>` → 多机/多 Agent 串并行跑测与证据上报 → 阻断失败自动建修复单（`409` 防重 / 同根因合并）→ 重出包发起 Round N+1 重测（`full` / `from_failed`）→ 直至 `release_qualified === true` 并复核 `warnings_summary`」。
+2. **Test Hub Spec-Driven 正式版测试与自动修复闭环**：「导入/编排 Base+Variant 流水线与 `checkpoints[]` → `preview_derived_suite` 预览 `full`/`delta_plus_smoke` 派生 → 冻结确定值检查点快照创建 `TR-<PREFIX>-<SEQ>` → 多机/多 Agent 串并行跑测与逐条检查点打卡上报（422 防漏测/防敷衍门禁；遇真机步骤调 `pause_test_execution_for_human` 冻结租约并由主控呼叫人工处理后 `resume_test_execution_from_human` 恢复）→ 阻断失败消费 `failed_checkpoints[]` 自动建精准修复单（`409` 防重 / 同根因合并）→ 重出包发起 Round N+1 重测（`full` / `from_failed`）→ 直至 `release_qualified === true` 并复核 `warnings_summary`」。
 
 ---
 
 ## 1. 连接解析与双角色 MCP 映射（零硬编码）
 
-严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。本环境已配置**两个按角色隔离的懒加载 MCP 服务**（共 **32 个 MCP 工具**，服务端按 Bearer Token 角色与 `project_ids` 强制执行 RBAC），调用时必须通过 `call_mcp_tool` 严格选对 `ServerName`：
+严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。本环境已配置**两个按角色隔离的懒加载 MCP 服务**（共 **35 个 MCP 工具**，服务端按 Bearer Token 角色与 `project_ids` 强制执行 RBAC），调用时必须通过 `call_mcp_tool` 严格选对 `ServerName`：
 
 | MCP `ServerName` | 适用角色 | 权限边界与允许调用的工具 |
 | :--- | :--- | :--- |
-| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 发版测试调度 / 人类管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单（含 `source_submission_id` 与 `source_test_*` 防重关联）、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`）、问题收件箱查询与审核回写（`list_submissions`、`get_submission_detail`、`review_submission`），以及 Test Hub 套件管理/导入导出、发起与重测 Test Run（`create_test_run`、`rerun_test_run`）、查询列表与版本谱系（`list_test_runs`、`get_test_run_lineage`）、关联修复单（`link_test_execution_task`）与回收过期跑测租约（`recover_stale_test_execution`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
-| **`agent-pm-worker`** | 研发子 Agent（Dev Worker）& 跑测子 Agent（Test Runner Worker） | 最小权限（受 Token `project_ids` 约束）：<br>• **研发 Worker**：`get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`；<br>• **跑测 Worker**：`claim_next_test_case`、`heartbeat_test_execution`、`upload_test_artifact`、`report_test_result`、`get_test_run_status`。<br>（任何模板读写、建单、审计、收件箱、重测或谱系查询服务端直接返回 `403 FORBIDDEN`。）**所有 Worker 子 Agent 只能使用此 ServerName。** |
+| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 发版测试调度 / 人类管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单（含 `source_submission_id` 与 `source_test_*` 防重关联）、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`）、问题收件箱查询与审核回写（`list_submissions`、`get_submission_detail`、`review_submission`），以及 Test Hub 套件管理/导入导出、Base+Variant 派生预览（`preview_derived_suite`）、发起与重测 Test Run（`create_test_run`、`rerun_test_run`，支持 `variant_key`/`spec_ref`/`scope`）、查询列表与版本谱系（`list_test_runs`、`get_test_run_lineage`）、关联修复单（`link_test_execution_task`）、人工配合恢复放行（`resume_test_execution_from_human`，**仅 `admin`/`orchestrator` 可调用**）与回收过期跑测租约（`recover_stale_test_execution`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
+| **`agent-pm-worker`** | 研发子 Agent（Dev Worker）& 跑测子 Agent（Test Runner Worker） | 最小权限（受 Token `project_ids` 约束）：<br>• **研发 Worker**：`get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`；<br>• **跑测 Worker**：`claim_next_test_case`、`heartbeat_test_execution`、`pause_test_execution_for_human`、`upload_test_artifact`、`report_test_result`、`get_test_run_status`。<br>（任何模板读写、`preview_derived_suite`、`resume_test_execution_from_human`、建单、审计、收件箱、重测或谱系查询服务端直接返回 `403 FORBIDDEN`。）**所有 Worker 子 Agent 只能使用此 ServerName。** |
 
 按以下优先级解析连接：
 
 1. **优先双角色 MCP（`call_mcp_tool`）**：先查看 `<mcp_servers>`，主控固定调用 `ServerName: "agent-pm-orchestrator"`，Worker 固定调用 `ServerName: "agent-pm-worker"`。
-2. **REST API 兜底（含大日志分页读取与大文件 multipart 证据上传）**：研发 Worker 优先通过 MCP `upload_run_artifact` 直接上传日志/截图证据；未挂载 MCP，或需通过 `multipart/form-data` 上传 Run 证据（`POST /api/runs/:runId/artifacts`）/ 大体积视频跑测证据（`POST /api/test-executions/:executionId/artifacts`）及流式分页读取大日志（`GET /api/artifacts/:id/content`）时，按以下顺序读取端点与凭据：
+2. **REST API 兜底（含大日志分页读取与大文件 multipart 证据上传）**：研发 Worker 优先通过 MCP `upload_run_artifact` 直接上传日志/截图证据；未挂载 MCP，或需通过 `multipart/form-data` 上传 Run 证据（`POST /api/runs/:runId/artifacts`）/ 大体积视频跑测证据（`POST /api/test-executions/:executionId/artifacts`）、查询单条执行项（`GET /api/test-executions/:executionId`）及流式分页读取大日志（`GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content`）时，按以下顺序读取端点与凭据：
    - 环境变量 `AGENT_PM_URL`（默认 `http://127.0.0.1:3200`）与 `AGENT_PM_TOKEN`；
    - 或工作区本地未入库文件 `.local/agent-pm.json`（格式：`{"url": "...", "token": "...", "project_id": "..."}`）。
    - 使用 REST 前先调 `GET /api/health`（预期返回 `{"status": "ok", ...}`）。**若服务不可达或返回 `401`/`403`，立刻如实上报并停止，严禁脑补或伪造任务状态。**
@@ -48,9 +48,10 @@ description: >-
    - `active_runs` / `stale_runs`（活跃与超时研发 Agent，携带 `task_title` / `task_type` / `task_priority` / `task_summary` / `task_reporter_name`）
    - `queues`（`dispatchable` / `pending_audit` / `awaiting_device_test` / `blocked` / `draft`）与 `counts`
    - `pending_submissions_count`（当前项目待审核的问题收件箱条目数，`> 0` 时可触发分拣流程）
-   - `active_test_runs`（处于 `queued` / `running` 的活跃 Test Run 进度、`current_stage`、`stale_executions_count`、`pending_block`）
-   - `blocked_test_runs`（处于 `blocked` 且尚未发起子轮次重测 `child_test_task_ids=[]` 的阻断测试单摘要）
-   - `unlinked_failed_executions`（所属版本谱系尚未 `release_qualified` 且尚未绑定任何修复 Ticket 的失败用例明细、报错摘要与证据下载链接）
+   - `active_test_runs`（处于 `queued` / `running` 的活跃 Test Run 进度、`variant_key`、`spec_ref`、`scope`、`current_stage`、`checkpoint_stats`、`waiting_human_count`、`stale_executions_count`、`pending_block`）
+   - `blocked_test_runs`（处于 `blocked` 且尚未发起子轮次重测 `child_test_task_ids=[]` 的阻断测试单摘要，含 `variant_key`/`spec_ref`/`scope`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`）
+   - `unlinked_failed_executions`（所属版本谱系尚未 `release_qualified` 且尚未绑定任何修复 Ticket 的失败用例明细、报错摘要、逐条 `failed_checkpoints[]` / `warning_checkpoints[]`、`variant_key`/`spec_ref`/`scope` 与证据下载链接）
+   - `waiting_human_executions`（处于 `waiting_for_human` 挂起态、等待人工介入的测试执行项列表：含 `test_task_id`、`execution_id`、`case_key`、`checkpoint_key`、`instruction_for_human`、`artifact_urls`、`paused_at`、`remaining_lease_seconds`、`variant_key`、`spec_ref`）
    - `context_index`（项目上下文目录索引：仅含 `slug` / `title` / `category` / `summary` / `tags`）
 2. **按需拉取正文**：仅针对当前任务涉及的模块/端，调用 `get_project_context(project_id, slugs?, tags?, category?)` 读取完整 Markdown 文档块。
 3. **单任务 / 单测试轮次详情**：
@@ -66,10 +67,11 @@ description: >-
 - 通过 `claim_task` 获取原子租约锁后，再启动独立子 Agent（`invoke_subagent`）干活；
 - 监控 `stale_runs`（用 `recover_stale_run` 回收）与 `active_test_runs[*].stale_executions_count`（用 `recover_stale_test_execution` 回收）；
 - **无代码审查的三轴证据审计**：**不审业务代码风格，也不拉其他 Review Agent**，仅依据报告 + 子 Agent 的原生 `transcript.jsonl` + 测试/构建产物与 `diff_summary` 核查 **合理性 / 遗漏 / 防造假**，然后调用 `submit_audit_verdict`；`decision: "pass"` 时服务端**自动将任务流转至 `done` 并标记 `human_verification = "pending"`**；
-- **Test Hub 自动修复与发版门禁闭环**：
-  1. 巡检 `blocked_test_runs` 与 `unlinked_failed_executions`；
-  2. 对独立根因失败项调用 `create_task(source_test_execution_id=...)` 自动建修复单（服务端双向回写 `linked_task_keys` 并通过 `409 DUPLICATE_TEST_FIX_TASK` 防重复建单），对同根因并行失败项调用 `link_test_execution_task` 合并关联到同一修复单；
-  3. 驱动研发修复并重出包后，调用 `rerun_test_run(parent_run_id=..., rerun_mode="full"|"from_failed", ...)` 发起 Round N+1 重测，直至 `get_test_run_lineage` 确认 `release_qualified === true`，最后输出 `warnings_summary` 供人工发版复核。
+- **Test Hub 人工协同、自动修复与发版门禁闭环**：
+  1. **最高优先级人工介入呼叫**：巡检 `snapshot.waiting_human_executions[]`，发现任何挂起项立即将 `test_task_id`、`case_key`、`checkpoint_key`、`instruction_for_human` 及二维码/截图 `artifact_urls` 推送呼叫老板配合；收到老板确认完成后，由主控调用 `resume_test_execution_from_human(execution_id, human_response_note?, manual_checkpoint_results?)` 恢复执行（租约按 `now + max(remaining_lease_seconds, 600)s` 续期，严禁对 `waiting_for_human` 调用 `recover_stale_test_execution`）；
+  2. 巡检 `blocked_test_runs` 与 `unlinked_failed_executions`，优先读取逐条 `failed_checkpoints[]`（`checkpoint_key`、`expected` vs `observed`、`artifact_urls`）与 `variant_key`/`spec_ref`/`scope`；
+  3. 对独立根因失败项调用 `create_task(source_test_execution_id=...)` 自动建精准修复单（将失败检查点期望与实测写入描述和 `acceptance_criteria`，服务端双向回写 `linked_task_keys` 并通过 `409 DUPLICATE_TEST_FIX_TASK` 防重复建单），对同根因并行失败项调用 `link_test_execution_task` 合并关联到同一修复单；
+  4. 驱动研发修复并重出包后，调用 `rerun_test_run(parent_run_id=..., rerun_mode="full"|"from_failed", variant_key?, spec_ref?, scope?, ...)` 发起 Round N+1 重测，直至 `get_test_run_lineage` 确认 `release_qualified === true`，最后输出 `warnings_summary` 供人工发版复核。
 
 ### 3.2 研发子 Agent（`Dev Worker`）职责
 1. **不审核代码，也不要让其他 Agent 参与审核**；
@@ -78,16 +80,20 @@ description: >-
 4. 实测完成后调用 `submit_run_report` 提交严格结构化报告（逐条 `requirement_matrix`、`implementation_diffs` 或 `no_diff_confirmed: true`、真实 `conversation_id`、`diff_summary`）；
 5. **严禁越权**：禁止调用 `agent-pm-orchestrator`、`submit_audit_verdict`、`recover_stale_run` 或强改任务为 `done`。
 
-### 3.3 跑测子 Agent（`Test Runner Worker`）职责与 4 条核心策略
-1. **仅凭 `test_task_id` 循环领单执行**：使用 `agent-pm-worker` 循环调用 `claim_next_test_case(test_task_id, agent_name, host, capabilities?)`：
-   - 返回 `assigned`：按冻结快照 `execution.snapshot.instructions` 与 `expected_criteria` 针对 `artifact` 执行测试 → 周期调用 `heartbeat_test_execution` 续租（若 `should_abort === true` 立即中止） → 调用 `upload_test_artifact` 上传截图/分镜图/录屏/日志拿 `artifact_ids` → 调用 `report_test_result(result="passed"|"warning"|"failed", ...)` 回报结果后继续领下一条；
-   - 返回 `wait_dependencies`：等待前置串行用例、同阶段 `depends_on` 依赖或并行阶段收敛后再试；
+### 3.3 跑测子 Agent（`Test Runner Worker`）职责、检查点打卡与人工挂起协议
+1. **仅凭 `test_task_id` 循环领单执行（Checkpoints 逐条打卡）**：使用 `agent-pm-worker` 循环调用 `claim_next_test_case(test_task_id, agent_name, host, capabilities?)`：
+   - 返回 `assigned`：读取已派生冻结的 `execution.snapshot.checkpoints[]`（所有 `{{params.*}}` 已渲染为确定值，`applicable === false` 标为 `not_applicable_by_variant` 无需上报；若为传统 0-checkpoint 用例则按 `instructions` + `expected_criteria` 执行）与 `artifact`：
+     - 逐条执行每个 `applicable === true` 的检查点，采集**真实具体的 `observed` 实测值**（禁止空串、`< 4` 字符或 `"ok"`/`"通过"`/`"正常"` 等敷衍词），`evidence_required === true` 的检查点必须先调 `upload_test_artifact` 上传证据并把 `artifact.id` 绑定到对应 `checkpoint_results[].artifact_ids`；
+     - 耗时较长时周期调用 `heartbeat_test_execution` 续租（若 `should_abort === true` 立即中止）；
+     - **遇需人工真机配合的步骤**（如手机扫码登录/支付、`execution_mode: "manual_signoff"`）：先调 `upload_test_artifact` 上传二维码/指引截图 → 调用 `pause_test_execution_for_human(execution_id, checkpoint_key?, instruction_for_human, artifact_ids?)` 将执行项置为 `waiting_for_human`（租约倒计时自动冻结，`lease_expires_at = null`，绝不触发超时回收） → 静候主控/人类处理并恢复（可通过 `GET /api/test-executions/:executionId` 或 `get_test_run_status` 观察到 `status === "running"` 且 `human_resumed === true` 后继续执行剩余步骤，人工填写的 `manual_checkpoint_results[]` 会在上报时自动合并）；
+     - 调用 `report_test_result(execution_id, result="passed"|"warning"|"failed", summary, checkpoint_results?, artifact_ids?, ...)` 回报结果（严格遵守服务端 422 防漏测/防敷衍/防假通过门禁：必填自动化检查点不可漏报、任一必填项 `failed`/`skipped` 顶层必为 `failed`、含 `warning` 顶层禁报 `passed`），完成后继续领下一条；
+   - 返回 `wait_dependencies`：等待前置串行用例（`serial_in_progress` / `waiting_for_human`）、同阶段 `depends_on` 依赖或并行阶段收敛后再试；
    - 返回 `pipeline_blocked` 或 `run_completed`：立即干净退出跑测循环。
 2. **严格遵守服务端 4 条已拍板测试策略语义**：
-   - **串行失败立即阻断**：`serial` 阶段固定 `block_immediately`，任一 `failed` 立即将 Run 置为 `blocked` 并跳过后续所有未执行用例；
-   - **并行默认跑完本阶段再阻断**：`parallel` 阶段默认 `finish_stage_then_block`（同阶段无依赖冲突用例继续跑完、一次性暴露本阶段全部失败点后再 `blocked`），可选 `fail_fast`（首个失败即刻阻断）；
-   - **`warning` 不阻断且高亮汇总**：`warning` 视为通过放行下游，全流水线无 `failed` 且含 `warning` 时终态为 `passed_with_warnings`（`release_qualified = true`），所有告警集中写入 `warnings_summary`；
-   - **多轮重测默认 `full`，支持 `from_failed`**：`rerun_test_run` 默认 `full` 全量回归；父 Run 为 `blocked` 时可选 `from_failed` 只读继承（`inherited: true`）失败阶段之前的已通过阶段并从失败阶段起续跑。
+   - **串行失败立即阻断**：`serial` 阶段固定 `block_immediately`，任一 `failed` 立即将 Run 置为 `blocked` 并跳过后续所有未执行用例；串行阶段某用例处于 `waiting_for_human` 时，后续用例等待其恢复完成；
+   - **并行默认跑完本阶段再阻断**：`parallel` 阶段默认 `finish_stage_then_block`（同阶段无依赖冲突用例继续跑完、一次性暴露本阶段全部失败点后再 `blocked`），可选 `fail_fast`（首个失败即刻阻断）；并行阶段某用例处于 `waiting_for_human` 时，同阶段其他无依赖冲突的自动化用例可继续并发认领执行，仅阶段收敛等待该挂起项完成；
+   - **`warning` 不阻断且高亮汇总**：`warning` 视为通过放行下游，全流水线无 `failed` 且含 `warning` 时终态为 `passed_with_warnings`（`release_qualified = true`），所有告警集中写入 `warnings_summary` 与 `warning_checkpoints[]`；
+   - **多轮重测默认 `full`，支持 `from_failed`**：`rerun_test_run` 默认 `full` 全量回归并自动继承父 Run 的 `variant_key` / `spec_ref` / `scope`（也可显式覆写）；父 Run 为 `blocked` 时可选 `from_failed` 只读继承（`inherited: true`）失败阶段之前的已通过阶段并从失败阶段起续跑。
 
 ---
 
@@ -95,11 +101,11 @@ description: >-
 
 | 场景 | 动作要点 | 参考文档 |
 | :--- | :--- | :--- |
-| 只读巡检态势 | 调 `get_project_snapshot`，按「活跃/超时研发 Agent → 待审问题数 → Test Hub 在跑/阻断/未建单失败项 → 待审计 → 可派发 → 待真机试测 → 阻塞」简要汇报 | [api-and-mcp.md](./references/api-and-mcp.md) |
+| 只读巡检态势 | 调 `get_project_snapshot`，按「活跃/超时研发 Agent → 等待人工配合测试（`waiting_human_executions`）→ 待审问题数 → Test Hub 在跑/阻断/未建单失败项 → 待审计 → 可派发 → 待真机试测 → 阻塞」简要汇报 | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 问题收件箱分拣审核 | `pending_submissions_count > 0` → `list_submissions` + `get_submission_detail` → `review_submission(status="in_review")` 占锁 → 查重拆解 → `create_task(source_submission_id=...)` → `review_submission` 回写结论 | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 口述/新建任务（含测试缺陷单） | 提取结构化字段调 `create_task`（来自失败测试时传 `source_test_execution_id`，享受双向关联与 `409` 防重） | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 派发研发 Worker | 先 `claim_task` 拿 `run_id`，再套模板调 `invoke_subagent` 启动子 Agent | [worker-brief-template.md](./references/worker-brief-template.md) |
-| Test Hub 跑测与多轮自动修复 | 导入/编排 Suite → `create_test_run` 拿 `TR-KEY` → 跑测 Worker 循环 `claim_next_test_case` → 阻断后建修复单/合并关联 → 重出包调 `rerun_test_run` 直至 `release_qualified === true` | [api-and-mcp.md](./references/api-and-mcp.md) |
+| Test Hub 跑测、人工协同与多轮自动修复 | 导入 Base+Variant Suite → `preview_derived_suite` 预览 → `create_test_run(variant_key/spec_ref/scope)` 拿 `TR-KEY` → 跑测 Worker 逐条检查点打卡（遇人工步骤 `pause_test_execution_for_human` → 主控呼叫老板并 `resume_test_execution_from_human`）→ 阻断后消费 `failed_checkpoints[]` 建修复单/合并关联 → 重出包调 `rerun_test_run` 直至 `release_qualified === true` | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 提交报告 / 审计 / 附件上传 | 核对必填字段、Zod 强校验与 `400`/`401`/`403`/`409`/`413`/`415`/`422` 错误码 | [api-and-mcp.md](./references/api-and-mcp.md) |
 | 开启 30 秒长期自治循环 | 加载并配合 **`agent-pm-loop`** 技能执行自续期定时器巡检 | — |
 

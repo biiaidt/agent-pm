@@ -23,6 +23,7 @@ const VALID_REVIEW_STATUSES = new Set([
 ]);
 const VALID_SORTS = new Set(['asc', 'desc']);
 const VALID_RERUN_MODES = new Set(['full', 'from_failed']);
+const VALID_SCOPES = new Set(['full', 'delta_plus_smoke']);
 const VALID_TEST_RUN_STATUSES = new Set([
   'queued',
   'running',
@@ -52,6 +53,7 @@ function parseArgs(argv) {
     'related-to',
     'linked-task',
     'commit',
+    'artifact-id',
   ]);
   const boolFlags = new Set(['json-stdin', 'help', 'all-projects']);
   const optionalBoolFlags = new Set(['prune', 'allow-duplicate-test-ticket']);
@@ -377,6 +379,8 @@ Usage:
                                         [--duplicate-of-submission ID] [--reviewer-name STR] [--json-stdin]
   node ticket-cli.mjs test-suites [--project ID]
   node ticket-cli.mjs test-suite-get --suite SUITE_ID_OR_KEY [--project ID]
+  node ticket-cli.mjs test-suite-preview --suite SUITE_ID_OR_KEY [--project ID]
+                                         [--variant VARIANT_KEY] [--scope full|delta_plus_smoke] [--out JSON_FILE]
   node ticket-cli.mjs test-suite-import [--project ID] (--file JSON_FILE | --json-stdin) [--prune [true|false]]
   node ticket-cli.mjs test-suite-export [--project ID] [--suite SUITE_ID_OR_KEY] [--out JSON_FILE]
   node ticket-cli.mjs test-runs [--project ID] [--suite SUITE_ID_OR_KEY]
@@ -384,14 +388,20 @@ Usage:
   node ticket-cli.mjs test-run-create [--project ID] --suite SUITE_ID_OR_KEY --version VER
                                       [--build-number STR] [--channel STR] [--installer-url URL] [--sha256 HEX64]
                                       [--commit SHA]... [--round N] [--parent-run-id ID_OR_TR_KEY]
-                                      [--rerun-mode full|from_failed] [--note STR] [--json-stdin]
+                                      [--rerun-mode full|from_failed] [--variant VARIANT_KEY]
+                                      [--scope full|delta_plus_smoke] [--spec-ref STR] [--note STR] [--json-stdin]
   node ticket-cli.mjs test-run-status --test-task-id TR_KEY_OR_UUID [--out JSON_FILE]
   node ticket-cli.mjs test-run-rerun --parent-run-id TR_KEY_OR_UUID [--project ID] [--rerun-mode full|from_failed]
-                                     [--round N] [--version VER] [--build-number STR] [--channel STR]
+                                     [--round N] [--variant VARIANT_KEY] [--scope full|delta_plus_smoke]
+                                     [--spec-ref STR] [--version VER] [--build-number STR] [--channel STR]
                                      [--installer-url URL] [--sha256 HEX64] [--commit SHA]... [--note STR] [--json-stdin]
   node ticket-cli.mjs test-run-lineage (--test-task-id TR_KEY_OR_UUID | [--project ID] [--root-run-id ID_OR_TR_KEY] [--version VER] [--suite SUITE_ID_OR_KEY])
                                        [--out JSON_FILE]
   node ticket-cli.mjs test-link-task --execution-id EXEC_UUID --key TASK_KEY [--note STR]
+  node ticket-cli.mjs test-execution-pause --execution-id EXEC_UUID --instruction STR
+                                           [--checkpoint-key KEY] [--artifact-id ID]... [--json-stdin]
+  node ticket-cli.mjs test-execution-resume --execution-id EXEC_UUID [--note STR]
+                                            [--manual-results-file JSON_FILE | --json-stdin]
 
 Env / Config priority:
   AGENT_PM_URL / AGENT_PM_TOKEN / AGENT_PM_DEFAULT_PROJECT
@@ -493,6 +503,9 @@ async function main() {
       blocked_test_runs: Array.isArray(snap.blocked_test_runs) ? snap.blocked_test_runs : [],
       unlinked_failed_executions: Array.isArray(snap.unlinked_failed_executions)
         ? snap.unlinked_failed_executions
+        : [],
+      waiting_human_executions: Array.isArray(snap.waiting_human_executions)
+        ? snap.waiting_human_executions
         : [],
     });
   }
@@ -947,6 +960,67 @@ async function main() {
     });
   }
 
+  if (command === 'test-suite-preview' || command === 'preview-derived') {
+    const suiteRef = String(flags.suite || flags['suite-id'] || flags.id || '').trim();
+    if (!suiteRef) {
+      fail('MISSING_SUITE', 'Pass --suite <SUITE_ID_OR_KEY>', {}, 2);
+    }
+    let targetSuiteId = suiteRef;
+    if (!UUID_RE.test(suiteRef)) {
+      const projectId = await resolveProjectId(cfg, flags.project);
+      const listData = await apiRequest(
+        cfg,
+        `/api/projects/${encodeURIComponent(projectId)}/test-suites`,
+      );
+      const suites = Array.isArray(listData?.suites) ? listData.suites : [];
+      const found = suites.find((s) => s.suite_key === suiteRef || s.id === suiteRef);
+      if (!found) {
+        fail(
+          'TEST_SUITE_NOT_FOUND',
+          `Test suite "${suiteRef}" not found in project "${projectId}"`,
+          { status: 404 },
+          1,
+        );
+      }
+      targetSuiteId = String(found.id);
+    }
+
+    const body = {};
+    const variantRef = flags.variant ?? flags['variant-key'];
+    if (variantRef !== undefined) body.variant_key = String(variantRef).trim();
+    if (flags.scope !== undefined) {
+      const sc = String(flags.scope).trim();
+      if (!VALID_SCOPES.has(sc)) {
+        fail('INVALID_SCOPE', `Invalid scope "${sc}". Use full|delta_plus_smoke.`, {}, 2);
+      }
+      body.scope = sc;
+    }
+
+    const preview = await apiRequest(
+      cfg,
+      `/api/test-suites/${encodeURIComponent(targetSuiteId)}/preview-derived`,
+      {
+        method: 'POST',
+        body,
+      },
+    );
+
+    let savedTo = null;
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(preview, null, 2)}\n`, 'utf8');
+      savedTo = outPath;
+    }
+
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...(savedTo ? { saved_to: savedTo } : {}),
+      ...preview,
+    });
+  }
+
   if (command === 'test-suite-import') {
     let rawText = '';
     if (flags.file) {
@@ -1143,6 +1217,18 @@ async function main() {
       }
       payload.rerun_mode = rm;
     }
+    const variantRef = flags.variant ?? flags['variant-key'];
+    if (variantRef !== undefined) payload.variant_key = String(variantRef).trim();
+    if (flags.scope !== undefined) {
+      const sc = String(flags.scope).trim();
+      if (!VALID_SCOPES.has(sc)) {
+        fail('INVALID_SCOPE', `Invalid scope "${sc}". Use full|delta_plus_smoke.`, {}, 2);
+      }
+      payload.scope = sc;
+    }
+    if (flags['spec-ref'] !== undefined) {
+      payload.spec_ref = String(flags['spec-ref']).trim();
+    }
     if (flags.note !== undefined) payload.note = String(flags.note);
 
     if (!payload.suite_id || !String(payload.suite_id).trim()) {
@@ -1236,6 +1322,18 @@ async function main() {
     }
     const round = parseNonNegIntFlag(flags.round, 'round', { min: 1, max: 10000 });
     if (round !== undefined) payload.round = round;
+    const variantRef = flags.variant ?? flags['variant-key'];
+    if (variantRef !== undefined) payload.variant_key = String(variantRef).trim();
+    if (flags.scope !== undefined) {
+      const sc = String(flags.scope).trim();
+      if (!VALID_SCOPES.has(sc)) {
+        fail('INVALID_SCOPE', `Invalid scope "${sc}". Use full|delta_plus_smoke.`, {}, 2);
+      }
+      payload.scope = sc;
+    }
+    if (flags['spec-ref'] !== undefined) {
+      payload.spec_ref = String(flags['spec-ref']).trim();
+    }
     if (flags.note !== undefined) payload.note = String(flags.note);
     if (flags.version !== undefined) payload.version = String(flags.version).trim();
     if (flags['build-number'] !== undefined) {
@@ -1338,6 +1436,151 @@ async function main() {
       ok: true,
       url: cfg.url,
       ...linked,
+    });
+  }
+
+  if (command === 'test-execution-pause') {
+    let payload = {};
+    if (flags['json-stdin']) {
+      const raw = (await readStdinText()).trim();
+      if (!raw) fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        fail(
+          'INVALID_STDIN_JSON',
+          'Failed to parse JSON from stdin',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        fail('INVALID_STDIN_JSON', 'Stdin JSON must be an object', {}, 2);
+      }
+    }
+
+    const executionId = String(
+      flags['execution-id'] || flags.id || payload.execution_id || '',
+    ).trim();
+    delete payload.execution_id;
+    if (!executionId) {
+      fail('MISSING_EXECUTION_ID', 'Pass --execution-id <EXECUTION_UUID>', {}, 2);
+    }
+
+    if (flags['checkpoint-key'] !== undefined) {
+      payload.checkpoint_key = String(flags['checkpoint-key']).trim();
+    }
+    const instruction = flags.instruction ?? flags['instruction-for-human'];
+    if (instruction !== undefined) {
+      payload.instruction_for_human = String(instruction);
+    }
+    if (Array.isArray(flags['artifact-id'])) {
+      payload.artifact_ids = flags['artifact-id'];
+    }
+
+    if (!payload.instruction_for_human || !String(payload.instruction_for_human).trim()) {
+      fail(
+        'MISSING_INSTRUCTION',
+        'Pass --instruction <TEXT> (or instruction_for_human in stdin JSON)',
+        {},
+        2,
+      );
+    }
+
+    const paused = await apiRequest(
+      cfg,
+      `/api/test-executions/${encodeURIComponent(executionId)}/pause-for-human`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...paused,
+    });
+  }
+
+  if (command === 'test-execution-resume') {
+    let payload = {};
+    if (flags['json-stdin']) {
+      const raw = (await readStdinText()).trim();
+      if (!raw) fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        fail(
+          'INVALID_STDIN_JSON',
+          'Failed to parse JSON from stdin',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        fail('INVALID_STDIN_JSON', 'Stdin JSON must be an object', {}, 2);
+      }
+    }
+
+    const executionId = String(
+      flags['execution-id'] || flags.id || payload.execution_id || '',
+    ).trim();
+    delete payload.execution_id;
+    if (!executionId) {
+      fail('MISSING_EXECUTION_ID', 'Pass --execution-id <EXECUTION_UUID>', {}, 2);
+    }
+
+    const noteVal = flags.note ?? flags['human-response-note'];
+    if (noteVal !== undefined) {
+      payload.human_response_note = String(noteVal);
+    }
+
+    if (flags['manual-results-file'] !== undefined) {
+      const filePath = path.resolve(String(flags['manual-results-file']));
+      if (!fs.existsSync(filePath)) {
+        fail('FILE_NOT_FOUND', `Manual results file not found: ${filePath}`, {}, 2);
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (err) {
+        fail(
+          'INVALID_MANUAL_RESULTS_JSON',
+          'Failed to parse manual checkpoint results JSON file',
+          { detail: err instanceof Error ? err.message : String(err) },
+          2,
+        );
+      }
+      if (Array.isArray(parsed)) {
+        payload.manual_checkpoint_results = parsed;
+      } else if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray(parsed.manual_checkpoint_results)
+      ) {
+        payload.manual_checkpoint_results = parsed.manual_checkpoint_results;
+      } else {
+        fail(
+          'INVALID_MANUAL_RESULTS_JSON',
+          'Expected JSON array or { "manual_checkpoint_results": [...] }',
+          {},
+          2,
+        );
+      }
+    }
+
+    const resumed = await apiRequest(
+      cfg,
+      `/api/test-executions/${encodeURIComponent(executionId)}/resume-from-human`,
+      {
+        method: 'POST',
+        body: payload,
+      },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...resumed,
     });
   }
 
