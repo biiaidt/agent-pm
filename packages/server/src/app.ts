@@ -3,11 +3,13 @@ import path from 'node:path';
 import {
   ArtifactKindSchema,
   LoginSchema,
+  SnapshotDetailLevelSchema,
   TestArtifactKindSchema,
   isSafeInlineImageArtifact,
   looksLikeSvgBytes,
   resolveArtifactMimeType,
   type ArtifactKind,
+  type SnapshotDetailLevel,
   type TestArtifactKind,
   type UserRole,
 } from '@agent-pm/shared';
@@ -411,9 +413,41 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.get('/api/projects/:id/snapshot', requireAuth, (c) => {
     const capabilities = splitCsv(c.req.query('capabilities'));
     const host = c.req.query('host') || undefined;
+
+    const detailLevelRaw = c.req.query('detail_level');
+    let detail_level: SnapshotDetailLevel | undefined;
+    if (detailLevelRaw !== undefined && detailLevelRaw !== '') {
+      const parsed = SnapshotDetailLevelSchema.safeParse(detailLevelRaw.trim().toLowerCase());
+      if (!parsed.success) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"detail_level" must be "summary" or "full"',
+        );
+      }
+      detail_level = parsed.data;
+    }
+
+    const includeAwaitingRaw = c.req.query('include_awaiting_device_test');
+    let include_awaiting_device_test: boolean | undefined;
+    if (includeAwaitingRaw !== undefined && includeAwaitingRaw !== '') {
+      const norm = includeAwaitingRaw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') {
+        include_awaiting_device_test = true;
+      } else if (norm === 'false' || norm === '0') {
+        include_awaiting_device_test = false;
+      } else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"include_awaiting_device_test" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+
     const snapshot = service.getProjectSnapshot(
       requireParam(c, 'id'),
-      { capabilities, host },
+      { capabilities, host, detail_level, include_awaiting_device_test },
       c.get('actor'),
     );
     return c.json(snapshot);

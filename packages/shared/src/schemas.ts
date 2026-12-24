@@ -40,6 +40,9 @@ export const HumanVerificationSchema = z.enum([
 ]);
 export type HumanVerification = z.infer<typeof HumanVerificationSchema>;
 
+export const SnapshotDetailLevelSchema = z.enum(['summary', 'full']);
+export type SnapshotDetailLevel = z.infer<typeof SnapshotDetailLevelSchema>;
+
 export const RunStatusSchema = z.enum([
   'claimed',
   'coding',
@@ -790,6 +793,58 @@ export interface ApiTokenDTO {
   revoked_at: string | null;
 }
 
+export type SnapshotTaskSummaryDTO = Pick<
+  TaskDTO,
+  | 'id'
+  | 'key'
+  | 'project_id'
+  | 'seq'
+  | 'title'
+  | 'type'
+  | 'priority'
+  | 'status'
+  | 'auto_dispatch'
+  | 'human_verification'
+  | 'required_capabilities'
+  | 'target_repos'
+  | 'blocked_by'
+  | 'related_to'
+  | 'active_run_id'
+  | 'retry_count'
+  | 'max_retries'
+  | 'blocked_reason'
+  | 'source_submission_id'
+  | 'source_test_run_id'
+  | 'source_test_execution_id'
+  | 'source_test_case_key'
+  | 'reporter_name'
+  | 'created_at'
+  | 'updated_at'
+  | 'completed_at'
+>;
+
+export type SnapshotPendingAuditRunSummaryDTO = Pick<
+  AgentRunDTO,
+  | 'id'
+  | 'task_id'
+  | 'task_key'
+  | 'attempt'
+  | 'host'
+  | 'agent_name'
+  | 'conversation_id'
+  | 'branch'
+  | 'model'
+  | 'status'
+  | 'started_at'
+  | 'submitted_at'
+>;
+
+export type SnapshotTaskItem = SnapshotTaskSummaryDTO | TaskDTO;
+
+export type SnapshotPendingAuditItem =
+  | { task: SnapshotTaskSummaryDTO; run: SnapshotPendingAuditRunSummaryDTO }
+  | { task: TaskDTO; run: AgentRunDTO };
+
 export interface ProjectSnapshot {
   generated_at: string;
   project: ProjectDTO;
@@ -801,11 +856,11 @@ export interface ProjectSnapshot {
   active_runs: AgentRunDTO[];
   stale_runs: AgentRunDTO[];
   queues: {
-    dispatchable: TaskDTO[];
-    pending_audit: Array<{ task: TaskDTO; run: AgentRunDTO }>;
-    awaiting_device_test: TaskDTO[];
-    blocked: TaskDTO[];
-    draft: TaskDTO[];
+    dispatchable: SnapshotTaskItem[];
+    pending_audit: SnapshotPendingAuditItem[];
+    awaiting_device_test: SnapshotTaskItem[];
+    blocked: SnapshotTaskItem[];
+    draft: SnapshotTaskItem[];
   };
   counts: Record<TaskStatus, number> & {
     awaiting_device_test: number;

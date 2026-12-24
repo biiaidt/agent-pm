@@ -24,6 +24,7 @@ const VALID_REVIEW_STATUSES = new Set([
 const VALID_SORTS = new Set(['asc', 'desc']);
 const VALID_RERUN_MODES = new Set(['full', 'from_failed']);
 const VALID_SCOPES = new Set(['full', 'delta_plus_smoke']);
+const VALID_DETAIL_LEVELS = new Set(['summary', 'full']);
 const VALID_TEST_RUN_STATUSES = new Set([
   'queued',
   'running',
@@ -56,7 +57,11 @@ function parseArgs(argv) {
     'artifact-id',
   ]);
   const boolFlags = new Set(['json-stdin', 'help', 'all-projects']);
-  const optionalBoolFlags = new Set(['prune', 'allow-duplicate-test-ticket']);
+  const optionalBoolFlags = new Set([
+    'prune',
+    'allow-duplicate-test-ticket',
+    'include-awaiting-device-test',
+  ]);
 
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -356,7 +361,7 @@ function printUsage() {
 Usage:
   node ticket-cli.mjs health [--url URL] [--config FILE]
   node ticket-cli.mjs projects [--url URL] [--config FILE]
-  node ticket-cli.mjs status [--project ID]
+  node ticket-cli.mjs status [--project ID] [--detail-level summary|full] [--include-awaiting-device-test [true|false]]
   node ticket-cli.mjs list [--project ID] [--status S] [--human-verification V] [--type T] [--reporter STR] [--search Q]
   node ticket-cli.mjs get --key TASK_KEY
   node ticket-cli.mjs create [--project ID] --title STR [--desc STR] [--type feature|improvement|bug|chore]
@@ -445,7 +450,28 @@ async function main() {
 
   if (command === 'status') {
     const projectId = await resolveProjectId(cfg, flags.project);
-    const snap = await apiRequest(cfg, `/api/projects/${encodeURIComponent(projectId)}/snapshot`);
+    const params = new URLSearchParams();
+    if (flags['detail-level'] !== undefined) {
+      const detailLevel = String(flags['detail-level']).trim().toLowerCase();
+      if (!VALID_DETAIL_LEVELS.has(detailLevel)) {
+        fail(
+          'INVALID_DETAIL_LEVEL',
+          `--detail-level must be summary or full, got "${flags['detail-level']}"`,
+          {},
+          2,
+        );
+      }
+      params.set('detail_level', detailLevel);
+    }
+    if (flags['include-awaiting-device-test'] !== undefined) {
+      const includeAwaiting = parseBoolFlag(flags['include-awaiting-device-test'], false);
+      params.set('include_awaiting_device_test', String(includeAwaiting));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const snap = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/snapshot${qs}`,
+    );
     printJson({
       ok: true,
       url: cfg.url,

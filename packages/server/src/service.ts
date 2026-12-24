@@ -14,6 +14,7 @@ import {
   RecoverStaleRunSchema,
   ResetUserPasswordSchema,
   ReviewSubmissionSchema,
+  SnapshotDetailLevelSchema,
   SubmitAuditVerdictSchema,
   SubmitRunReportSchema,
   TaskFeedbackSchema,
@@ -54,6 +55,11 @@ import {
   type RunDetailBundle,
   type RunReportDTO,
   type RunStatus,
+  type SnapshotDetailLevel,
+  type SnapshotPendingAuditItem,
+  type SnapshotPendingAuditRunSummaryDTO,
+  type SnapshotTaskItem,
+  type SnapshotTaskSummaryDTO,
   type SubmissionAttachmentDTO,
   type SubmissionCategory,
   type SubmissionDTO,
@@ -271,6 +277,54 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at === null ? null : String(row.completed_at),
+  };
+}
+
+function toTaskSummaryDTO(task: TaskDTO): SnapshotTaskSummaryDTO {
+  return {
+    id: task.id,
+    key: task.key,
+    project_id: task.project_id,
+    seq: task.seq,
+    title: task.title,
+    type: task.type,
+    priority: task.priority,
+    status: task.status,
+    auto_dispatch: task.auto_dispatch,
+    human_verification: task.human_verification,
+    required_capabilities: task.required_capabilities,
+    target_repos: task.target_repos,
+    blocked_by: task.blocked_by,
+    related_to: task.related_to,
+    active_run_id: task.active_run_id,
+    retry_count: task.retry_count,
+    max_retries: task.max_retries,
+    blocked_reason: task.blocked_reason,
+    source_submission_id: task.source_submission_id,
+    source_test_run_id: task.source_test_run_id,
+    source_test_execution_id: task.source_test_execution_id,
+    source_test_case_key: task.source_test_case_key,
+    reporter_name: task.reporter_name,
+    created_at: task.created_at,
+    updated_at: task.updated_at,
+    completed_at: task.completed_at,
+  };
+}
+
+function toPendingAuditRunSummaryDTO(run: AgentRunDTO): SnapshotPendingAuditRunSummaryDTO {
+  return {
+    id: run.id,
+    task_id: run.task_id,
+    task_key: run.task_key,
+    attempt: run.attempt,
+    host: run.host,
+    agent_name: run.agent_name,
+    conversation_id: run.conversation_id,
+    branch: run.branch,
+    model: run.model,
+    status: run.status,
+    started_at: run.started_at,
+    submitted_at: run.submitted_at,
   };
 }
 
@@ -943,10 +997,31 @@ export class AgentPmService {
 
   getProjectSnapshot(
     projectId: string,
-    filters: { capabilities?: string[]; host?: string },
+    filters: {
+      capabilities?: string[];
+      host?: string;
+      detail_level?: SnapshotDetailLevel;
+      include_awaiting_device_test?: boolean;
+    },
     actor: AuthActor,
   ): ProjectSnapshot {
     assertProjectAccess(actor, projectId);
+    const detailLevel: SnapshotDetailLevel =
+      filters.detail_level === undefined
+        ? 'summary'
+        : parseOrThrow(SnapshotDetailLevelSchema, filters.detail_level);
+    if (
+      filters.include_awaiting_device_test !== undefined &&
+      typeof filters.include_awaiting_device_test !== 'boolean'
+    ) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        '"include_awaiting_device_test" must be a boolean',
+      );
+    }
+    const includeAwaitingDeviceTest = filters.include_awaiting_device_test ?? false;
+
     const project = toProjectDTO(this.requireProjectRow(projectId));
     const now = nowIso();
     const nowMs = Date.parse(now);
@@ -1064,6 +1139,19 @@ export class AgentPmService {
     const pendingSubmissionsCount = pendingSubRow ? Number(pendingSubRow.cnt) : 0;
     const testHubSnapshot = buildTestHubProjectSnapshot(this.db, projectId, nowMs);
 
+    const formatTask = (task: TaskDTO): SnapshotTaskItem =>
+      detailLevel === 'full' ? task : toTaskSummaryDTO(task);
+    const formatPendingAudit = (item: {
+      task: TaskDTO;
+      run: AgentRunDTO;
+    }): SnapshotPendingAuditItem =>
+      detailLevel === 'full'
+        ? item
+        : {
+            task: toTaskSummaryDTO(item.task),
+            run: toPendingAuditRunSummaryDTO(item.run),
+          };
+
     return {
       generated_at: now,
       project,
@@ -1075,11 +1163,13 @@ export class AgentPmService {
       active_runs: activeRuns,
       stale_runs: staleRuns,
       queues: {
-        dispatchable,
-        pending_audit: pendingAudit,
-        awaiting_device_test: awaitingDeviceTest,
-        blocked,
-        draft,
+        dispatchable: dispatchable.map(formatTask),
+        pending_audit: pendingAudit.map(formatPendingAudit),
+        awaiting_device_test: includeAwaitingDeviceTest
+          ? awaitingDeviceTest.map(formatTask)
+          : [],
+        blocked: blocked.map(formatTask),
+        draft: draft.map(formatTask),
       },
       counts,
       pending_submissions_count: pendingSubmissionsCount,

@@ -12,6 +12,7 @@ import {
   RepoDiffSummarySchema,
   RequirementMatrixItemSchema,
   ReviewableSubmissionStatusSchema,
+  SnapshotDetailLevelSchema,
   TaskStatusSchema,
   TaskTypeSchema,
   TestResultSchema,
@@ -97,15 +98,23 @@ export function createMcpServer(
     'get_project_snapshot',
     {
       description:
-        'Return compact orchestrator snapshot: capacity, active/stale runs, dispatchable/pending_audit/awaiting_device_test/blocked/draft queues, counts, pending_submissions_count, context_index, plus Test Hub active_test_runs, blocked_test_runs, and unlinked_failed_executions.',
+        'Return compact orchestrator snapshot: capacity, active/stale runs, queues (default detail_level="summary" with lightweight task/run fields excluding description & acceptance_criteria; queues.awaiting_device_test defaults to [] unless include_awaiting_device_test=true while counts.awaiting_device_test stays exact; pass detail_level="full" for legacy full records), counts, pending_submissions_count, context_index, plus Test Hub active_test_runs, blocked_test_runs, unlinked_failed_executions, and waiting_human_executions.',
       inputSchema: {
         project_id: z.string().min(1),
         capabilities: z.array(z.string()).optional(),
         host: z.string().optional(),
+        detail_level: SnapshotDetailLevelSchema.optional(),
+        include_awaiting_device_test: z.boolean().optional(),
       },
     },
-    async ({ project_id, capabilities, host }) =>
-      runTool(() => service.getProjectSnapshot(project_id, { capabilities, host }, actor)),
+    async ({ project_id, capabilities, host, detail_level, include_awaiting_device_test }) =>
+      runTool(() =>
+        service.getProjectSnapshot(
+          project_id,
+          { capabilities, host, detail_level, include_awaiting_device_test },
+          actor,
+        ),
+      ),
   );
 
   // 3. get_project_context

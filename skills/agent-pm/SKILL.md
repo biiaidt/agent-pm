@@ -43,10 +43,10 @@ description: >-
 
 严禁一次性拉取并常驻项目的全部历史需求、全部文档块或全部历史测试执行明细：
 
-1. **先读轻量快照**：总是先调用 `get_project_snapshot(project_id, capabilities?, host?)`，一次获取全局研发与测试态势：
+1. **先读轻量快照**：总是先调用 `get_project_snapshot(project_id, capabilities?, host?, detail_level?, include_awaiting_device_test?)`，默认以 **`detail_level="summary"` + `include_awaiting_device_test=false`** 瘦身模式返回全局研发与测试态势（需要展开待真机试测列表或历史全文时再显式传 `include_awaiting_device_test=true` / `detail_level="full"`）：
    - `capacity`（`active_count` / `max_concurrency` / `available_slots`）
    - `active_runs` / `stale_runs`（活跃与超时研发 Agent，携带 `task_title` / `task_type` / `task_priority` / `task_summary` / `task_reporter_name`）
-   - `queues`（`dispatchable` / `pending_audit` / `awaiting_device_test` / `blocked` / `draft`）与 `counts`
+   - `queues`（`dispatchable` / `pending_audit` / `awaiting_device_test`［默认 `[]`］ / `blocked` / `draft`，默认仅含调度/查重/排序轻量摘要字段，剔除长文本 `description` 与 `acceptance_criteria`）与 `counts`（`counts.awaiting_device_test` 始终保持真实准确总数）
    - `pending_submissions_count`（当前项目待审核的问题收件箱条目数，`> 0` 时可触发分拣流程）
    - `active_test_runs`（处于 `queued` / `running` 的活跃 Test Run 进度、`variant_key`、`spec_ref`、`scope`、`current_stage`、`checkpoint_stats`、`waiting_human_count`、`stale_executions_count`、`pending_block`）
    - `blocked_test_runs`（处于 `blocked` 且尚未发起子轮次重测 `child_test_task_ids=[]` 的阻断测试单摘要，含 `variant_key`/`spec_ref`/`scope`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`）

@@ -4,7 +4,7 @@
 
 ## 核心能力
 
-- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 仅拉取轻量态势（含 `active_runs` / `stale_runs` 轻量任务预览字段、`pending_submissions_count`，以及 Test Hub 活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联缺陷单的失败项 `unlinked_failed_executions` 与等待人工介入的 `waiting_human_executions`）及 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
+- **多项目与渐进式上下文（Progressive Disclosure）**：主控 AI 通过 `get_project_snapshot` 默认以 `detail_level=summary` + `include_awaiting_device_test=false` 瘦身模式拉取轻量态势（默认剔除长文本 `description`/`acceptance_criteria` 并排除已完成待真机试测全文，`counts.awaiting_device_test` 保持准确总数；支持按需传 `detail_level=full` 或 `include_awaiting_device_test=true` 完整展开；含 `active_runs` / `stale_runs` 轻量任务预览字段、`pending_submissions_count`，以及 Test Hub 活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联缺陷单的失败项 `unlinked_failed_executions` 与等待人工介入的 `waiting_human_executions`）及 `context_index`，按需通过 `get_project_context` 读取模块架构、需求与红线。
 - **问题收件箱（Submission）与 AI 分拣审核闭环**：多用户成员可在 Web 端提交问题与截图/日志附件（单文件上限 10MB、文本附件自动敏感扫描），经 7 态审核状态机（`pending_review` / `in_review` / `approved` / `rejected` / `already_resolved` / `duplicate` / `withdrawn`）流转；具备项目 `project_ids` 权限的 AI 分拣 Agent 可通过 MCP / REST / CLI 拉取待审队列、查重拆解、调用 `create_task(source_submission_id)` 建正式单并透传原始提交人，再回写审核结论。
 - **原子领单与租约回收**：`claim_task` 使用 SQLite `BEGIN IMMEDIATE` 原子抢占锁 + 并发上限控制 + `lease_expires_at` 租约 TTL；超时任务进入 `stale_runs` 并支持安全回收。
 - **强制结构化实测报告**：Worker 提交报告须通过 Zod 强校验（需求逐条对照矩阵、强制声明与需求的实现差异或 `no_diff_confirmed`、编译命令与退出码、L1/L2/L3 分层实测、`diff_summary` 与 `conversation_id`），并自动进行敏感信息扫描（发现泄漏返回 `422`）。

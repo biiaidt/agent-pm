@@ -119,7 +119,11 @@ prerequisites:
 
 ### A. 查项目整体态势（研发队列 + 收件箱 + Test Hub）
 ```bash
+# 默认走服务端 summary 瘦身快照（queues.awaiting_device_test 为空，counts.awaiting_device_test 保持准确总数）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" status --project <PROJECT_ID>
+
+# 如需同时展开待真机试测清单（或指定 detail-level）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" status --project <PROJECT_ID> --include-awaiting-device-test true
 ```
 按以下顺序简洁汇报（无内容的分组可一行带过）：
 1. **运行中 Agent**（`active_runs` / `stale_runs`）

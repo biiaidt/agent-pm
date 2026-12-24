@@ -14,7 +14,7 @@
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 1 | `list_projects` | `agent-pm-orchestrator`（或 `worker` 只读） | `admin` / `orchestrator` / `worker` | `{}` | 返回 `{ projects: ProjectDTO[] }`（仅限当前 Token `project_ids` 允许访问的项目） |
-| 2 | `get_project_snapshot` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `project_id`, `capabilities?`, `host?` | 返回 `ProjectSnapshot`：容量、`active_runs`/`stale_runs`、各队列、`counts`、`pending_submissions_count`、`context_index`，以及 Test Hub `active_test_runs`、`blocked_test_runs`、`unlinked_failed_executions`、`waiting_human_executions` |
+| 2 | `get_project_snapshot` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `project_id`, `capabilities?`, `host?`, `detail_level?` (`summary\|full`, 默认 `summary`), `include_awaiting_device_test?` (`boolean`, 默认 `false`) | 返回 `ProjectSnapshot`：默认 `summary` 瘦身模式（`queues.awaiting_device_test` 返回 `[]` 且 `counts.awaiting_device_test` 保持准确总数；各队列任务仅返回调度/查重/排序轻量摘要字段并剔除 `description`/`acceptance_criteria`，`pending_audit` 保留轻量任务与关键 Run 字段）；传 `detail_level="full"` / `include_awaiting_device_test=true` 按需展开全量；保留容量、`active_runs`/`stale_runs`、`counts`、`pending_submissions_count`、`context_index` 与全部 Test Hub 态势 |
 | 3 | `get_project_context` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / `worker` | `project_id`, `slugs?`, `tags?`, `category?` | 返回 `{ blocks: ContextBlockDTO[] }`，按需读取完整 Markdown 上下文块 |
 | 4 | `upsert_project_context` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `slug`, `title`, `category?`, `summary`, `content`, `tags?` | 返回 `ContextBlockDTO`；新增或幂等更新上下文块（敏感扫描 `422`） |
 | 5 | `create_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `project_id`, `title`, `description?`, `type?`, `priority?` (`0..3`), `status?` (`draft\|ready\|blocked`), `auto_dispatch?`, `acceptance_criteria?`, `required_capabilities?`, `target_repos?`, `blocked_by?`, `related_to?`, `max_retries?`, `source_submission_id?`, `reporter_name?`, `source_test_run_id?`, `source_test_execution_id?`, `source_test_case_key?`, `allow_duplicate_test_ticket?` | 返回 `TaskDTO`；原子分配 Key（如 `SV-1`），支持收件箱提交人透传及 Test Hub 失败用例双向绑定与 `409 DUPLICATE_TEST_FIX_TASK` 防重 |
@@ -54,9 +54,18 @@
 | 34 | `pause_test_execution_for_human` | `agent-pm-worker`（或 `orchestrator`） | `admin` / `orchestrator` / **`worker`**（`member` `403`） | `execution_id`, `checkpoint_key?`, `instruction_for_human`（必填）, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus }`；将 `running` 执行项置为 **`waiting_for_human`**，记录 `paused_at` 与 `remaining_lease_seconds`，将 **`lease_expires_at` 冻结为 `null`**（僵死回收自动跳过）；非 `running` 返 `409 EXECUTION_NOT_RUNNING`，非法 `checkpoint_key` 返 `422 CHECKPOINT_INVALID_KEY` |
 | 35 | `resume_test_execution_from_human` | `agent-pm-orchestrator` | **`admin` / `orchestrator` ONLY**（`worker` 与 `member` 均 `403`） | `execution_id`, `human_response_note?`, `manual_checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, restored_lease_seconds: number }`；将 `waiting_for_human` 恢复为 `running`（`human_resumed: true`），租约按 `now + max(remaining_lease_seconds, 600)s` 恢复；可选校验并持久化 `manual_checkpoint_results[]` 供最终上报自动合并；非挂起态返 `409 EXECUTION_NOT_WAITING_FOR_HUMAN` |
 
-### 1.3 `get_project_snapshot` 扩展字段详解
+### 1.3 `get_project_snapshot` 瘦身参数与扩展字段详解
 
-`get_project_snapshot`（MCP）与 `GET /api/projects/:id/snapshot`（REST）除常规 `capacity`、`queues`、`counts`、`context_index` 外，包含以下高价值感知字段：
+`get_project_snapshot`（MCP）与 `GET /api/projects/:id/snapshot`（REST）默认采用轻量 `summary` 瘦身模式，避免历史已结单全文膨胀上下文；支持以下两个正交可选参数按需展开：
+
+- **`detail_level`（`'summary' | 'full'`，默认 `'summary'`）**：
+  - `summary`（默认）：`queues.dispatchable`、`queues.pending_audit`、`queues.blocked`、`queues.draft`（以及开启 `include_awaiting_device_test=true` 时的 `queues.awaiting_device_test`）仅返回调度/查重/排序所需轻量摘要字段（`id`、`key`、`project_id`、`seq`、`title`、`type`、`priority`、`status`、`auto_dispatch`、`human_verification`、`required_capabilities`、`target_repos`、`blocked_by`、`related_to`、`active_run_id`、`retry_count`、`max_retries`、`blocked_reason`、`source_submission_id`、`source_test_*`、`reporter_name`、`created_at`、`updated_at`、`completed_at`），**剔除长文本 `description`、`acceptance_criteria` 与 `human_feedback_note`**（认领或查看详情时由 `get_task_detail` 按单拉取）；`queues.pending_audit[*].run` 保留关键审计字段（`id`、`task_id`、`task_key`、`attempt`、`host`、`agent_name`、`conversation_id`、`branch`、`model`、`status`、`started_at`、`submitted_at`）。
+  - `full`：完整向后兼容旧版返回结构（队列返回完整 `TaskDTO` 与 `AgentRunDTO`）。非法枚举值返回 `400 VALIDATION_ERROR`。
+- **`include_awaiting_device_test`（`boolean`，REST 接受 `true|false|1|0`，默认 `false`）**：
+  - `false`（默认）：`queues.awaiting_device_test` 返回空数组 `[]`，但 **`counts.awaiting_device_test` 仍保持真实准确总数**；需要清单时可显式传 `include_awaiting_device_test=true` 或调用任务列表接口 `GET /api/projects/:id/tasks?status=done&human_verification=pending`。
+  - `true`：返回全部待真机试测任务（按 `detail_level` 输出轻量摘要或完整 `TaskDTO`）。非法布尔值返回 `400 VALIDATION_ERROR`。
+
+除上述 `queues`、`capacity`、`counts`、`context_index` 外，快照同时包含以下高价值感知字段（`summary` 与 `full` 模式均完整保留）：
 
 - **`pending_submissions_count`（`number`）**：处于 `pending_review` 状态的问题收件箱条目数。
 - **`active_runs` / `stale_runs` 轻量任务预览字段**：`task_title`、`task_type`、`task_priority`、`task_summary`、`task_reporter_name`。
@@ -90,7 +99,7 @@
 | 会话登录 / 登出 / 当前身份 / 改密 | `POST /api/auth/login`、`POST /api/auth/logout`、`GET /api/auth/me`、`POST /api/auth/change-password` | Web Session Cookie（`apm_session`）；登录带 IP + 账号双维限流（超限返 `429 TOO_MANY_ATTEMPTS`） |
 | 用户与 Token 治理 | `GET/POST /api/users`、`PATCH/DELETE /api/users/:id`、`POST /api/users/:id/reset-password`、`GET/POST /api/tokens`、`POST /api/tokens/:id/revoke` | 仅 `admin` |
 | 项目 CRUD | `GET /api/projects`、`POST /api/projects`、`GET /api/projects/:id`、`PATCH /api/projects/:id`、`DELETE /api/projects/:id` | 读按 `project_ids` 过滤；新建/修改限 `admin`/`orchestrator`；删除仅限 `admin` |
-| 项目态势快照 | `GET /api/projects/:id/snapshot?capabilities=web,ios&host=...` | `admin` / `orchestrator` / `member` / `worker`（受 `project_ids` 约束；含 `pending_submissions_count`、`active_runs`/`stale_runs` 轻量预览字段与 Test Hub 态势） |
+| 项目态势快照 | `GET /api/projects/:id/snapshot?capabilities=web,ios&host=...&detail_level=summary\|full&include_awaiting_device_test=false\|true` | `admin` / `orchestrator` / `member` / `worker`（受 `project_ids` 约束；默认 `detail_level=summary` + `include_awaiting_device_test=false` 瘦身返回，`counts.awaiting_device_test` 保持准确总数；完整保留 `pending_submissions_count`、`active_runs`/`stale_runs` 轻量预览字段与 Test Hub 态势；非法参数返 `400 VALIDATION_ERROR`） |
 | 上下文块读 / 写 / 删 | `GET /api/projects/:id/contexts?slugs=...&tags=...&category=...`、`PUT /api/projects/:id/contexts/:slug`、`DELETE /api/projects/:id/contexts/:slug` | 读全角色；写/删限 `admin`/`orchestrator` |
 | 查询 / 创建任务 | `GET /api/projects/:id/tasks?status=...&human_verification=...&type=...&reporter=...&search=...`、`POST /api/projects/:id/tasks` | 读全角色；创建限 `admin`/`orchestrator`（支持 `source_submission_id`、`reporter_name` 与 `source_test_*`，返回 `201`） |
 | 任务详情 / 更新 / 删除 | `GET /api/tasks/:key`、`PATCH /api/tasks/:key`、`DELETE /api/tasks/:key` | 详情含 `linked_test_executions`、完整 `artifacts` 及 `resolved_evidence_refs`；更新限 `admin`/`orchestrator`；删除仅限 `admin` |

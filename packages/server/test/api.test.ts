@@ -888,8 +888,18 @@ describe('agent-pm server API & MCP', () => {
     const snap = await reqJson(env.instance, '/api/projects/aud-proj/snapshot', {
       token: env.orchestratorToken,
     });
+    assert.deepEqual(snap.data.queues.awaiting_device_test, []);
+    assert.equal(snap.data.counts.awaiting_device_test, 1);
+
+    const snapWithAwaiting = await reqJson(
+      env.instance,
+      '/api/projects/aud-proj/snapshot?include_awaiting_device_test=true',
+      {
+        token: env.orchestratorToken,
+      },
+    );
     assert.deepEqual(
-      snap.data.queues.awaiting_device_test.map((t: { key: string }) => t.key),
+      snapWithAwaiting.data.queues.awaiting_device_test.map((t: { key: string }) => t.key),
       [au3.key],
     );
   });

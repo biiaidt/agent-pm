@@ -26,6 +26,7 @@ import type {
   ResetUserPasswordInput,
   ResumeTestExecutionFromHumanInput,
   ReviewSubmissionInput,
+  SnapshotDetailLevel,
   SubmissionAttachmentDTO,
   SubmissionDTO,
   SubmissionListResponse,
@@ -255,8 +256,26 @@ export const api = {
       request<{ ok?: boolean }>(`/api/projects/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
-    snapshot: (id: string) =>
-      request<ProjectSnapshot>(`/api/projects/${encodeURIComponent(id)}/snapshot`),
+    snapshot: (
+      id: string,
+      options?: {
+        capabilities?: string;
+        host?: string;
+        detail_level?: SnapshotDetailLevel;
+        include_awaiting_device_test?: boolean;
+      },
+    ) =>
+      request<ProjectSnapshot>(
+        `/api/projects/${encodeURIComponent(id)}/snapshot${buildQuery({
+          capabilities: options?.capabilities,
+          host: options?.host,
+          detail_level: options?.detail_level,
+          include_awaiting_device_test:
+            options?.include_awaiting_device_test !== undefined
+              ? String(options.include_awaiting_device_test)
+              : undefined,
+        })}`,
+      ),
   },
 
   contexts: {
