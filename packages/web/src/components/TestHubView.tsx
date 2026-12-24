@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   FlaskConical,
   Play,
@@ -229,12 +229,19 @@ export function TestHubView({
     }
   }, [activeSuiteId, selectedSuiteId]);
 
+  const onClearInitialFocusRef = useRef(onClearInitialFocus);
+  onClearInitialFocusRef.current = onClearInitialFocus;
+
+  const handleClearPendingFocusExec = useCallback(() => {
+    setPendingFocusExecId(null);
+  }, []);
+
   // Handle deep-link execution focus
   useEffect(() => {
     if (!initialExecutionId) return;
     setPendingFocusExecId(initialExecutionId);
-    onClearInitialFocus?.();
-  }, [initialExecutionId, onClearInitialFocus]);
+    onClearInitialFocusRef.current?.();
+  }, [initialExecutionId]);
 
   useEffect(() => {
     if (!selectedSuiteId) {
@@ -244,15 +251,18 @@ export function TestHubView({
     void loadSuiteDetail(selectedSuiteId, false);
   }, [selectedSuiteId, loadSuiteDetail]);
 
-  // Live poll runs list when any run is queued/running
+  // Live poll runs list when any run is queued/running (depend on boolean so interval doesn't reset every poll)
+  const hasActiveRuns = useMemo(
+    () => runs.some((r) => r.status === 'queued' || r.status === 'running'),
+    [runs],
+  );
   useEffect(() => {
-    const hasActive = runs.some((r) => r.status === 'queued' || r.status === 'running');
-    if (!hasActive) return;
+    if (!hasActiveRuns) return;
     const id = window.setInterval(() => {
       void loadRuns(true);
     }, 5000);
     return () => window.clearInterval(id);
-  }, [runs, loadRuns]);
+  }, [hasActiveRuns, loadRuns]);
 
   const runStats = useMemo(() => {
     const active = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
@@ -550,7 +560,7 @@ export function TestHubView({
             tasks={tasks}
             isAdmin={isAdmin}
             initialExecutionId={pendingFocusExecId}
-            onClearInitialExecution={() => setPendingFocusExecId(null)}
+            onClearInitialExecution={handleClearPendingFocusExec}
             onBackToList={onCloseRun}
             onSelectRun={(nextTT) => onOpenRun(nextTT)}
             onOpenRerun={(parent) => setRerunParentRun(parent)}

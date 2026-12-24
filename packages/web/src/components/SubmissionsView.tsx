@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, type FormEvent } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type FormEvent } from 'react';
 import {
   Inbox,
   Plus,
@@ -96,6 +96,8 @@ export function SubmissionsView({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<SubmissionAttachmentDTO | null>(null);
+  const onClearInitialSubmissionRef = useRef(onClearInitialSubmission);
+  onClearInitialSubmissionRef.current = onClearInitialSubmission;
 
   // Submitter withdraw confirmation
   const [confirmWithdraw, setConfirmWithdraw] = useState(false);
@@ -132,21 +134,28 @@ export function SubmissionsView({
   }, [loadSubmissions, refreshSignal]);
 
   useEffect(() => {
-    if (initialSubmissionId) {
-      setSelectedId(initialSubmissionId);
-      onClearInitialSubmission?.();
-    }
-  }, [initialSubmissionId, onClearInitialSubmission]);
+    setSelectedId(null);
+    setPreviewImage(null);
+  }, [project.id]);
 
   useEffect(() => {
-    if (!selectedId && !previewImage) return;
+    if (!selectedId) {
+      setPreviewImage(null);
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (initialSubmissionId) {
+      setSelectedId(initialSubmissionId);
+      onClearInitialSubmissionRef.current?.();
+    }
+  }, [initialSubmissionId]);
+
+  useEffect(() => {
+    if (!selectedId || previewImage) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
-        if (previewImage) {
-          setPreviewImage(null);
-        } else {
-          setSelectedId(null);
-        }
+        setSelectedId(null);
       }
     }
     window.addEventListener('keydown', onKeyDown);
@@ -158,6 +167,10 @@ export function SubmissionsView({
     [submissions, selectedId],
   );
 
+  // Sync admin review form ONLY when selected submission identity or server updated_at changes
+  const selectedSubmissionSyncKey = selectedSubmission
+    ? `${selectedSubmission.id}:${selectedSubmission.updated_at}`
+    : null;
   useEffect(() => {
     if (!selectedSubmission) return;
     setConfirmWithdraw(false);
@@ -171,7 +184,8 @@ export function SubmissionsView({
     setLinkedKeysText(selectedSubmission.linked_task_keys.join(', '));
     setDupTaskKey(selectedSubmission.duplicate_of_task_key ?? '');
     setDupSubId(selectedSubmission.duplicate_of_submission_id ?? '');
-  }, [selectedSubmission]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSubmissionSyncKey]);
 
   const scopedSubmissions = useMemo(() => {
     if (scopeTab === 'mine') {

@@ -101,36 +101,37 @@ export function ArtifactLogViewer({
   const linesViewportRef = useRef<HTMLDivElement | null>(null);
   const jumpInputRef = useRef<HTMLInputElement | null>(null);
   const requestSeqRef = useRef(0);
+  const activeArtifactId = activeArtifact?.id ?? '';
+  const prevArtifactIdRef = useRef<string>(activeArtifactId);
+  const fetchContentRef = useRef(fetchContent);
+  fetchContentRef.current = fetchContent;
 
-  // Synchronize queryState atomically when activeArtifact changes (e.g. clicking an evidence_ref or file tab)
+  // Synchronize queryState atomically ONLY when activeArtifactId genuinely changes to a different artifact
   useEffect(() => {
-    const nextId = activeArtifact?.id ?? '';
-    setQueryState((prev) => {
-      if (prev.artifactId === nextId) return prev;
-      return {
-        artifactId: nextId,
-        page: 1,
-        pageSize: prev.pageSize,
-        tail: false,
-        q: '',
-      };
-    });
-    setSearchInput((prev) => (queryState.artifactId === nextId ? prev : ''));
+    if (prevArtifactIdRef.current === activeArtifactId) return;
+    prevArtifactIdRef.current = activeArtifactId;
+    setQueryState((prev) => ({
+      artifactId: activeArtifactId,
+      page: 1,
+      pageSize: prev.pageSize,
+      tail: false,
+      q: '',
+    }));
+    setSearchInput('');
     setJumpInput('1');
     setError(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeArtifact?.id]);
+  }, [activeArtifactId]);
 
   // Debounce searchInput -> queryState.q (180ms) so live typing filters smoothly without lag
   useEffect(() => {
-    if (!activeArtifact) return;
+    if (!activeArtifactId) return;
     const trimmed = searchInput.trim();
-    if (queryState.artifactId === activeArtifact.id && queryState.q === trimmed) {
+    if (queryState.artifactId === activeArtifactId && queryState.q === trimmed) {
       return;
     }
     const timer = window.setTimeout(() => {
       setQueryState((prev) => {
-        if (prev.artifactId !== activeArtifact.id) return prev;
+        if (prev.artifactId !== activeArtifactId) return prev;
         if (prev.q === trimmed) return prev;
         return {
           ...prev,
@@ -141,21 +142,21 @@ export function ArtifactLogViewer({
       });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [searchInput, activeArtifact, queryState.artifactId, queryState.q]);
+  }, [searchInput, activeArtifactId, queryState.artifactId, queryState.q]);
 
   const effectiveQuery: LogQueryState | null = useMemo(() => {
-    if (!activeArtifact) return null;
-    if (queryState.artifactId === activeArtifact.id) {
+    if (!activeArtifactId) return null;
+    if (queryState.artifactId === activeArtifactId) {
       return queryState;
     }
     return {
-      artifactId: activeArtifact.id,
+      artifactId: activeArtifactId,
       page: 1,
       pageSize: queryState.pageSize,
       tail: false,
       q: '',
     };
-  }, [activeArtifact, queryState]);
+  }, [activeArtifactId, queryState]);
 
   // Fetch paginated lines from APM-11 streaming API
   useEffect(() => {
@@ -168,7 +169,7 @@ export function ArtifactLogViewer({
     setLoading(true);
     setError(null);
 
-    const contentLoader = fetchContent ?? api.artifacts.content;
+    const contentLoader = fetchContentRef.current ?? api.artifacts.content;
     void contentLoader(effectiveQuery.artifactId, {
         page: effectiveQuery.tail ? undefined : effectiveQuery.page,
         page_size: effectiveQuery.pageSize,
@@ -204,7 +205,7 @@ export function ArtifactLogViewer({
           setLoading(false);
         }
       });
-  }, [effectiveQuery, fetchContent]);
+  }, [effectiveQuery]);
 
   const handleSelectFile = useCallback(
     (artifactId: string) => {

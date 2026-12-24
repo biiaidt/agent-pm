@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo, type FormEvent } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef, type FormEvent } from 'react';
 import {
   ArrowLeft,
   RefreshCw,
@@ -46,6 +46,11 @@ import type {
   TestStageProgress,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import {
+  getLightboxItemKey,
+  resolvePinnedLightboxIndex,
+  type PinnedLightboxState,
+} from '../lightboxState';
 import { buildTaskHref, isPlainLeftClick } from '../routing';
 import {
   copyToClipboard,
@@ -137,14 +142,18 @@ export function TestRunDetailView({
 
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
   const [highlightedCheckpointKey, setHighlightedCheckpointKey] = useState<string | null>(null);
-  const [lightboxState, setLightboxState] = useState<{
-    items: LightboxImageItem[];
-    activeIndex: number;
-  } | null>(null);
+  const [lightboxState, setLightboxState] =
+    useState<PinnedLightboxState<LightboxImageItem> | null>(null);
   const [logViewerArtifactId, setLogViewerArtifactId] = useState<string | null>(null);
   const [resumeToast, setResumeToast] = useState<string | null>(null);
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedError, setCopiedError] = useState(false);
+
+  const onProjectResolvedRef = useRef(onProjectResolved);
+  onProjectResolvedRef.current = onProjectResolved;
+  const onClearInitialExecutionRef = useRef(onClearInitialExecution);
+  onClearInitialExecutionRef.current = onClearInitialExecution;
+  const loadSeqRef = useRef(0);
 
   // Admin manual link ticket state inside node drawer
   const [linkTaskKeyInput, setLinkTaskKeyInput] = useState('');
@@ -157,33 +166,37 @@ export function TestRunDetailView({
   // Admin stale lease recover state
   const [recoveringExec, setRecoveringExec] = useState(false);
 
-  const loadRunDetail = useCallback(
-    async (targetTestTaskId: string, silent = false) => {
+  const loadRunDetail = useCallback(async (targetTestTaskId: string, silent = false) => {
+    const seq = ++loadSeqRef.current;
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
+    try {
+      const [st, lin] = await Promise.all([
+        api.testHub.runs.status(targetTestTaskId),
+        api.testHub.runs.lineageByRun(targetTestTaskId).catch(() => null),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      setStatusData(st);
+      onProjectResolvedRef.current?.(st.run.project_id);
+      if (lin) setLineageData(lin);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       if (!silent) {
-        setLoading(true);
-        setError(null);
+        setError(err instanceof ApiError ? err.message : '加载发版测试详情失败');
       }
-      try {
-        const [st, lin] = await Promise.all([
-          api.testHub.runs.status(targetTestTaskId),
-          api.testHub.runs.lineageByRun(targetTestTaskId).catch(() => null),
-        ]);
-        setStatusData(st);
-        onProjectResolved?.(st.run.project_id);
-        if (lin) setLineageData(lin);
-      } catch (err) {
-        if (!silent) {
-          setError(err instanceof ApiError ? err.message : '加载发版测试详情失败');
-        }
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [onProjectResolved],
-  );
+    } finally {
+      if (seq === loadSeqRef.current && !silent) setLoading(false);
+    }
+  }, []);
 
+  // Reset per-run view state ONLY when testTaskId genuinely changes
   useEffect(() => {
     setSelectedExecutionId(null);
+    setHighlightedCheckpointKey(null);
+    setLightboxState(null);
+    setLogViewerArtifactId(null);
     setLinkBanner(null);
     setLinkTaskKeyInput('');
     void loadRunDetail(testTaskId, false);
@@ -208,8 +221,8 @@ export function TestRunDetailView({
     if (exists) {
       setSelectedExecutionId(initialExecutionId);
     }
-    onClearInitialExecution?.();
-  }, [initialExecutionId, statusData, onClearInitialExecution]);
+    onClearInitialExecutionRef.current?.();
+  }, [initialExecutionId, statusData]);
 
   // Close drawer on Escape (unless ImageLightbox or LogViewer modal is open)
   useEffect(() => {
@@ -314,6 +327,15 @@ export function TestRunDetailView({
     return null;
   }, [statusData, selectedExecutionId]);
 
+  const openImageGallery = useCallback((items: LightboxImageItem[], activeIndex: number) => {
+    if (items.length === 0) return;
+    const safeIdx = ((activeIndex % items.length) + items.length) % items.length;
+    setLightboxState({
+      items,
+      activeKey: getLightboxItemKey(items[safeIdx]),
+    });
+  }, []);
+
   function openImageInLightbox(art: TestArtifactDTO, pool?: TestArtifactDTO[]) {
     const sourcePool = (pool && pool.length > 0 ? pool : statusData?.artifacts ?? []).filter(
       (a) =>
@@ -343,7 +365,7 @@ export function TestRunDetailView({
       0,
       items.findIndex((i) => i.id === art.id),
     );
-    setLightboxState({ items, activeIndex: idx });
+    openImageGallery(items, idx);
   }
 
   async function handleLinkTaskSubmit(e: FormEvent) {
@@ -803,9 +825,7 @@ export function TestRunDetailView({
         executionsById={executionsById}
         artifactsById={artifactsById}
         isAdmin={isAdmin}
-        onOpenImageGallery={(items, activeIndex) =>
-          setLightboxState({ items, activeIndex })
-        }
+        onOpenImageGallery={openImageGallery}
         onInspectExecution={(execId) => focusNodeByExecutionId(execId)}
         onResumed={async (msg) => {
           setResumeToast(msg);
@@ -1681,9 +1701,7 @@ export function TestRunDetailView({
                       execution={exec}
                       allRunArtifacts={statusData.artifacts}
                       highlightedCheckpointKey={highlightedCheckpointKey}
-                      onOpenImageGallery={(items, activeIndex) =>
-                        setLightboxState({ items, activeIndex })
-                      }
+                      onOpenImageGallery={openImageGallery}
                       onOpenLogArtifact={(artifactId) => setLogViewerArtifactId(artifactId)}
                     />
 
@@ -2109,17 +2127,27 @@ export function TestRunDetailView({
       )}
 
       {/* Fullscreen Multi-Image Lightbox (z-70) */}
-      {lightboxState && lightboxState.items.length > 0 && (
-        <ImageLightbox
-          items={lightboxState.items}
-          activeIndex={lightboxState.activeIndex}
-          onIndexChange={(nextIdx) =>
-            setLightboxState((prev) => (prev ? { ...prev, activeIndex: nextIdx } : null))
-          }
-          showOpenInNewTab
-          onClose={() => setLightboxState(null)}
-        />
-      )}
+      {lightboxState && lightboxState.items.length > 0 && (() => {
+        const resolvedIdx =
+          resolvePinnedLightboxIndex(lightboxState.items, lightboxState.activeKey) ?? 0;
+        return (
+          <ImageLightbox
+            items={lightboxState.items}
+            activeIndex={resolvedIdx}
+            onIndexChange={(nextIdx) =>
+              setLightboxState((prev) => {
+                if (!prev) return null;
+                const target = prev.items[nextIdx];
+                return target
+                  ? { ...prev, activeKey: getLightboxItemKey(target) }
+                  : prev;
+              })
+            }
+            showOpenInNewTab
+            onClose={() => setLightboxState(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

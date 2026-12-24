@@ -45,6 +45,11 @@ import {
   type TaskStatus,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import {
+  getLightboxItemKey,
+  reconcileSelectedArtifactId,
+  resolvePinnedLightboxIndex,
+} from '../lightboxState';
 import { buildTaskHref, buildTestRunHref, isPlainLeftClick } from '../routing';
 import {
   ARTIFACT_KIND_LABELS,
@@ -104,13 +109,17 @@ export function TaskDetailPage({
   const [error, setError] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
-  // Evidence media viewer state
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  // Evidence media viewer state (pinned by stable artifact key so 5s refreshes never close or shift index)
+  const [lightboxArtifactKey, setLightboxArtifactKey] = useState<string | null>(null);
   const [selectedLogArtifactId, setSelectedLogArtifactId] = useState<string | null>(null);
   const [copiedSha, setCopiedSha] = useState<string | null>(null);
 
   const logSectionRef = useRef<HTMLDivElement | null>(null);
   const deviceVerificationRef = useRef<HTMLElement | null>(null);
+  const onProjectResolvedRef = useRef(onProjectResolved);
+  onProjectResolvedRef.current = onProjectResolved;
+  const loadSeqRef = useRef(0);
+  const prevRunIdRef = useRef<string | null>(null);
 
   // Feedback state
   const [feedbackMode, setFeedbackMode] = useState<FeedbackMode>('none');
@@ -131,43 +140,63 @@ export function TaskDetailPage({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  const loadDetail = useCallback(
-    async (key: string) => {
+  const loadDetail = useCallback(async (key: string, silent = false) => {
+    const seq = ++loadSeqRef.current;
+    if (!silent) {
       setLoading(true);
       setError(null);
-      try {
-        const res = await api.tasks.get(key);
-        setDetail(res);
-        onProjectResolved?.(res.task.project_id);
-        if (res.runs.length > 0) {
-          const sorted = [...res.runs].sort((a, b) => b.run.attempt - a.run.attempt);
-          setSelectedRunId((prev) =>
-            prev && res.runs.some((r) => r.run.id === prev) ? prev : sorted[0].run.id,
-          );
-        } else {
-          setSelectedRunId(null);
-        }
+    }
+    try {
+      const res = await api.tasks.get(key);
+      if (seq !== loadSeqRef.current) return;
+      setDetail(res);
+      onProjectResolvedRef.current?.(res.task.project_id);
+      if (res.runs.length > 0) {
+        const sorted = [...res.runs].sort((a, b) => b.run.attempt - a.run.attempt);
+        setSelectedRunId((prev) =>
+          prev && res.runs.some((r) => r.run.id === prev) ? prev : sorted[0].run.id,
+        );
+      } else {
+        setSelectedRunId(null);
+      }
+      if (!silent) {
         setBugCaps(res.task.required_capabilities);
         setBugRepos(res.task.target_repos);
-      } catch (err) {
+      }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      if (!silent) {
         setError(err instanceof ApiError ? err.message : '加载任务详情失败');
-      } finally {
+      }
+    } finally {
+      if (seq === loadSeqRef.current && !silent) {
         setLoading(false);
       }
-    },
-    [onProjectResolved],
-  );
+    }
+  }, []);
 
+  // Reset per-task view state ONLY when taskKey itself changes
   useEffect(() => {
+    setDetail(null);
+    setError(null);
     setFeedbackMode('none');
     setFeedbackText('');
     setBugTitle('');
     setFeedbackBanner(null);
     setConfirmDelete(false);
     setSelectedRunId(null);
-    setLightboxIndex(null);
+    setLightboxArtifactKey(null);
     setSelectedLogArtifactId(null);
-    void loadDetail(taskKey);
+    prevRunIdRef.current = null;
+    void loadDetail(taskKey, false);
+  }, [taskKey, loadDetail]);
+
+  // Silent 5s background refresh keeps task status, runs, events & artifacts live without disrupting UI state
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void loadDetail(taskKey, true);
+    }, 5000);
+    return () => window.clearInterval(id);
   }, [taskKey, loadDetail]);
 
   const sortedRuns = useMemo(() => {
@@ -200,17 +229,19 @@ export function TaskDetailPage({
     return { imageArtifacts: imgs, textArtifacts: txts, otherArtifacts: others };
   }, [selectedBundle]);
 
-  // Keep selectedLogArtifactId pointed at a valid text artifact of the active Run
+  // Close lightbox ONLY when the active Run Attempt genuinely switches to a different Run
   useEffect(() => {
-    setLightboxIndex(null);
-    if (textArtifacts.length === 0) {
-      setSelectedLogArtifactId(null);
-      return;
+    const nextRunId = selectedBundle?.run.id ?? null;
+    if (prevRunIdRef.current !== null && prevRunIdRef.current !== nextRunId) {
+      setLightboxArtifactKey(null);
     }
-    setSelectedLogArtifactId((prev) =>
-      prev && textArtifacts.some((a) => a.id === prev) ? prev : textArtifacts[0].id,
-    );
-  }, [selectedBundle?.run.id, textArtifacts]);
+    prevRunIdRef.current = nextRunId;
+  }, [selectedBundle?.run.id]);
+
+  // Keep selectedLogArtifactId pointed at a valid text artifact of the active Run without disturbing lightbox or log pagination
+  useEffect(() => {
+    setSelectedLogArtifactId((prev) => reconcileSelectedArtifactId(prev, textArtifacts));
+  }, [textArtifacts]);
 
   const lightboxItems: LightboxImageItem[] = useMemo(
     () =>
@@ -225,14 +256,37 @@ export function TaskDetailPage({
     [imageArtifacts],
   );
 
+  const lightboxIndex = useMemo(
+    () => resolvePinnedLightboxIndex(lightboxItems, lightboxArtifactKey),
+    [lightboxItems, lightboxArtifactKey],
+  );
+
+  // Safely clear pinned lightbox key ONLY if the image was genuinely deleted after detail is loaded
+  useEffect(() => {
+    if (!lightboxArtifactKey || !detail) return;
+    if (lightboxIndex === null) {
+      setLightboxArtifactKey(null);
+    }
+  }, [lightboxArtifactKey, lightboxIndex, detail]);
+
   const openImageByArtifactId = useCallback(
     (artifactId: string) => {
-      const idx = imageArtifacts.findIndex((a) => a.id === artifactId);
-      if (idx >= 0) {
-        setLightboxIndex(idx);
+      const target = lightboxItems.find((item) => item.id === artifactId);
+      if (target) {
+        setLightboxArtifactKey(getLightboxItemKey(target));
       }
     },
-    [imageArtifacts],
+    [lightboxItems],
+  );
+
+  const handleLightboxIndexChange = useCallback(
+    (nextIdx: number) => {
+      const target = lightboxItems[nextIdx];
+      if (target) {
+        setLightboxArtifactKey(getLightboxItemKey(target));
+      }
+    },
+    [lightboxItems],
   );
 
   const focusLogByArtifactId = useCallback((artifactId: string) => {
@@ -949,7 +1003,12 @@ export function TaskDetailPage({
                         type="button"
                         aria-selected={active}
                         data-testid={`run-attempt-tab-${b.run.attempt}`}
-                        onClick={() => setSelectedRunId(b.run.id)}
+                        onClick={() => {
+                          if (b.run.id !== selectedBundle?.run.id) {
+                            setLightboxArtifactKey(null);
+                          }
+                          setSelectedRunId(b.run.id);
+                        }}
                         className={`inline-flex items-center gap-2 min-h-[44px] md:min-h-[36px] px-3 py-1.5 rounded-xl border text-xs font-mono cursor-pointer shrink-0 ${
                           active
                             ? 'bg-sky-500/22 border-sky-400 text-sky-100 font-semibold'
@@ -1046,7 +1105,12 @@ export function TaskDetailPage({
                               <button
                                 type="button"
                                 data-testid={`artifact-image-preview-${art.id}`}
-                                onClick={() => setLightboxIndex(idx)}
+                                onClick={() => {
+                                  const item = lightboxItems[idx];
+                                  if (item) {
+                                    setLightboxArtifactKey(getLightboxItemKey(item));
+                                  }
+                                }}
                                 className="relative group block w-full h-44 sm:h-40 bg-[#070a0f] border-b border-[#232c3d] overflow-hidden cursor-pointer"
                               >
                                 <img
@@ -1449,9 +1513,9 @@ export function TaskDetailPage({
         <ImageLightbox
           items={lightboxItems}
           activeIndex={lightboxIndex}
-          onIndexChange={setLightboxIndex}
+          onIndexChange={handleLightboxIndexChange}
           showOpenInNewTab
-          onClose={() => setLightboxIndex(null)}
+          onClose={() => setLightboxArtifactKey(null)}
         />
       )}
     </div>

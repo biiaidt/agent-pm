@@ -59,9 +59,19 @@ export function SubmitIssueModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const initKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initKeyRef.current = null;
+      return;
+    }
+    const nextInitKey = editingSubmission
+      ? `edit:${editingSubmission.id}:${editingSubmission.updated_at}`
+      : `new:${defaultProjectId ?? ''}`;
+    if (initKeyRef.current === nextInitKey) return;
+    initKeyRef.current = nextInitKey;
+
     if (editingSubmission) {
       setProjectId(editingSubmission.project_id);
       setTitle(editingSubmission.title);

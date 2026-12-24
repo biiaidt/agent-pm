@@ -20,6 +20,11 @@ import type {
   WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import {
+  getLightboxItemKey,
+  resolvePinnedLightboxIndex,
+  type PinnedLightboxState,
+} from '../lightboxState';
 import { buildTestRunHref, isPlainLeftClick } from '../routing';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { WaitingHumanBanner } from './WaitingHumanBanner';
@@ -47,10 +52,8 @@ export function TestHubHumanQueueView({
   const [loadingDetails, setLoadingDetails] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [lightboxState, setLightboxState] = useState<{
-    items: LightboxImageItem[];
-    activeIndex: number;
-  } | null>(null);
+  const [lightboxState, setLightboxState] =
+    useState<PinnedLightboxState<LightboxImageItem> | null>(null);
 
   const distinctTestTaskIds = useMemo(() => {
     const set = new Set<string>();
@@ -100,6 +103,7 @@ export function TestHubHumanQueueView({
   // Reset when project changes
   useEffect(() => {
     setRunStatusByTaskId({});
+    setLightboxState(null);
     setToast(null);
     setError(null);
   }, [project.id]);
@@ -324,9 +328,16 @@ export function TestHubHumanQueueView({
                   executionsById={executionsById}
                   artifactsById={artifactsById}
                   isAdmin={isAdmin}
-                  onOpenImageGallery={(galleryItems, activeIndex) =>
-                    setLightboxState({ items: galleryItems, activeIndex })
-                  }
+                  onOpenImageGallery={(galleryItems, activeIndex) => {
+                    if (galleryItems.length === 0) return;
+                    const safeIdx =
+                      ((activeIndex % galleryItems.length) + galleryItems.length) %
+                      galleryItems.length;
+                    setLightboxState({
+                      items: galleryItems,
+                      activeKey: getLightboxItemKey(galleryItems[safeIdx]),
+                    });
+                  }}
                   onInspectExecution={(execId) => onOpenRun(testTaskId, execId)}
                   onResumed={async (msg) => {
                     setToast(msg);
@@ -340,16 +351,26 @@ export function TestHubHumanQueueView({
         </div>
       )}
 
-      {lightboxState && (
-        <ImageLightbox
-          items={lightboxState.items}
-          activeIndex={lightboxState.activeIndex}
-          onIndexChange={(idx) =>
-            setLightboxState((prev) => (prev ? { ...prev, activeIndex: idx } : null))
-          }
-          onClose={() => setLightboxState(null)}
-        />
-      )}
+      {lightboxState && lightboxState.items.length > 0 && (() => {
+        const resolvedIdx =
+          resolvePinnedLightboxIndex(lightboxState.items, lightboxState.activeKey) ?? 0;
+        return (
+          <ImageLightbox
+            items={lightboxState.items}
+            activeIndex={resolvedIdx}
+            onIndexChange={(idx) =>
+              setLightboxState((prev) => {
+                if (!prev) return null;
+                const target = prev.items[idx];
+                return target
+                  ? { ...prev, activeKey: getLightboxItemKey(target) }
+                  : prev;
+              })
+            }
+            onClose={() => setLightboxState(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

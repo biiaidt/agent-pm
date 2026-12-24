@@ -435,6 +435,34 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [authState, activeProjectId, loadProjectData]);
 
+  const handleProjectResolved = useCallback((pid: string) => {
+    setActiveProjectId((prev) => (prev === pid ? prev : pid));
+  }, []);
+
+  const handleClearInitialFocus = useCallback(() => {
+    setFocusTestExecutionId(null);
+  }, []);
+
+  const handleClearInitialSubmission = useCallback(() => {
+    setFocusSubmissionId(null);
+  }, []);
+
+  const handleSelectSubmissionFromTask = useCallback(
+    (subId: string) => {
+      navigateProductNav('submissions');
+      setFocusSubmissionId(subId);
+    },
+    [navigateProductNav],
+  );
+
+  const handleTaskChanged = useCallback(() => {
+    if (activeProjectId) void loadProjectData(activeProjectId, true);
+  }, [activeProjectId, loadProjectData]);
+
+  const handleTestHubDataMutated = useCallback(async () => {
+    if (activeProjectId) await loadProjectData(activeProjectId, true);
+  }, [activeProjectId, loadProjectData]);
+
   // Global shortcut: N to open Submit Issue modal (Product Workbench only)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
@@ -1186,18 +1214,14 @@ export default function App() {
                   activeSuiteId={routeSuiteId}
                   waitingHumanExecutions={waitingHumanExecutions}
                   initialExecutionId={focusTestExecutionId}
-                  onClearInitialFocus={() => setFocusTestExecutionId(null)}
+                  onClearInitialFocus={handleClearInitialFocus}
                   onNavigateSection={navigateTestHubSection}
                   onOpenRun={navigateToTestRun}
                   onCloseRun={handleCloseTestRun}
                   onSelectSuite={navigateToTestSuite}
                   onSelectTask={navigateToTask}
-                  onProjectResolved={(pid) => {
-                    setActiveProjectId((prev) => (prev === pid ? prev : pid));
-                  }}
-                  onDataMutated={async () => {
-                    if (activeProjectId) await loadProjectData(activeProjectId, true);
-                  }}
+                  onProjectResolved={handleProjectResolved}
+                  onDataMutated={handleTestHubDataMutated}
                 />
               )
             ) : routeTaskKey ? (
@@ -1207,19 +1231,10 @@ export default function App() {
                 isAdmin={isAdmin}
                 onBackToList={handleBackFromTaskDetail}
                 onSelectTask={navigateToTask}
-                onSelectSubmission={(subId) => {
-                  navigateProductNav('submissions');
-                  setFocusSubmissionId(subId);
-                }}
-                onSelectTestExecution={(ttId, execId) => {
-                  navigateToTestRun(ttId, execId);
-                }}
-                onProjectResolved={(pid) => {
-                  setActiveProjectId((prev) => (prev === pid ? prev : pid));
-                }}
-                onTaskChanged={() => {
-                  if (activeProjectId) void loadProjectData(activeProjectId, true);
-                }}
+                onSelectSubmission={handleSelectSubmissionFromTask}
+                onSelectTestExecution={navigateToTestRun}
+                onProjectResolved={handleProjectResolved}
+                onTaskChanged={handleTaskChanged}
               />
             ) : productNav === 'users' && isAdmin ? (
               <UsersView projects={projects} currentUserId={currentUserId} />
@@ -1274,10 +1289,8 @@ export default function App() {
                   setShowSubmitIssue(true);
                 }}
                 onSelectTask={navigateToTask}
-                onSubmissionsChanged={() => {
-                  if (activeProjectId) void loadProjectData(activeProjectId, true);
-                }}
-                onClearInitialSubmission={() => setFocusSubmissionId(null)}
+                onSubmissionsChanged={handleTaskChanged}
+                onClearInitialSubmission={handleClearInitialSubmission}
               />
             ) : productNav === 'context' ? (
               <ProjectContextView
