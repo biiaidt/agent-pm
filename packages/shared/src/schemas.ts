@@ -4,6 +4,7 @@ import type {
   BlockedTestRunSnapshotDTO,
   TestExecutionStatus,
   UnlinkedFailedExecutionSnapshotDTO,
+  WaitingHumanExecutionDTO,
 } from './test-hub.js';
 
 // --- Enums ---
@@ -815,6 +816,7 @@ export interface ProjectSnapshot {
   active_test_runs: ActiveTestRunSnapshotDTO[];
   blocked_test_runs: BlockedTestRunSnapshotDTO[];
   unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
+  waiting_human_executions: WaitingHumanExecutionDTO[];
 }
 
 export interface RunDetailBundle {

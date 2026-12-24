@@ -897,6 +897,28 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(testHub.exportSuiteById(requireParam(c, 'suiteId'), c.get('actor')));
   });
 
+  app.get('/api/test-suites/:suiteId/preview-derived', requireAuth, (c) => {
+    return c.json(
+      testHub.previewDerivedSuite(
+        requireParam(c, 'suiteId'),
+        {
+          variant_key: c.req.query('variant_key') || undefined,
+          scope: c.req.query('scope') || undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/test-suites/:suiteId/preview-derived', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(testHub.previewDerivedSuite(requireParam(c, 'suiteId'), body, c.get('actor')));
+  });
+
   app.patch('/api/test-suites/:suiteId', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(testHub.updateSuite(requireParam(c, 'suiteId'), body, c.get('actor')));
@@ -1018,10 +1040,32 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   // Executions
+  app.get('/api/test-executions/:executionId', requireAuth, (c) => {
+    return c.json(testHub.getTestExecution(requireParam(c, 'executionId'), c.get('actor')));
+  });
+
   app.post('/api/test-executions/:executionId/heartbeat', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(
       testHub.heartbeatTestExecution(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/pause-for-human', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      testHub.pauseTestExecutionForHuman(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/resume-from-human', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      testHub.resumeTestExecutionFromHuman(requireParam(c, 'executionId'), body, c.get('actor')),
     );
   });
 

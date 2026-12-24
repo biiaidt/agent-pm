@@ -440,6 +440,15 @@ export const TEST_EXECUTION_STATUS_META: Record<
     cardBg: 'bg-sky-500/[0.10] hover:bg-sky-500/[0.16]',
     cardBorder: 'border-sky-400/55',
   },
+  waiting_for_human: {
+    label: '等待人工配合',
+    text: 'text-fuchsia-200',
+    bg: 'bg-fuchsia-500/20',
+    border: 'border-fuchsia-400/55',
+    dot: 'bg-fuchsia-400',
+    cardBg: 'bg-fuchsia-500/[0.12] hover:bg-fuchsia-500/[0.18]',
+    cardBorder: 'border-fuchsia-400/60 ring-1 ring-fuchsia-400/20',
+  },
   pending: {
     label: '待执行',
     text: 'text-slate-400',

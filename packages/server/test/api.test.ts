@@ -1087,7 +1087,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 32 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 Test Hub tools)
+    // tools/list -> verify all 35 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1117,10 +1117,13 @@ describe('agent-pm server API & MCP', () => {
       'list_submissions',
       'list_test_runs',
       'list_test_suites',
+      'pause_test_execution_for_human',
+      'preview_derived_suite',
       'recover_stale_run',
       'recover_stale_test_execution',
       'report_test_result',
       'rerun_test_run',
+      'resume_test_execution_from_human',
       'review_submission',
       'submit_audit_verdict',
       'submit_run_report',

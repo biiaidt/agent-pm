@@ -21,13 +21,18 @@ import {
   HeartbeatTestExecutionSchema,
   ImportTestSuiteSchema,
   LinkTestExecutionTaskSchema,
+  PauseTestExecutionForHumanSchema,
+  PreviewDerivedSuiteSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
   RerunTestRunSchema,
+  ResumeTestExecutionFromHumanSchema,
   TestArtifactKindSchema,
   TestBuildArtifactOverrideSchema,
+  TestKeySchema,
   TestRerunModeSchema,
   TestRunStatusSchema,
+  TestVariantScopeSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
@@ -447,7 +452,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'create_test_run',
     {
       description:
-        'Create a Test Run for a released build: freezes enabled stages/cases and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). rerun_mode defaults to "full"; "from_failed" with a blocked parent_run_id inherits passed stages read-only and re-queues the failed stage onwards. Admin/orchestrator only.',
+        'Create a Test Run for a released build: derives Base + Variant (variant_key, spec_ref, scope[full|delta_plus_smoke]), freezes 100% concrete checkpoints & enabled stages/cases, and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). Admin/orchestrator only.',
       inputSchema: { project_id: z.string().min(1), ...CreateTestRunSchema.shape },
     },
     async ({ project_id, ...input }) => runTool(() => testHub.createTestRun(project_id, input, actor)),
@@ -502,7 +507,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'report_test_result',
     {
       description:
-        'Report passed | warning | failed for a running execution (summary, error_detail, metrics, artifact_ids). Applies: serial failed blocks immediately; parallel finish_stage_then_block (default) or fail_fast; warning never blocks (final passed_with_warnings). Secrets rejected with 422.',
+        'Report passed | warning | failed for a running execution (summary, error_detail, metrics, artifact_ids, checkpoint_results[]). When frozen applicable checkpoints exist, enforces strict 422 anti-skip gates (coverage, valid keys, concrete observed, required evidence, verdict consistency). Secrets rejected with 422.',
       inputSchema: { execution_id: z.string().min(1), ...ReportTestResultSchema.shape },
     },
     async ({ execution_id, ...input }) => runTool(() => testHub.reportTestResult(execution_id, input, actor)),
@@ -576,12 +581,15 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'rerun_test_run',
     {
       description:
-        'Start Round N+1 rerun from an existing Test Run (parent_run_id accepts run UUID or TR-<PREFIX>-<SEQ>): inherits suite_id and root_run_id, auto-increments round, defaults rerun_mode="full", supports rerun_mode="from_failed" (inherits upstream passed/warning stages read-only from a blocked parent), and accepts new build artifact metadata. Admin/orchestrator only.',
+        'Start Round N+1 rerun from an existing Test Run (parent_run_id accepts run UUID or TR-<PREFIX>-<SEQ>): inherits suite_id, root_run_id, variant_key, spec_ref and scope (unless overridden), auto-increments round, defaults rerun_mode="full", supports rerun_mode="from_failed", and accepts new build artifact metadata. Admin/orchestrator only.',
       inputSchema: {
         project_id: z.string().min(1).optional(),
         parent_run_id: z.string().min(1),
         rerun_mode: TestRerunModeSchema.optional(),
         round: z.number().int().min(1).max(10000).optional(),
+        variant_key: TestKeySchema.optional(),
+        spec_ref: z.string().trim().min(1).max(200).optional(),
+        scope: TestVariantScopeSchema.optional(),
         note: z.string().max(5000).optional(),
         artifact: TestBuildArtifactOverrideSchema.optional(),
         version: z.string().trim().min(1).max(80).optional(),
@@ -616,6 +624,49 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     },
     async ({ project_id, ...query }) =>
       runTool(() => testHub.getTestRunLineage(project_id, query, actor)),
+  );
+
+  // APM-13 Test Hub Derive & Human-In-The-Loop MCP tools (3)
+  server.registerTool(
+    'preview_derived_suite',
+    {
+      description:
+        'Read-only preview of a derived test suite for a variant_key and scope (full | delta_plus_smoke): resolves inheritance chain, merges params, renders {{params.*}}, evaluates when conditions, applies overrides, and shows pruned stages and diff annotations. Admin/orchestrator/member only (workers 403).',
+      inputSchema: {
+        suite_id: z.string().min(1),
+        ...PreviewDerivedSuiteSchema.shape,
+      },
+    },
+    async ({ suite_id, ...input }) =>
+      runTool(() => testHub.previewDerivedSuite(suite_id, input, actor)),
+  );
+
+  server.registerTool(
+    'pause_test_execution_for_human',
+    {
+      description:
+        'Pause a running test execution in waiting_for_human status with instructions and optional artifact_ids for human action (e.g. real-device scan/payment). Freezes lease countdown (lease_expires_at=null) so stale recovery strictly skips it. Worker/orchestrator/admin allowed.',
+      inputSchema: {
+        execution_id: z.string().min(1),
+        ...PauseTestExecutionForHumanSchema.shape,
+      },
+    },
+    async ({ execution_id, ...input }) =>
+      runTool(() => testHub.pauseTestExecutionForHuman(execution_id, input, actor)),
+  );
+
+  server.registerTool(
+    'resume_test_execution_from_human',
+    {
+      description:
+        'Resume a waiting_for_human test execution back to running with optional human_response_note and manual_checkpoint_results. Restores lease_expires_at = now + max(remaining_lease_seconds, 600s). Admin/orchestrator ONLY (workers and members 403).',
+      inputSchema: {
+        execution_id: z.string().min(1),
+        ...ResumeTestExecutionFromHumanSchema.shape,
+      },
+    },
+    async ({ execution_id, ...input }) =>
+      runTool(() => testHub.resumeTestExecutionFromHuman(execution_id, input, actor)),
   );
 }
 

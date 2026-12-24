@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS test_suites (
   description TEXT NOT NULL DEFAULT '',
   default_rerun_mode TEXT NOT NULL DEFAULT 'full',
   enabled INTEGER NOT NULL DEFAULT 1,
+  variants_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(project_id, suite_key),
@@ -292,6 +293,7 @@ CREATE TABLE IF NOT EXISTS test_stages (
   mode TEXT NOT NULL,
   failure_policy TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
+  smoke INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(suite_id, stage_key),
@@ -309,11 +311,13 @@ CREATE TABLE IF NOT EXISTS test_cases (
   feature_tags_json TEXT NOT NULL DEFAULT '[]',
   priority INTEGER NOT NULL DEFAULT 2,
   enabled INTEGER NOT NULL DEFAULT 1,
+  smoke INTEGER NOT NULL DEFAULT 0,
   case_order INTEGER NOT NULL DEFAULT 0,
   depends_on_json TEXT NOT NULL DEFAULT '[]',
   required_capabilities_json TEXT NOT NULL DEFAULT '[]',
   instructions TEXT NOT NULL DEFAULT '',
   expected_criteria_json TEXT NOT NULL DEFAULT '{}',
+  checkpoints_json TEXT NOT NULL DEFAULT '[]',
   lease_minutes INTEGER,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -335,6 +339,9 @@ CREATE TABLE IF NOT EXISTS test_runs (
   root_run_id TEXT,
   parent_run_id TEXT,
   rerun_mode TEXT NOT NULL DEFAULT 'full',
+  variant_key TEXT,
+  spec_ref TEXT,
+  scope TEXT NOT NULL DEFAULT 'full',
   status TEXT NOT NULL DEFAULT 'queued',
   release_qualified INTEGER NOT NULL DEFAULT 0,
   warnings_summary_json TEXT NOT NULL DEFAULT '[]',
@@ -363,6 +370,7 @@ CREATE TABLE IF NOT EXISTS test_run_stages (
   stage_order INTEGER NOT NULL,
   mode TEXT NOT NULL,
   failure_policy TEXT NOT NULL,
+  smoke INTEGER NOT NULL DEFAULT 0,
   inherited INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   UNIQUE(run_id, stage_key),
@@ -398,6 +406,16 @@ CREATE TABLE IF NOT EXISTS test_executions (
   artifact_ids_json TEXT NOT NULL DEFAULT '[]',
   linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
   skip_reason TEXT,
+  checkpoint_results_json TEXT NOT NULL DEFAULT '[]',
+  paused_at TEXT,
+  resumed_at TEXT,
+  remaining_lease_seconds INTEGER,
+  waiting_checkpoint_key TEXT,
+  instruction_for_human TEXT,
+  waiting_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  human_response_note TEXT,
+  human_resumed INTEGER NOT NULL DEFAULT 0,
+  manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(run_id, case_key),
@@ -517,6 +535,45 @@ function runAdditiveMigrations(db: Db): void {
     'test_executions',
     'linked_task_keys_json',
     "linked_task_keys_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  // APM-13: Checkpoints, Variants, Derive metadata, and Human-In-The-Loop pause (strictly additive)
+  ensureColumn(db, 'test_suites', 'variants_json', "variants_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'test_stages', 'smoke', 'smoke INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'test_cases', 'smoke', 'smoke INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(db, 'test_cases', 'checkpoints_json', "checkpoints_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'test_runs', 'variant_key', 'variant_key TEXT');
+  ensureColumn(db, 'test_runs', 'spec_ref', 'spec_ref TEXT');
+  ensureColumn(db, 'test_runs', 'scope', "scope TEXT NOT NULL DEFAULT 'full'");
+  ensureColumn(db, 'test_run_stages', 'smoke', 'smoke INTEGER NOT NULL DEFAULT 0');
+  ensureColumn(
+    db,
+    'test_executions',
+    'checkpoint_results_json',
+    "checkpoint_results_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'test_executions', 'paused_at', 'paused_at TEXT');
+  ensureColumn(db, 'test_executions', 'resumed_at', 'resumed_at TEXT');
+  ensureColumn(db, 'test_executions', 'remaining_lease_seconds', 'remaining_lease_seconds INTEGER');
+  ensureColumn(db, 'test_executions', 'waiting_checkpoint_key', 'waiting_checkpoint_key TEXT');
+  ensureColumn(db, 'test_executions', 'instruction_for_human', 'instruction_for_human TEXT');
+  ensureColumn(
+    db,
+    'test_executions',
+    'waiting_artifact_ids_json',
+    "waiting_artifact_ids_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'test_executions', 'human_response_note', 'human_response_note TEXT');
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_resumed',
+    'human_resumed INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(
+    db,
+    'test_executions',
+    'manual_checkpoint_results_json',
+    "manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]'",
   );
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);

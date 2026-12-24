@@ -41,12 +41,51 @@ export type TestRunStatus = z.infer<typeof TestRunStatusSchema>;
 export const TestExecutionStatusSchema = z.enum([
   'pending',
   'running',
+  'waiting_for_human',
   'passed',
   'warning',
   'failed',
   'skipped',
 ]);
 export type TestExecutionStatus = z.infer<typeof TestExecutionStatusSchema>;
+
+export const TestCheckpointVerifyTypeSchema = z.enum([
+  'registry',
+  'file',
+  'service',
+  'process',
+  'ui_state',
+  'popup',
+  'ui_geometry',
+  'telemetry',
+  'network',
+  'command',
+  'manual',
+  'other',
+]);
+export type TestCheckpointVerifyType = z.infer<typeof TestCheckpointVerifyTypeSchema>;
+
+export const TestCheckpointExecutionModeSchema = z.enum(['automated', 'manual_signoff']);
+export type TestCheckpointExecutionMode = z.infer<typeof TestCheckpointExecutionModeSchema>;
+
+export const TestCheckpointResultStatusSchema = z.enum([
+  'passed',
+  'warning',
+  'failed',
+  'skipped',
+]);
+export type TestCheckpointResultStatus = z.infer<typeof TestCheckpointResultStatusSchema>;
+
+export const TestVariantScopeSchema = z.enum(['full', 'delta_plus_smoke']);
+export type TestVariantScope = z.infer<typeof TestVariantScopeSchema>;
+
+export const TestDerivationSourceSchema = z.enum([
+  'base',
+  'overridden',
+  'added',
+  'not_applicable_by_variant',
+]);
+export type TestDerivationSource = z.infer<typeof TestDerivationSourceSchema>;
 
 export const TestStageStatusSchema = z.enum([
   'pending',
@@ -97,6 +136,162 @@ const ExpectedCriteriaSchema = z.object({
 export type TestExpectedCriteria = z.infer<typeof ExpectedCriteriaSchema>;
 export const TestExpectedCriteriaSchema = ExpectedCriteriaSchema;
 
+// --- APM-13: Atomic Checkpoints & Suite Variants ---
+
+export const TestParamKeySchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[A-Za-z0-9_][A-Za-z0-9._-]{0,79}$/,
+    'param key must be 1-80 chars of A-Z, a-z, 0-9, "_", ".", "-" and start with a letter, digit or "_"',
+  );
+
+export const TestVariantParamValueSchema = z.union([
+  z.string().max(2000),
+  z.number().finite(),
+  z.boolean(),
+]);
+export type TestVariantParamValue = z.infer<typeof TestVariantParamValueSchema>;
+
+export const TestVariantParamsSchema = z.record(TestParamKeySchema, TestVariantParamValueSchema);
+export type TestVariantParams = z.infer<typeof TestVariantParamsSchema>;
+
+export const TestCheckpointSchema = z.object({
+  checkpoint_key: TestKeySchema,
+  title: z.string().trim().min(1).max(200),
+  precondition: z.string().max(5000).default(''),
+  action: z.string().max(10000).default(''),
+  expected: z.string().trim().min(1).max(2000),
+  when: z.string().trim().max(500).optional(),
+  verify_type: TestCheckpointVerifyTypeSchema.default('other'),
+  execution_mode: TestCheckpointExecutionModeSchema.default('automated'),
+  required: z.boolean().default(true),
+  evidence_required: z.boolean().default(false),
+  smoke: z.boolean().default(false),
+});
+export type TestCheckpoint = z.infer<typeof TestCheckpointSchema>;
+
+export const TestCheckpointPatchSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  precondition: z.string().max(5000).optional(),
+  action: z.string().max(10000).optional(),
+  expected: z.string().trim().min(1).max(2000).optional(),
+  when: z.string().trim().max(500).nullable().optional(),
+  verify_type: TestCheckpointVerifyTypeSchema.optional(),
+  execution_mode: TestCheckpointExecutionModeSchema.optional(),
+  required: z.boolean().optional(),
+  evidence_required: z.boolean().optional(),
+  smoke: z.boolean().optional(),
+  // Optional case-level fields when checkpoint_key is omitted
+  instructions: z.string().max(50000).optional(),
+  expected_criteria: ExpectedCriteriaSchema.optional(),
+  priority: z.number().int().min(0).max(3).optional(),
+  required_capabilities: CapabilityListSchema.optional(),
+  feature_tags: TagListSchema.optional(),
+  lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
+});
+export type TestCheckpointPatch = z.infer<typeof TestCheckpointPatchSchema>;
+
+export const CreateTestCaseSchema = z.object({
+  case_key: TestKeySchema,
+  title: z.string().trim().min(1).max(200),
+  feature_tags: TagListSchema.default([]),
+  priority: z.number().int().min(0).max(3).default(2),
+  enabled: z.boolean().default(true),
+  smoke: z.boolean().default(false),
+  case_order: z.number().int().min(0).max(100000).optional(),
+  depends_on: z.array(TestKeySchema).max(50).default([]),
+  required_capabilities: CapabilityListSchema.default([]),
+  instructions: z.string().max(50000).default(''),
+  expected_criteria: ExpectedCriteriaSchema.default({}),
+  checkpoints: z.array(TestCheckpointSchema).max(200).default([]),
+  lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
+});
+export type CreateTestCaseInput = z.input<typeof CreateTestCaseSchema>;
+
+export const UpdateTestCaseSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  feature_tags: TagListSchema.optional(),
+  priority: z.number().int().min(0).max(3).optional(),
+  enabled: z.boolean().optional(),
+  smoke: z.boolean().optional(),
+  case_order: z.number().int().min(0).max(100000).optional(),
+  depends_on: z.array(TestKeySchema).max(50).optional(),
+  required_capabilities: CapabilityListSchema.optional(),
+  instructions: z.string().max(50000).optional(),
+  expected_criteria: ExpectedCriteriaSchema.optional(),
+  checkpoints: z.array(TestCheckpointSchema).max(200).optional(),
+  lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
+});
+export type UpdateTestCaseInput = z.infer<typeof UpdateTestCaseSchema>;
+
+export const TestVariantOverrideSchema = z.discriminatedUnion('op', [
+  z.object({
+    op: z.literal('override'),
+    case_key: TestKeySchema,
+    checkpoint_key: TestKeySchema.optional(),
+    title: z.string().trim().min(1).max(200).optional(),
+    precondition: z.string().max(5000).optional(),
+    action: z.string().max(10000).optional(),
+    expected: z.string().trim().min(1).max(2000).optional(),
+    when: z.string().trim().max(500).nullable().optional(),
+    verify_type: TestCheckpointVerifyTypeSchema.optional(),
+    execution_mode: TestCheckpointExecutionModeSchema.optional(),
+    required: z.boolean().optional(),
+    evidence_required: z.boolean().optional(),
+    smoke: z.boolean().optional(),
+    instructions: z.string().max(50000).optional(),
+    expected_criteria: ExpectedCriteriaSchema.optional(),
+    priority: z.number().int().min(0).max(3).optional(),
+    required_capabilities: CapabilityListSchema.optional(),
+    feature_tags: TagListSchema.optional(),
+    lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
+    patch: TestCheckpointPatchSchema.optional(),
+  }),
+  z.object({
+    op: z.literal('disable'),
+    case_key: TestKeySchema,
+    checkpoint_key: TestKeySchema.optional(),
+    reason: z.string().trim().min(1).max(1000),
+  }),
+  z.object({
+    op: z.literal('add'),
+    case_key: TestKeySchema.optional(),
+    checkpoint: TestCheckpointSchema.optional(),
+    // Flat checkpoint fields accepted as shorthand when adding a checkpoint to an existing case_key
+    checkpoint_key: TestKeySchema.optional(),
+    title: z.string().trim().min(1).max(200).optional(),
+    precondition: z.string().max(5000).optional(),
+    action: z.string().max(10000).optional(),
+    expected: z.string().trim().min(1).max(2000).optional(),
+    when: z.string().trim().max(500).optional(),
+    verify_type: TestCheckpointVerifyTypeSchema.optional(),
+    execution_mode: TestCheckpointExecutionModeSchema.optional(),
+    required: z.boolean().optional(),
+    evidence_required: z.boolean().optional(),
+    smoke: z.boolean().optional(),
+    // Variant-only case addition targeting a stage_key (optionally creating stage metadata)
+    stage_key: TestKeySchema.optional(),
+    stage_order: z.number().int().min(0).max(100000).optional(),
+    stage_name: z.string().trim().min(1).max(160).optional(),
+    stage_mode: TestStageModeSchema.optional(),
+    stage_failure_policy: TestFailurePolicySchema.optional(),
+    case: CreateTestCaseSchema.optional(),
+  }),
+]);
+export type TestVariantOverride = z.infer<typeof TestVariantOverrideSchema>;
+
+export const TestVariantSchema = z.object({
+  variant_key: TestKeySchema,
+  name: z.string().trim().min(1).max(160),
+  description: z.string().max(5000).default(''),
+  extends: TestKeySchema.optional(),
+  test_scope_default: TestVariantScopeSchema.default('full'),
+  params: TestVariantParamsSchema.default({}),
+  overrides: z.array(TestVariantOverrideSchema).max(300).default([]),
+});
+export type TestVariant = z.infer<typeof TestVariantSchema>;
+
 // --- Template CRUD ---
 
 export const CreateTestSuiteSchema = z.object({
@@ -105,14 +300,16 @@ export const CreateTestSuiteSchema = z.object({
   description: z.string().max(10000).default(''),
   default_rerun_mode: TestRerunModeSchema.default('full'),
   enabled: z.boolean().default(true),
+  variants: z.array(TestVariantSchema).max(100).default([]),
 });
-export type CreateTestSuiteInput = z.infer<typeof CreateTestSuiteSchema>;
+export type CreateTestSuiteInput = z.input<typeof CreateTestSuiteSchema>;
 
 export const UpdateTestSuiteSchema = z.object({
   name: z.string().trim().min(1).max(160).optional(),
   description: z.string().max(10000).optional(),
   default_rerun_mode: TestRerunModeSchema.optional(),
   enabled: z.boolean().optional(),
+  variants: z.array(TestVariantSchema).max(100).optional(),
 });
 export type UpdateTestSuiteInput = z.infer<typeof UpdateTestSuiteSchema>;
 
@@ -123,8 +320,9 @@ export const CreateTestStageSchema = z.object({
   mode: TestStageModeSchema,
   failure_policy: TestFailurePolicySchema.optional(),
   enabled: z.boolean().default(true),
+  smoke: z.boolean().default(false),
 });
-export type CreateTestStageInput = z.infer<typeof CreateTestStageSchema>;
+export type CreateTestStageInput = z.input<typeof CreateTestStageSchema>;
 
 export const UpdateTestStageSchema = z.object({
   name: z.string().trim().min(1).max(160).optional(),
@@ -132,37 +330,15 @@ export const UpdateTestStageSchema = z.object({
   mode: TestStageModeSchema.optional(),
   failure_policy: TestFailurePolicySchema.optional(),
   enabled: z.boolean().optional(),
+  smoke: z.boolean().optional(),
 });
 export type UpdateTestStageInput = z.infer<typeof UpdateTestStageSchema>;
 
-export const CreateTestCaseSchema = z.object({
-  case_key: TestKeySchema,
-  title: z.string().trim().min(1).max(200),
-  feature_tags: TagListSchema.default([]),
-  priority: z.number().int().min(0).max(3).default(2),
-  enabled: z.boolean().default(true),
-  case_order: z.number().int().min(0).max(100000).optional(),
-  depends_on: z.array(TestKeySchema).max(50).default([]),
-  required_capabilities: CapabilityListSchema.default([]),
-  instructions: z.string().max(50000).default(''),
-  expected_criteria: ExpectedCriteriaSchema.default({}),
-  lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
+export const PreviewDerivedSuiteSchema = z.object({
+  variant_key: TestKeySchema.optional(),
+  scope: TestVariantScopeSchema.optional(),
 });
-export type CreateTestCaseInput = z.infer<typeof CreateTestCaseSchema>;
-
-export const UpdateTestCaseSchema = z.object({
-  title: z.string().trim().min(1).max(200).optional(),
-  feature_tags: TagListSchema.optional(),
-  priority: z.number().int().min(0).max(3).optional(),
-  enabled: z.boolean().optional(),
-  case_order: z.number().int().min(0).max(100000).optional(),
-  depends_on: z.array(TestKeySchema).max(50).optional(),
-  required_capabilities: CapabilityListSchema.optional(),
-  instructions: z.string().max(50000).optional(),
-  expected_criteria: ExpectedCriteriaSchema.optional(),
-  lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
-});
-export type UpdateTestCaseInput = z.infer<typeof UpdateTestCaseSchema>;
+export type PreviewDerivedSuiteInput = z.infer<typeof PreviewDerivedSuiteSchema>;
 
 // --- JSON bulk import / export (idempotent upsert by keys) ---
 
@@ -227,6 +403,9 @@ export const CreateTestRunSchema = z.object({
   round: z.number().int().min(1).max(10000).optional(),
   parent_run_id: z.string().trim().min(1).max(120).optional(),
   rerun_mode: TestRerunModeSchema.optional(),
+  variant_key: TestKeySchema.optional(),
+  spec_ref: z.string().trim().min(1).max(200).optional(),
+  scope: TestVariantScopeSchema.optional(),
   note: z.string().max(5000).optional(),
 });
 export type CreateTestRunInput = z.infer<typeof CreateTestRunSchema>;
@@ -245,14 +424,38 @@ export const HeartbeatTestExecutionSchema = z.object({
 });
 export type HeartbeatTestExecutionInput = z.infer<typeof HeartbeatTestExecutionSchema>;
 
+export const TestCheckpointResultSchema = z.object({
+  checkpoint_key: TestKeySchema,
+  status: TestCheckpointResultStatusSchema,
+  observed: z.string().max(10000).default(''),
+  skip_reason: z.string().max(2000).optional(),
+  artifact_ids: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
+});
+export type TestCheckpointResultInput = z.infer<typeof TestCheckpointResultSchema>;
+export type TestCheckpointResultDTO = TestCheckpointResultInput;
+
 export const ReportTestResultSchema = z.object({
   result: TestCaseOutcomeSchema,
   summary: z.string().trim().min(1).max(10000),
   error_detail: z.string().max(50000).optional(),
   metrics: z.record(z.unknown()).optional(),
   artifact_ids: z.array(z.string().trim().min(1).max(80)).max(100).default([]),
+  checkpoint_results: z.array(TestCheckpointResultSchema).max(300).optional(),
 });
 export type ReportTestResultInput = z.infer<typeof ReportTestResultSchema>;
+
+export const PauseTestExecutionForHumanSchema = z.object({
+  checkpoint_key: TestKeySchema.optional(),
+  instruction_for_human: z.string().trim().min(1).max(10000),
+  artifact_ids: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
+});
+export type PauseTestExecutionForHumanInput = z.infer<typeof PauseTestExecutionForHumanSchema>;
+
+export const ResumeTestExecutionFromHumanSchema = z.object({
+  human_response_note: z.string().max(10000).optional(),
+  manual_checkpoint_results: z.array(TestCheckpointResultSchema).max(200).optional(),
+});
+export type ResumeTestExecutionFromHumanInput = z.infer<typeof ResumeTestExecutionFromHumanSchema>;
 
 export const RecoverStaleTestExecutionSchema = z.object({
   /** requeue = put back to pending (default); fail = record as failed and apply failure policy. */
@@ -275,6 +478,9 @@ export const RerunTestRunSchema = z.object({
   parent_run_id: z.string().trim().min(1).max(120).optional(),
   rerun_mode: TestRerunModeSchema.default('full'),
   round: z.number().int().min(1).max(10000).optional(),
+  variant_key: TestKeySchema.optional(),
+  spec_ref: z.string().trim().min(1).max(200).optional(),
+  scope: TestVariantScopeSchema.optional(),
   note: z.string().max(5000).optional(),
   artifact: TestBuildArtifactOverrideSchema.optional(),
   version: z.string().trim().min(1).max(80).optional(),
@@ -319,11 +525,13 @@ export interface TestCaseDTO {
   feature_tags: string[];
   priority: number;
   enabled: boolean;
+  smoke: boolean;
   case_order: number;
   depends_on: string[];
   required_capabilities: string[];
   instructions: string;
   expected_criteria: TestExpectedCriteria;
+  checkpoints: TestCheckpoint[];
   lease_minutes: number | null;
   created_at: string;
   updated_at: string;
@@ -339,6 +547,7 @@ export interface TestStageDTO {
   mode: TestStageMode;
   failure_policy: TestFailurePolicy;
   enabled: boolean;
+  smoke: boolean;
   created_at: string;
   updated_at: string;
   cases?: TestCaseDTO[];
@@ -352,11 +561,123 @@ export interface TestSuiteDTO {
   description: string;
   default_rerun_mode: TestRerunMode;
   enabled: boolean;
+  variants: TestVariant[];
   created_at: string;
   updated_at: string;
   stage_count?: number;
   case_count?: number;
   stages?: TestStageDTO[];
+}
+
+export interface FrozenTestCheckpoint extends TestCheckpoint {
+  applicable: boolean;
+  derivation_source: TestDerivationSource;
+  skip_reason: string | null;
+  referenced_params?: string[];
+  matched_by?: string[];
+}
+
+export interface DerivedCaseDTO {
+  case_key: string;
+  title: string;
+  feature_tags: string[];
+  priority: number;
+  case_order: number;
+  depends_on: string[];
+  required_capabilities: string[];
+  instructions: string;
+  expected_criteria: TestExpectedCriteria;
+  lease_minutes: number | null;
+  smoke: boolean;
+  applicable: boolean;
+  derivation_source: TestDerivationSource;
+  skip_reason: string | null;
+  checkpoints: FrozenTestCheckpoint[];
+}
+
+export interface DerivedStageDTO {
+  stage_key: string;
+  name: string;
+  stage_order: number;
+  mode: TestStageMode;
+  failure_policy: TestFailurePolicy;
+  smoke: boolean;
+  derivation_source: 'base' | 'added';
+  cases: DerivedCaseDTO[];
+}
+
+export interface DerivedSuitePreviewDTO {
+  suite_id: string;
+  suite_key: string;
+  suite_name: string;
+  variant_key: string | null;
+  variant_name: string | null;
+  scope: TestVariantScope;
+  inheritance_chain: string[];
+  effective_params: TestVariantParams;
+  changed_params: string[];
+  pruned_stage_keys: string[];
+  summary: {
+    total_stages: number;
+    included_stages: number;
+    pruned_stages: number;
+    total_cases: number;
+    included_cases: number;
+    not_applicable_cases: number;
+    total_checkpoints: number;
+    applicable_checkpoints: number;
+    not_applicable_checkpoints: number;
+    overridden_checkpoints: number;
+    added_checkpoints: number;
+    smoke_checkpoints: number;
+  };
+  stages: DerivedStageDTO[];
+}
+
+export interface TestCheckpointStats {
+  total: number;
+  applicable: number;
+  passed: number;
+  warning: number;
+  failed: number;
+  skipped: number;
+  not_applicable_by_variant: number;
+  pending_manual_signoff: number;
+}
+
+export interface TestCheckpointIssueDTO {
+  execution_id: string;
+  stage_key: string;
+  stage_name?: string;
+  case_key: string;
+  case_title: string;
+  checkpoint_key: string;
+  checkpoint_title: string;
+  status: 'failed' | 'warning';
+  required: boolean;
+  execution_mode: TestCheckpointExecutionMode;
+  expected: string;
+  observed: string;
+  artifact_ids: string[];
+  artifact_urls: string[];
+}
+
+export interface WaitingHumanExecutionDTO {
+  test_task_id: string;
+  test_run_id: string;
+  execution_id: string;
+  case_key: string;
+  case_title: string;
+  stage_key: string;
+  stage_name: string;
+  checkpoint_key: string | null;
+  instruction_for_human: string | null;
+  artifact_ids: string[];
+  artifact_urls: string[];
+  paused_at: string | null;
+  remaining_lease_seconds: number | null;
+  variant_key: string | null;
+  spec_ref: string | null;
 }
 
 export interface TestWarningSummaryItem {
@@ -369,7 +690,8 @@ export interface TestWarningSummaryItem {
   inherited: boolean;
 }
 
-export type TestRunExecutionCounts = Record<TestExecutionStatus, number> & {
+export type TestRunExecutionCounts = Omit<Record<TestExecutionStatus, number>, 'waiting_for_human'> & {
+  waiting_for_human?: number;
   total: number;
   inherited: number;
 };
@@ -388,6 +710,9 @@ export interface TestRunDTO {
   parent_run_id: string | null;
   parent_test_task_id: string | null;
   rerun_mode: TestRerunMode;
+  variant_key: string | null;
+  spec_ref: string | null;
+  scope: TestVariantScope;
   status: TestRunStatus;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
@@ -429,6 +754,9 @@ export interface TestCaseSnapshot {
   required_capabilities: string[];
   instructions: string;
   expected_criteria: TestExpectedCriteria;
+  checkpoints?: FrozenTestCheckpoint[];
+  smoke?: boolean;
+  derivation_source?: TestDerivationSource;
   lease_minutes: number | null;
 }
 
@@ -462,6 +790,19 @@ export interface TestExecutionDTO {
   artifact_ids: string[];
   linked_task_keys: string[];
   skip_reason: string | null;
+  checkpoint_results: TestCheckpointResultDTO[];
+  checkpoint_stats: TestCheckpointStats;
+  failed_checkpoints: TestCheckpointIssueDTO[];
+  warning_checkpoints: TestCheckpointIssueDTO[];
+  paused_at: string | null;
+  resumed_at: string | null;
+  remaining_lease_seconds: number | null;
+  waiting_checkpoint_key: string | null;
+  instruction_for_human: string | null;
+  waiting_artifact_ids: string[];
+  human_response_note: string | null;
+  human_resumed: boolean;
+  manual_checkpoint_results: TestCheckpointResultDTO[];
   is_stale?: boolean;
   lease_remaining_seconds?: number | null;
 }
@@ -497,6 +838,10 @@ export interface TestRunStatusResponse {
   run: TestRunDTO;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
+  checkpoint_stats: TestCheckpointStats;
+  failed_checkpoints: TestCheckpointIssueDTO[];
+  warning_checkpoints: TestCheckpointIssueDTO[];
+  waiting_human_executions: WaitingHumanExecutionDTO[];
   progress: {
     total: number;
     finished: number;
@@ -548,6 +893,9 @@ export interface ActiveTestRunSnapshotDTO {
   suite_id: string;
   suite_key: string;
   suite_name: string;
+  variant_key: string | null;
+  spec_ref: string | null;
+  scope: TestVariantScope;
   status: TestRunStatus;
   round: number;
   rerun_mode: TestRerunMode;
@@ -562,6 +910,8 @@ export interface ActiveTestRunSnapshotDTO {
     percent: number;
     counts: Record<TestExecutionStatus, number> & { inherited: number };
   };
+  checkpoint_stats: TestCheckpointStats;
+  waiting_human_count: number;
   stale_executions_count: number;
   pending_block: boolean;
   started_at: string | null;
@@ -577,6 +927,9 @@ export interface BlockedTestRunSnapshotDTO {
   suite_id: string;
   suite_key: string;
   suite_name: string;
+  variant_key: string | null;
+  spec_ref: string | null;
+  scope: TestVariantScope;
   round: number;
   rerun_mode: TestRerunMode;
   version: string;
@@ -592,6 +945,9 @@ export interface BlockedTestRunSnapshotDTO {
   failed_case_keys: string[];
   linked_task_keys: string[];
   child_test_task_ids: string[];
+  checkpoint_stats: TestCheckpointStats;
+  failed_checkpoints: TestCheckpointIssueDTO[];
+  warning_checkpoints: TestCheckpointIssueDTO[];
   blocked_at: string | null;
 }
 
@@ -603,6 +959,9 @@ export interface UnlinkedFailedExecutionSnapshotDTO {
   run_status: TestRunStatus;
   suite_id: string;
   suite_key: string;
+  variant_key: string | null;
+  spec_ref: string | null;
+  scope: TestVariantScope;
   execution_id: string;
   case_key: string;
   case_title: string;
@@ -612,6 +971,9 @@ export interface UnlinkedFailedExecutionSnapshotDTO {
   error_detail: string | null;
   artifact_ids: string[];
   artifact_urls: string[];
+  checkpoint_stats: TestCheckpointStats;
+  failed_checkpoints: TestCheckpointIssueDTO[];
+  warning_checkpoints: TestCheckpointIssueDTO[];
   version: string;
   build_number: string | null;
   channel: string | null;

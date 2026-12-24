@@ -10,9 +10,12 @@ import {
   HeartbeatTestExecutionSchema,
   ImportTestSuitesSchema,
   LinkTestExecutionTaskSchema,
+  PauseTestExecutionForHumanSchema,
+  PreviewDerivedSuiteSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
   RerunTestRunSchema,
+  ResumeTestExecutionFromHumanSchema,
   TestBuildArtifactSchema,
   TestRunLineageQuerySchema,
   UpdateTestCaseSchema,
@@ -22,6 +25,8 @@ import {
   type ActorRole,
   type BlockedTestRunSnapshotDTO,
   type ClaimTestCaseResponse,
+  type DerivedSuitePreviewDTO,
+  type FrozenTestCheckpoint,
   type HumanVerification,
   type ImportTestSuiteInput,
   type LineageLinkedTaskDTO,
@@ -33,6 +38,10 @@ import {
   type TestCaseDTO,
   type TestCaseOutcome,
   type TestCaseSnapshot,
+  type TestCheckpoint,
+  type TestCheckpointIssueDTO,
+  type TestCheckpointResultDTO,
+  type TestCheckpointStats,
   type TestExecutionDTO,
   type TestExecutionStatus,
   type TestFailurePolicy,
@@ -51,8 +60,11 @@ import {
   type TestStageProgress,
   type TestStageStatus,
   type TestSuiteDTO,
+  type TestVariant,
+  type TestVariantScope,
   type TestWarningSummaryItem,
   type UnlinkedFailedExecutionSnapshotDTO,
+  type WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
@@ -66,6 +78,16 @@ import {
   recordEvent,
   sanitizeFilename,
 } from './service.js';
+import {
+  addCheckpointStats,
+  computeExecutionCheckpointSummary,
+  deriveSuite,
+  emptyCheckpointStats,
+  validateCheckpointResultsForReport,
+  validateCheckpoints,
+  validateManualOrPartialCheckpointResults,
+  validateVariants,
+} from './test-hub-engine.js';
 
 type Row = Record<string, unknown>;
 
@@ -134,11 +156,19 @@ const EXT_MIME: Record<string, string> = {
 // --- Small helpers ---
 
 function emptyCounts(): Record<TestExecutionStatus, number> {
-  return { pending: 0, running: 0, passed: 0, warning: 0, failed: 0, skipped: 0 };
+  return {
+    pending: 0,
+    running: 0,
+    waiting_for_human: 0,
+    passed: 0,
+    warning: 0,
+    failed: 0,
+    skipped: 0,
+  };
 }
 
 function isNonTerminalExec(status: string): boolean {
-  return status === 'pending' || status === 'running';
+  return status === 'pending' || status === 'running' || status === 'waiting_for_human';
 }
 
 function isSuccessExec(status: string): boolean {
@@ -195,6 +225,7 @@ function toSuiteDTO(row: Row): TestSuiteDTO {
     description: String(row.description ?? ''),
     default_rerun_mode: String(row.default_rerun_mode) as TestRerunMode,
     enabled: intToBool(row.enabled),
+    variants: parseJson<TestVariant[]>(row.variants_json, []),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     ...(row.stage_count !== undefined ? { stage_count: Number(row.stage_count) } : {}),
@@ -213,6 +244,7 @@ function toStageDTO(row: Row): TestStageDTO {
     mode: String(row.mode) as TestStageMode,
     failure_policy: String(row.failure_policy) as TestFailurePolicy,
     enabled: intToBool(row.enabled),
+    smoke: intToBool(row.smoke),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
@@ -229,11 +261,13 @@ function toCaseDTO(row: Row): TestCaseDTO {
     feature_tags: parseJson<string[]>(row.feature_tags_json, []),
     priority: Number(row.priority),
     enabled: intToBool(row.enabled),
+    smoke: intToBool(row.smoke),
     case_order: Number(row.case_order),
     depends_on: parseJson<string[]>(row.depends_on_json, []),
     required_capabilities: parseJson<string[]>(row.required_capabilities_json, []),
     instructions: String(row.instructions ?? ''),
     expected_criteria: parseJson(row.expected_criteria_json, {}),
+    checkpoints: parseJson<TestCheckpoint[]>(row.checkpoints_json, []),
     lease_minutes: row.lease_minutes === null || row.lease_minutes === undefined ? null : Number(row.lease_minutes),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
@@ -271,6 +305,10 @@ function toTestRunDTO(
         ? null
         : String(row.parent_test_task_id),
     rerun_mode: String(row.rerun_mode) as TestRerunMode,
+    variant_key:
+      row.variant_key === null || row.variant_key === undefined ? null : String(row.variant_key),
+    spec_ref: row.spec_ref === null || row.spec_ref === undefined ? null : String(row.spec_ref),
+    scope: (row.scope === 'delta_plus_smoke' ? 'delta_plus_smoke' : 'full') as TestVariantScope,
     status,
     release_qualified: qualifiedStatus && intToBool(row.release_qualified),
     warnings_summary:
@@ -289,13 +327,54 @@ function toTestRunDTO(
   };
 }
 
-function toExecutionDTO(row: Row, testTaskId: string, nowMs: number): TestExecutionDTO {
+function toExecutionDTO(
+  row: Row,
+  testTaskId: string,
+  nowMs: number,
+  stageName?: string,
+): TestExecutionDTO {
   const status = String(row.status) as TestExecutionStatus;
-  const lease = row.lease_expires_at === null || row.lease_expires_at === undefined
-    ? null
-    : String(row.lease_expires_at);
+  const lease =
+    row.lease_expires_at === null || row.lease_expires_at === undefined
+      ? null
+      : String(row.lease_expires_at);
   const leaseMs = lease ? Date.parse(lease) : Number.NaN;
   const running = status === 'running';
+  const waitingForHuman = status === 'waiting_for_human';
+  const snapshot = parseJson<TestCaseSnapshot>(row.snapshot_json, {
+    case_key: String(row.case_key),
+    title: String(row.title),
+    feature_tags: [],
+    priority: 2,
+    depends_on: [],
+    required_capabilities: [],
+    instructions: '',
+    expected_criteria: {},
+    checkpoints: [],
+    lease_minutes: null,
+  });
+  if (!Array.isArray(snapshot.checkpoints)) {
+    snapshot.checkpoints = [];
+  }
+  const checkpointResults = parseJson<TestCheckpointResultDTO[]>(row.checkpoint_results_json, []);
+  const manualCheckpointResults = parseJson<TestCheckpointResultDTO[]>(
+    row.manual_checkpoint_results_json,
+    [],
+  );
+  const cpSummary = computeExecutionCheckpointSummary({
+    execution_id: String(row.id),
+    stage_key: String(row.stage_key),
+    stage_name: stageName,
+    case_key: String(row.case_key),
+    case_title: String(row.title),
+    frozenCheckpoints: snapshot.checkpoints ?? [],
+    checkpointResults,
+    manualCheckpointResults,
+  });
+  const storedRemaining =
+    row.remaining_lease_seconds === null || row.remaining_lease_seconds === undefined
+      ? null
+      : Number(row.remaining_lease_seconds);
   return {
     id: String(row.id),
     run_id: String(row.run_id),
@@ -306,17 +385,7 @@ function toExecutionDTO(row: Row, testTaskId: string, nowMs: number): TestExecut
     case_key: String(row.case_key),
     case_order: Number(row.case_order),
     title: String(row.title),
-    snapshot: parseJson<TestCaseSnapshot>(row.snapshot_json, {
-      case_key: String(row.case_key),
-      title: String(row.title),
-      feature_tags: [],
-      priority: 2,
-      depends_on: [],
-      required_capabilities: [],
-      instructions: '',
-      expected_criteria: {},
-      lease_minutes: null,
-    }),
+    snapshot,
     status,
     inherited: intToBool(row.inherited),
     inherited_from_execution_id:
@@ -337,9 +406,35 @@ function toExecutionDTO(row: Row, testTaskId: string, nowMs: number): TestExecut
     artifact_ids: parseJson<string[]>(row.artifact_ids_json, []),
     linked_task_keys: parseJson<string[]>(row.linked_task_keys_json, []),
     skip_reason: row.skip_reason === null ? null : String(row.skip_reason),
+    checkpoint_results: checkpointResults,
+    checkpoint_stats: cpSummary.stats,
+    failed_checkpoints: cpSummary.failed_checkpoints,
+    warning_checkpoints: cpSummary.warning_checkpoints,
+    paused_at: row.paused_at === null || row.paused_at === undefined ? null : String(row.paused_at),
+    resumed_at:
+      row.resumed_at === null || row.resumed_at === undefined ? null : String(row.resumed_at),
+    remaining_lease_seconds: storedRemaining,
+    waiting_checkpoint_key:
+      row.waiting_checkpoint_key === null || row.waiting_checkpoint_key === undefined
+        ? null
+        : String(row.waiting_checkpoint_key),
+    instruction_for_human:
+      row.instruction_for_human === null || row.instruction_for_human === undefined
+        ? null
+        : String(row.instruction_for_human),
+    waiting_artifact_ids: parseJson<string[]>(row.waiting_artifact_ids_json, []),
+    human_response_note:
+      row.human_response_note === null || row.human_response_note === undefined
+        ? null
+        : String(row.human_response_note),
+    human_resumed: intToBool(row.human_resumed),
+    manual_checkpoint_results: manualCheckpointResults,
     is_stale: running && lease !== null && leaseMs < nowMs,
-    lease_remaining_seconds:
-      running && lease !== null ? Math.max(0, Math.floor((leaseMs - nowMs) / 1000)) : null,
+    lease_remaining_seconds: running && lease !== null
+      ? Math.max(0, Math.floor((leaseMs - nowMs) / 1000))
+      : waitingForHuman
+        ? storedRemaining
+        : null,
   };
 }
 
@@ -642,6 +737,7 @@ export class TestHubService {
     assertProjectAccess(actor, projectId);
     const data = parseOrThrow(CreateTestSuiteSchema, input);
     assertNoSecrets(data, 'test suite');
+    validateVariants(data.variants);
     const now = nowIso();
     const id = crypto.randomUUID();
     withImmediateTransaction(this.db, () => {
@@ -654,10 +750,21 @@ export class TestHubService {
       }
       this.db
         .prepare(
-          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, variants_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, projectId, data.suite_key, data.name, data.description, data.default_rerun_mode, boolToInt(data.enabled), now, now);
+        .run(
+          id,
+          projectId,
+          data.suite_key,
+          data.name,
+          data.description,
+          data.default_rerun_mode,
+          boolToInt(data.enabled),
+          JSON.stringify(data.variants),
+          now,
+          now,
+        );
       recordEvent(this.db, {
         project_id: projectId,
         ...this.actorEvent(actor),
@@ -673,22 +780,41 @@ export class TestHubService {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
     const data = parseOrThrow(UpdateTestSuiteSchema, input);
     assertNoSecrets(data, 'test suite');
+    if (data.variants !== undefined) {
+      validateVariants(data.variants);
+    }
     const row = this.requireSuiteRow(suiteId);
     assertProjectAccess(actor, String(row.project_id));
     const now = nowIso();
     this.db
       .prepare(
-        `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+        `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, variants_json = ?, updated_at = ? WHERE id = ?`,
       )
       .run(
         data.name ?? String(row.name),
         data.description ?? String(row.description),
         data.default_rerun_mode ?? String(row.default_rerun_mode),
         data.enabled === undefined ? Number(row.enabled) : boolToInt(data.enabled),
+        data.variants === undefined ? String(row.variants_json ?? '[]') : JSON.stringify(data.variants),
         now,
         String(row.id),
       );
     return this.buildSuiteDetail(this.requireSuiteRow(String(row.id)));
+  }
+
+  /**
+   * APM-13 AC-2: Read-only preview of a derived suite for a given variant_key & scope.
+   */
+  previewDerivedSuite(suiteId: string, input: unknown, actor: AuthActor): DerivedSuitePreviewDTO {
+    assertRole(actor, TEMPLATE_READ_ROLES, 'Worker role cannot preview test suite templates');
+    const data = parseOrThrow(PreviewDerivedSuiteSchema, input ?? {});
+    const row = this.requireSuiteRow(suiteId);
+    assertProjectAccess(actor, String(row.project_id));
+    const detail = this.buildSuiteDetail(row);
+    return deriveSuite(
+      { ...detail, stages: detail.stages ?? [] },
+      { variant_key: data.variant_key, scope: data.scope },
+    );
   }
 
   deleteSuite(suiteId: string, actor: AuthActor): { deleted: true; id: string } {
@@ -728,10 +854,23 @@ export class TestHubService {
       const order = data.stage_order ?? Number(maxRow.m) + 10;
       this.db
         .prepare(
-          `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, smoke, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(id, String(suite.id), String(suite.project_id), data.stage_key, data.name, order, data.mode, policy, boolToInt(data.enabled), now, now);
+        .run(
+          id,
+          String(suite.id),
+          String(suite.project_id),
+          data.stage_key,
+          data.name,
+          order,
+          data.mode,
+          policy,
+          boolToInt(data.enabled),
+          boolToInt(data.smoke),
+          now,
+          now,
+        );
       this.assertSuiteGraphValid(String(suite.id), false);
       this.touchSuite(String(suite.id), now);
     });
@@ -755,7 +894,7 @@ export class TestHubService {
     withImmediateTransaction(this.db, () => {
       this.db
         .prepare(
-          `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, smoke = ?, updated_at = ? WHERE id = ?`,
         )
         .run(
           data.name ?? String(row.name),
@@ -763,6 +902,7 @@ export class TestHubService {
           mode,
           policy,
           data.enabled === undefined ? Number(row.enabled) : boolToInt(data.enabled),
+          data.smoke === undefined ? Number(row.smoke ?? 0) : boolToInt(data.smoke),
           now,
           stageId,
         );
@@ -785,6 +925,7 @@ export class TestHubService {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
     const data = parseOrThrow(CreateTestCaseSchema, input);
     assertNoSecrets(data, 'test case');
+    const checkpoints = validateCheckpoints(data.checkpoints, data.case_key);
     const stage = this.requireStageRow(stageId);
     assertProjectAccess(actor, String(stage.project_id));
     const now = nowIso();
@@ -797,7 +938,12 @@ export class TestHubService {
       const maxRow = this.db
         .prepare('SELECT COALESCE(MAX(case_order), 0) AS m FROM test_cases WHERE stage_id = ?')
         .get(stageId) as { m: number };
-      this.insertCase(id, stage, { ...data, case_order: data.case_order ?? Number(maxRow.m) + 10 }, now);
+      this.insertCase(
+        id,
+        stage,
+        { ...data, checkpoints, case_order: data.case_order ?? Number(maxRow.m) + 10 },
+        now,
+      );
       this.assertSuiteGraphValid(String(stage.suite_id), true);
       this.touchSuite(String(stage.suite_id), now);
     });
@@ -813,9 +959,9 @@ export class TestHubService {
     this.db
       .prepare(
         `INSERT INTO test_cases
-          (id, stage_id, suite_id, project_id, case_key, title, feature_tags_json, priority, enabled, case_order,
-           depends_on_json, required_capabilities_json, instructions, expected_criteria_json, lease_minutes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (id, stage_id, suite_id, project_id, case_key, title, feature_tags_json, priority, enabled, smoke, case_order,
+           depends_on_json, required_capabilities_json, instructions, expected_criteria_json, checkpoints_json, lease_minutes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -827,11 +973,13 @@ export class TestHubService {
         JSON.stringify(data.feature_tags),
         data.priority,
         boolToInt(data.enabled),
+        boolToInt(data.smoke ?? false),
         data.case_order,
         JSON.stringify(Array.from(new Set(data.depends_on))),
         JSON.stringify(Array.from(new Set(data.required_capabilities))),
         data.instructions,
         JSON.stringify(data.expected_criteria),
+        JSON.stringify(data.checkpoints ?? []),
         data.lease_minutes ?? null,
         now,
         now,
@@ -845,13 +993,17 @@ export class TestHubService {
     const row = this.requireCaseRow(caseId);
     assertProjectAccess(actor, String(row.project_id));
     const cur = toCaseDTO(row);
+    const nextCheckpoints =
+      data.checkpoints !== undefined
+        ? validateCheckpoints(data.checkpoints, cur.case_key)
+        : cur.checkpoints;
     const now = nowIso();
     withImmediateTransaction(this.db, () => {
       this.db
         .prepare(
-          `UPDATE test_cases SET title = ?, feature_tags_json = ?, priority = ?, enabled = ?, case_order = ?,
+          `UPDATE test_cases SET title = ?, feature_tags_json = ?, priority = ?, enabled = ?, smoke = ?, case_order = ?,
              depends_on_json = ?, required_capabilities_json = ?, instructions = ?, expected_criteria_json = ?,
-             lease_minutes = ?, updated_at = ?
+             checkpoints_json = ?, lease_minutes = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -859,11 +1011,13 @@ export class TestHubService {
           JSON.stringify(data.feature_tags ?? cur.feature_tags),
           data.priority ?? cur.priority,
           boolToInt(data.enabled ?? cur.enabled),
+          boolToInt(data.smoke ?? cur.smoke),
           data.case_order ?? cur.case_order,
           JSON.stringify(Array.from(new Set(data.depends_on ?? cur.depends_on))),
           JSON.stringify(Array.from(new Set(data.required_capabilities ?? cur.required_capabilities))),
           data.instructions ?? cur.instructions,
           JSON.stringify(data.expected_criteria ?? cur.expected_criteria),
+          JSON.stringify(nextCheckpoints),
           data.lease_minutes === undefined ? cur.lease_minutes : data.lease_minutes,
           now,
           caseId,
@@ -912,6 +1066,7 @@ export class TestHubService {
         throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate suite_key "${s.suite_key}" in payload`);
       }
       suiteKeys.add(s.suite_key);
+      validateVariants(s.variants ?? []);
       const stageKeys = new Set<string>();
       const caseKeys = new Set<string>();
       for (const st of s.stages) {
@@ -925,6 +1080,7 @@ export class TestHubService {
             throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate case_key "${c.case_key}" in suite "${s.suite_key}"`);
           }
           caseKeys.add(c.case_key);
+          validateCheckpoints(c.checkpoints ?? [], c.case_key);
         }
       }
     }
@@ -965,17 +1121,36 @@ export class TestHubService {
       suiteId = crypto.randomUUID();
       this.db
         .prepare(
-          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO test_suites (id, project_id, suite_key, name, description, default_rerun_mode, enabled, variants_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .run(suiteId, projectId, s.suite_key, s.name, s.description, s.default_rerun_mode, boolToInt(s.enabled), now, now);
+        .run(
+          suiteId,
+          projectId,
+          s.suite_key,
+          s.name,
+          s.description,
+          s.default_rerun_mode,
+          boolToInt(s.enabled),
+          JSON.stringify(s.variants ?? []),
+          now,
+          now,
+        );
     } else {
       suiteId = String(suiteRow.id);
       this.db
         .prepare(
-          `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+          `UPDATE test_suites SET name = ?, description = ?, default_rerun_mode = ?, enabled = ?, variants_json = ?, updated_at = ? WHERE id = ?`,
         )
-        .run(s.name, s.description, s.default_rerun_mode, boolToInt(s.enabled), now, suiteId);
+        .run(
+          s.name,
+          s.description,
+          s.default_rerun_mode,
+          boolToInt(s.enabled),
+          JSON.stringify(s.variants ?? []),
+          now,
+          suiteId,
+        );
     }
     suiteRow = this.requireSuiteRow(suiteId);
 
@@ -995,37 +1170,65 @@ export class TestHubService {
         const stageId = crypto.randomUUID();
         this.db
           .prepare(
-            `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO test_stages (id, suite_id, project_id, stage_key, name, stage_order, mode, failure_policy, enabled, smoke, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(stageId, suiteId, projectId, st.stage_key, st.name, order, st.mode, policy, boolToInt(st.enabled), now, now);
+          .run(
+            stageId,
+            suiteId,
+            projectId,
+            st.stage_key,
+            st.name,
+            order,
+            st.mode,
+            policy,
+            boolToInt(st.enabled),
+            boolToInt(st.smoke ?? false),
+            now,
+            now,
+          );
         stageStats.created += 1;
         stageRow = this.requireStageRow(stageId);
       } else {
         this.db
           .prepare(
-            `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+            `UPDATE test_stages SET name = ?, stage_order = ?, mode = ?, failure_policy = ?, enabled = ?, smoke = ?, updated_at = ? WHERE id = ?`,
           )
-          .run(st.name, order, st.mode, policy, boolToInt(st.enabled), now, String(stageRow.id));
+          .run(
+            st.name,
+            order,
+            st.mode,
+            policy,
+            boolToInt(st.enabled),
+            boolToInt(st.smoke ?? false),
+            now,
+            String(stageRow.id),
+          );
         stageStats.updated += 1;
         stageRow = this.requireStageRow(String(stageRow.id));
       }
 
       st.cases.forEach((c, j) => {
         const caseOrder = c.case_order ?? (j + 1) * 10;
+        const normalizedCps = validateCheckpoints(c.checkpoints ?? [], c.case_key);
         keepCaseKeys.push(c.case_key);
         const existing = this.db
           .prepare('SELECT id FROM test_cases WHERE suite_id = ? AND case_key = ?')
           .get(suiteId, c.case_key) as Row | undefined;
         if (!existing) {
-          this.insertCase(crypto.randomUUID(), stageRow as Row, { ...c, case_order: caseOrder }, now);
+          this.insertCase(
+            crypto.randomUUID(),
+            stageRow as Row,
+            { ...c, checkpoints: normalizedCps, case_order: caseOrder },
+            now,
+          );
           caseStats.created += 1;
         } else {
           this.db
             .prepare(
-              `UPDATE test_cases SET stage_id = ?, title = ?, feature_tags_json = ?, priority = ?, enabled = ?, case_order = ?,
+              `UPDATE test_cases SET stage_id = ?, title = ?, feature_tags_json = ?, priority = ?, enabled = ?, smoke = ?, case_order = ?,
                  depends_on_json = ?, required_capabilities_json = ?, instructions = ?, expected_criteria_json = ?,
-                 lease_minutes = ?, updated_at = ?
+                 checkpoints_json = ?, lease_minutes = ?, updated_at = ?
                WHERE id = ?`,
             )
             .run(
@@ -1034,11 +1237,13 @@ export class TestHubService {
               JSON.stringify(c.feature_tags),
               c.priority,
               boolToInt(c.enabled),
+              boolToInt(c.smoke ?? false),
               caseOrder,
               JSON.stringify(Array.from(new Set(c.depends_on))),
               JSON.stringify(Array.from(new Set(c.required_capabilities))),
               c.instructions,
               JSON.stringify(c.expected_criteria),
+              JSON.stringify(normalizedCps),
               c.lease_minutes ?? null,
               now,
               String(existing.id),
@@ -1090,6 +1295,7 @@ export class TestHubService {
         description: d.description,
         default_rerun_mode: d.default_rerun_mode,
         enabled: d.enabled,
+        variants: d.variants,
         stages: (d.stages ?? []).map((st) => ({
           stage_key: st.stage_key,
           name: st.name,
@@ -1097,17 +1303,20 @@ export class TestHubService {
           mode: st.mode,
           failure_policy: st.failure_policy,
           enabled: st.enabled,
+          smoke: st.smoke,
           cases: (st.cases ?? []).map((c) => ({
             case_key: c.case_key,
             title: c.title,
             feature_tags: c.feature_tags,
             priority: c.priority,
             enabled: c.enabled,
+            smoke: c.smoke,
             case_order: c.case_order,
             depends_on: c.depends_on,
             required_capabilities: c.required_capabilities,
             instructions: c.instructions,
             expected_criteria: c.expected_criteria,
+            checkpoints: c.checkpoints,
             lease_minutes: c.lease_minutes,
           })),
         })),
@@ -1142,24 +1351,37 @@ export class TestHubService {
       }
       const suiteId = String(suite.id);
 
-      // --- Freeze enabled stages/cases ---
-      const stageRows = (this.db
-        .prepare('SELECT * FROM test_stages WHERE suite_id = ? AND enabled = 1')
-        .all(suiteId) as Row[]).map(toStageDTO);
-      const caseRows = (this.db
-        .prepare('SELECT * FROM test_cases WHERE suite_id = ? AND enabled = 1')
-        .all(suiteId) as Row[]).map(toCaseDTO);
-      const allKeys = new Set(
+      // --- Derive & Freeze enabled stages/cases (APM-13) ---
+      const suiteDetail = this.buildSuiteDetail(suite);
+      const derived = deriveSuite(
+        { ...suiteDetail, stages: suiteDetail.stages ?? [] },
+        { variant_key: data.variant_key, scope: data.scope },
+      );
+
+      const allKnownKeys = new Set<string>(
         (this.db.prepare('SELECT case_key FROM test_cases WHERE suite_id = ?').all(suiteId) as Row[]).map((r) =>
           String(r.case_key),
         ),
       );
-      const frozenStages = sortStages(stageRows)
-        .map((st) => ({ ...st, cases: sortCases(caseRows.filter((c) => c.stage_id === st.id)) }))
+      for (const st of derived.stages) {
+        for (const c of st.cases) {
+          allKnownKeys.add(c.case_key);
+        }
+      }
+
+      const frozenStages = derived.stages
+        .map((st) => ({
+          ...st,
+          cases: st.cases.filter((c) => c.applicable),
+        }))
         .filter((st) => st.cases.length > 0);
       const totalCases = frozenStages.reduce((n, st) => n + st.cases.length, 0);
       if (totalCases === 0) {
-        throw new HttpError(422, 'TEST_SUITE_EMPTY', `Suite "${String(suite.suite_key)}" has no enabled cases`);
+        throw new HttpError(
+          422,
+          'TEST_SUITE_EMPTY',
+          `Suite "${String(suite.suite_key)}" has no applicable cases for variant "${derived.variant_key ?? 'base'}" (scope "${derived.scope}")`,
+        );
       }
       const graph = validateGraph(
         frozenStages.map((st) => ({
@@ -1168,7 +1390,7 @@ export class TestHubService {
           mode: st.mode,
           cases: st.cases.map((c) => ({ case_key: c.case_key, case_order: c.case_order, depends_on: c.depends_on })),
         })),
-        { strictMissing: false, knownKeys: allKeys },
+        { strictMissing: false, knownKeys: allKnownKeys },
       );
       if (graph.errors.length > 0) {
         throw new HttpError(422, 'TEST_TEMPLATE_INVALID', 'Suite dependency graph is invalid', {
@@ -1248,6 +1470,13 @@ export class TestHubService {
       const defaultLease = Number(project.default_lease_minutes ?? 30);
       const snapshot = {
         frozen_at: now,
+        variant_key: derived.variant_key,
+        spec_ref: data.spec_ref ?? null,
+        scope: derived.scope,
+        inheritance_chain: derived.inheritance_chain,
+        effective_params: derived.effective_params,
+        changed_params: derived.changed_params,
+        pruned_stage_keys: derived.pruned_stage_keys,
         suite: {
           id: suiteId,
           suite_key: String(suite.suite_key),
@@ -1261,8 +1490,18 @@ export class TestHubService {
           stage_order: st.stage_order,
           mode: st.mode,
           failure_policy: st.failure_policy,
+          smoke: st.smoke,
           case_keys: st.cases.map((c) => c.case_key),
         })),
+        not_applicable_cases: derived.stages.flatMap((st) =>
+          st.cases
+            .filter((c) => !c.applicable)
+            .map((c) => ({
+              stage_key: st.stage_key,
+              case_key: c.case_key,
+              skip_reason: c.skip_reason,
+            })),
+        ),
         dropped_dependencies: graph.dropped,
       };
 
@@ -1276,9 +1515,10 @@ export class TestHubService {
         .prepare(
           `INSERT INTO test_runs
             (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, root_run_id, parent_run_id, rerun_mode,
+             variant_key, spec_ref, scope,
              status, release_qualified, warnings_summary_json, artifact_json, snapshot_json, note, blocked_reason,
              blocked_detail_json, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
         )
         .run(
           runId,
@@ -1292,6 +1532,9 @@ export class TestHubService {
           rootRunId,
           parent ? String(parent.id) : null,
           rerunMode,
+          derived.variant_key,
+          data.spec_ref ?? null,
+          derived.scope,
           JSON.stringify(data.artifact),
           JSON.stringify(snapshot),
           data.note ?? null,
@@ -1303,16 +1546,16 @@ export class TestHubService {
         );
 
       const insertStage = this.db.prepare(
-        `INSERT INTO test_run_stages (id, run_id, project_id, stage_key, name, stage_order, mode, failure_policy, inherited, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO test_run_stages (id, run_id, project_id, stage_key, name, stage_order, mode, failure_policy, smoke, inherited, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const insertExec = this.db.prepare(
         `INSERT INTO test_executions
           (id, run_id, project_id, stage_key, stage_order, case_key, case_order, title, snapshot_json, status, inherited,
            inherited_from_execution_id, attempt, agent_name, host, phase_note, lease_minutes, lease_expires_at,
            last_heartbeat_at, claimed_at, finished_at, result, summary, error_detail, metrics_json, artifact_ids_json,
-           skip_reason, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           checkpoint_results_json, skip_reason, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       );
 
       let inheritedCount = 0;
@@ -1350,6 +1593,7 @@ export class TestHubService {
               inheritFrom.error_detail === null ? null : String(inheritFrom.error_detail),
               inheritFrom.metrics_json === null ? null : String(inheritFrom.metrics_json),
               String(inheritFrom.artifact_ids_json ?? '[]'),
+              String(inheritFrom.checkpoint_results_json ?? '[]'),
               now,
               now,
             );
@@ -1364,6 +1608,9 @@ export class TestHubService {
               required_capabilities: c.required_capabilities,
               instructions: c.instructions,
               expected_criteria: c.expected_criteria,
+              checkpoints: c.checkpoints,
+              smoke: c.smoke,
+              derivation_source: c.derivation_source,
               lease_minutes: c.lease_minutes,
             };
             insertExec.run(
@@ -1391,6 +1638,7 @@ export class TestHubService {
               null,
               null,
               '[]',
+              '[]',
               now,
               now,
             );
@@ -1405,6 +1653,7 @@ export class TestHubService {
           st.stage_order,
           st.mode,
           st.failure_policy,
+          boolToInt(st.smoke),
           boolToInt(stageAllInherited),
           now,
         );
@@ -1419,6 +1668,9 @@ export class TestHubService {
           run_id: runId,
           root_run_id: rootRunId,
           suite_key: String(suite.suite_key),
+          variant_key: derived.variant_key,
+          spec_ref: data.spec_ref ?? null,
+          scope: derived.scope,
           round,
           rerun_mode: rerunMode,
           parent_test_task_id: parent ? String(parent.test_task_id) : null,
@@ -1478,14 +1730,25 @@ export class TestHubService {
 
     const countsByRunId = new Map<string, TestRunExecutionCounts>();
     for (const rid of runIds) {
-      countsByRunId.set(rid, { ...emptyCounts(), total: 0, inherited: 0 });
+      countsByRunId.set(rid, {
+        pending: 0,
+        running: 0,
+        passed: 0,
+        warning: 0,
+        failed: 0,
+        skipped: 0,
+        total: 0,
+        inherited: 0,
+      });
     }
     for (const cr of countRows) {
       const bucket = countsByRunId.get(String(cr.run_id));
       if (!bucket) continue;
       const st = String(cr.status) as TestExecutionStatus;
       const cnt = Number(cr.cnt);
-      if (st in bucket) {
+      if (st === 'waiting_for_human') {
+        bucket.waiting_for_human = (bucket.waiting_for_human ?? 0) + cnt;
+      } else if (st in bucket) {
         bucket[st] += cnt;
       }
       bucket.total += cnt;
@@ -1573,6 +1836,18 @@ export class TestHubService {
       : parentArtifact;
     const mergedArtifact = parseOrThrow(TestBuildArtifactSchema, rawArtifact);
 
+    const parentVariantKey =
+      parent.variant_key === null || parent.variant_key === undefined
+        ? undefined
+        : String(parent.variant_key);
+    const parentSpecRef =
+      parent.spec_ref === null || parent.spec_ref === undefined
+        ? undefined
+        : String(parent.spec_ref);
+    const parentScope = (
+      parent.scope === 'delta_plus_smoke' ? 'delta_plus_smoke' : 'full'
+    ) as TestVariantScope;
+
     return this.createTestRun(
       parentProjectId,
       {
@@ -1580,6 +1855,9 @@ export class TestHubService {
         parent_run_id: String(parent.id),
         round: data.round ?? Number(parent.round) + 1,
         rerun_mode: data.rerun_mode ?? 'full',
+        variant_key: data.variant_key ?? parentVariantKey,
+        spec_ref: data.spec_ref ?? parentSpecRef,
+        scope: data.scope ?? parentScope,
         artifact: mergedArtifact,
         note: data.note,
       },
@@ -1983,19 +2261,51 @@ export class TestHubService {
     const warnings: TestWarningSummaryItem[] = [];
     const failures: TestRunStatusResponse['failures'] = [];
     const stale: TestExecutionDTO[] = [];
+    const waitingHumanExecutions: WaitingHumanExecutionDTO[] = [];
+    const runCheckpointStats: TestCheckpointStats = emptyCheckpointStats();
+    const runFailedCheckpoints: TestCheckpointIssueDTO[] = [];
+    const runWarningCheckpoints: TestCheckpointIssueDTO[] = [];
     let currentStageKey: string | null = null;
     let pendingBlock: TestRunStatusResponse['pending_block'] = null;
 
     const stages: TestStageProgress[] = bundles.map((b) => {
       const stageName = String(b.stage.name);
-      const execs = b.execs.map((e) => toExecutionDTO(e, baseRun.test_task_id, nowMs));
+      const execs = b.execs.map((e) => toExecutionDTO(e, baseRun.test_task_id, nowMs, stageName));
       const counts: TestStageProgress['counts'] = { ...emptyCounts(), total: execs.length, inherited: 0 };
       for (const e of execs) {
         counts[e.status] += 1;
         totals[e.status] += 1;
+        addCheckpointStats(runCheckpointStats, e.checkpoint_stats);
+        runFailedCheckpoints.push(...e.failed_checkpoints);
+        runWarningCheckpoints.push(...e.warning_checkpoints);
         if (e.inherited) {
           counts.inherited += 1;
           totals.inherited += 1;
+        }
+        if (e.status === 'waiting_for_human') {
+          const waitArtIds = Array.from(
+            new Set([
+              ...e.waiting_artifact_ids,
+              ...e.artifact_ids,
+            ]),
+          );
+          waitingHumanExecutions.push({
+            test_task_id: baseRun.test_task_id,
+            test_run_id: baseRun.id,
+            execution_id: e.id,
+            case_key: e.case_key,
+            case_title: e.title,
+            stage_key: e.stage_key,
+            stage_name: stageName,
+            checkpoint_key: e.waiting_checkpoint_key,
+            instruction_for_human: e.instruction_for_human,
+            artifact_ids: waitArtIds,
+            artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+            paused_at: e.paused_at,
+            remaining_lease_seconds: e.remaining_lease_seconds,
+            variant_key: baseRun.variant_key,
+            spec_ref: baseRun.spec_ref,
+          });
         }
         if (e.status === 'warning') {
           warnings.push({
@@ -2028,7 +2338,7 @@ export class TestHubService {
         }
         if (e.is_stale) stale.push(e);
       }
-      const nonTerminal = counts.pending + counts.running;
+      const nonTerminal = counts.pending + counts.running + counts.waiting_for_human;
       let status: TestStageStatus;
       if (counts.failed > 0) {
         status = nonTerminal > 0 && baseRun.status !== 'blocked' ? 'converging_to_block' : 'failed';
@@ -2036,7 +2346,11 @@ export class TestHubService {
         status = 'skipped';
       } else if (nonTerminal === 0) {
         status = counts.skipped > 0 ? 'skipped' : counts.warning > 0 ? 'passed_with_warnings' : 'passed';
-      } else if (counts.running > 0 || counts.passed + counts.warning > counts.inherited) {
+      } else if (
+        counts.running > 0 ||
+        counts.waiting_for_human > 0 ||
+        counts.passed + counts.warning > counts.inherited
+      ) {
         status = 'running';
       } else {
         status = 'pending';
@@ -2077,6 +2391,10 @@ export class TestHubService {
       run,
       release_qualified: run.release_qualified,
       warnings_summary: run.warnings_summary,
+      checkpoint_stats: runCheckpointStats,
+      failed_checkpoints: runFailedCheckpoints,
+      warning_checkpoints: runWarningCheckpoints,
+      waiting_human_executions: waitingHumanExecutions,
       progress: {
         total,
         finished,
@@ -2402,12 +2720,17 @@ export class TestHubService {
         if (nonTerminal.length === 0 && !hasFailed) continue;
         const pending = b.execs.filter((e) => String(e.status) === 'pending');
         const running = b.execs.filter((e) => String(e.status) === 'running');
+        const waitingHuman = b.execs.filter((e) => String(e.status) === 'waiting_for_human');
+        const activeInStage = [...running, ...waitingHuman];
         if (b.mode === 'serial') {
-          if (running.length > 0) {
+          if (activeInStage.length > 0) {
+            const isHumanWait = waitingHuman.length > 0;
             wait = {
-              reason: 'serial_in_progress',
-              message: `Serial stage "${b.stage_key}" is executing "${String(running[0].case_key)}"; next case unlocks after it passes`,
-              waiting_on: running.map((e) => waitEntry(e, 'running')),
+              reason: isHumanWait ? 'waiting_for_human' : 'serial_in_progress',
+              message: isHumanWait
+                ? `Serial stage "${b.stage_key}" is waiting for human action on "${String(waitingHuman[0].case_key)}"; next case unlocks after it resumes and completes`
+                : `Serial stage "${b.stage_key}" is executing "${String(running[0].case_key)}"; next case unlocks after it passes`,
+              waiting_on: activeInStage.map((e) => waitEntry(e, String(e.status))),
             };
           } else if (pending.length > 0) {
             const next = pending[0];
@@ -2463,12 +2786,19 @@ export class TestHubService {
                 waiting_on: capWait.map((e) => waitEntry(e, 'capability_mismatch')),
               };
             } else {
+              const onlyHumanWait = running.length === 0 && waitingHuman.length > 0;
               wait = {
-                reason: hasFailed ? 'stage_converging_to_block' : 'parallel_stage_converging',
+                reason: hasFailed
+                  ? 'stage_converging_to_block'
+                  : onlyHumanWait
+                    ? 'waiting_for_human'
+                    : 'parallel_stage_converging',
                 message: hasFailed
-                  ? `Parallel stage "${b.stage_key}" has failures; waiting for running cases to finish before blocking`
-                  : `Parallel stage "${b.stage_key}" is converging; next stage unlocks when all running cases finish`,
-                waiting_on: running.map((e) => waitEntry(e, 'running')),
+                  ? `Parallel stage "${b.stage_key}" has failures; waiting for active cases to finish before blocking`
+                  : onlyHumanWait
+                    ? `Parallel stage "${b.stage_key}" is waiting for human action on ${waitingHuman.map((e) => String(e.case_key)).join(', ')}`
+                    : `Parallel stage "${b.stage_key}" is converging; next stage unlocks when all active cases finish`,
+                waiting_on: activeInStage.map((e) => waitEntry(e, String(e.status))),
               };
             }
           }
@@ -2583,6 +2913,300 @@ export class TestHubService {
     });
   }
 
+  getTestExecution(
+    executionId: string,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run_status: TestRunStatus } {
+    assertRole(actor, RUN_STATUS_ROLES);
+    const e = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(e.project_id));
+    const run = this.requireRunRow(String(e.run_id));
+    const stageRow = this.db
+      .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
+      .get(String(run.id), String(e.stage_key)) as { name: string } | undefined;
+    return {
+      execution: toExecutionDTO(e, String(run.test_task_id), Date.now(), stageRow?.name),
+      run_status: String(run.status) as TestRunStatus,
+    };
+  }
+
+  /**
+   * APM-13 AC-4: Pause a running execution in `waiting_for_human` state,
+   * freezing lease timeout (`lease_expires_at = NULL`) while saving remaining seconds.
+   */
+  pauseTestExecutionForHuman(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run_status: TestRunStatus } {
+    assertRole(actor, AGENT_ROLES, 'Role is not permitted to pause test executions for human action');
+    const data = parseOrThrow(PauseTestExecutionForHumanSchema, input);
+    assertNoSecrets(data, 'pause test execution for human');
+    const initial = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(initial.project_id));
+
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const nowMs = Date.parse(now);
+      const e = this.requireExecutionRow(executionId);
+      const runId = String(e.run_id);
+      if (String(e.status) !== 'running') {
+        throw new HttpError(
+          409,
+          'EXECUTION_NOT_RUNNING',
+          `Cannot pause execution ${executionId} for human in status "${String(e.status)}" (must be "running")`,
+        );
+      }
+      const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+      const frozenCps = Array.isArray(snap.checkpoints) ? snap.checkpoints : [];
+      if (data.checkpoint_key && frozenCps.length > 0) {
+        const cp = frozenCps.find((c) => c.checkpoint_key === data.checkpoint_key);
+        if (!cp || cp.applicable === false) {
+          throw new HttpError(
+            422,
+            'CHECKPOINT_INVALID_KEY',
+            `Checkpoint "${data.checkpoint_key}" is unknown or not applicable for this execution`,
+            { checkpoint_key: data.checkpoint_key },
+          );
+        }
+      }
+
+      const artifactIds = Array.from(new Set(data.artifact_ids ?? []));
+      if (artifactIds.length > 0) {
+        const placeholders = artifactIds.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(`SELECT id, run_id, execution_id FROM test_artifacts WHERE id IN (${placeholders})`)
+          .all(...artifactIds) as Row[];
+        const valid = new Set(
+          rows
+            .filter(
+              (r) =>
+                String(r.run_id) === runId &&
+                (r.execution_id === null || String(r.execution_id) === executionId),
+            )
+            .map((r) => String(r.id)),
+        );
+        const invalid = artifactIds.filter((id) => !valid.has(id));
+        if (invalid.length > 0) {
+          throw new HttpError(400, 'INVALID_ARTIFACT_IDS', `Unknown or foreign artifact ids: ${invalid.join(', ')}`, {
+            invalid,
+          });
+        }
+        this.db
+          .prepare(`UPDATE test_artifacts SET execution_id = ? WHERE id IN (${placeholders})`)
+          .run(executionId, ...artifactIds);
+      }
+
+      const remainingSeconds =
+        e.lease_expires_at !== null && e.lease_expires_at !== undefined
+          ? Math.max(0, Math.floor((Date.parse(String(e.lease_expires_at)) - nowMs) / 1000))
+          : Number(e.lease_minutes ?? 30) * 60;
+
+      this.db
+        .prepare(
+          `UPDATE test_executions
+           SET status = 'waiting_for_human',
+               paused_at = ?,
+               remaining_lease_seconds = ?,
+               lease_expires_at = NULL,
+               waiting_checkpoint_key = ?,
+               instruction_for_human = ?,
+               waiting_artifact_ids_json = ?,
+               human_resumed = 0,
+               updated_at = ?
+           WHERE id = ? AND status = 'running'`,
+        )
+        .run(
+          now,
+          remainingSeconds,
+          data.checkpoint_key ?? null,
+          data.instruction_for_human,
+          JSON.stringify(artifactIds),
+          now,
+          executionId,
+        );
+
+      this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
+      const run = this.requireRunRow(runId);
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_paused_for_human',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          stage_key: String(e.stage_key),
+          case_key: String(e.case_key),
+          checkpoint_key: data.checkpoint_key ?? null,
+          remaining_lease_seconds: remainingSeconds,
+          artifact_count: artifactIds.length,
+        },
+        created_at: now,
+      });
+
+      const stageRow = this.db
+        .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
+        .get(runId, String(e.stage_key)) as { name: string } | undefined;
+      return {
+        execution: toExecutionDTO(
+          this.requireExecutionRow(executionId),
+          String(run.test_task_id),
+          nowMs,
+          stageRow?.name,
+        ),
+        run_status: String(run.status) as TestRunStatus,
+      };
+    });
+  }
+
+  /**
+   * APM-13 AC-4: Resume a `waiting_for_human` execution (admin/orchestrator ONLY).
+   * Restores lease_expires_at = now + max(remaining_lease_seconds, 600) seconds.
+   */
+  resumeTestExecutionFromHuman(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run_status: TestRunStatus; restored_lease_seconds: number } {
+    assertRole(
+      actor,
+      RECOVER_ROLES,
+      'Only admin or orchestrator can resume test executions from human wait',
+    );
+    const data = parseOrThrow(ResumeTestExecutionFromHumanSchema, input ?? {});
+    assertNoSecrets(data, 'resume test execution from human');
+    const initial = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(initial.project_id));
+
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const nowMs = Date.parse(now);
+      const e = this.requireExecutionRow(executionId);
+      const runId = String(e.run_id);
+      if (String(e.status) !== 'waiting_for_human') {
+        throw new HttpError(
+          409,
+          'EXECUTION_NOT_WAITING_FOR_HUMAN',
+          `Cannot resume execution ${executionId} from human in status "${String(e.status)}" (must be "waiting_for_human")`,
+        );
+      }
+
+      const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+      const frozenCps: FrozenTestCheckpoint[] = Array.isArray(snap.checkpoints) ? snap.checkpoints : [];
+      const existingManual = parseJson<TestCheckpointResultDTO[]>(e.manual_checkpoint_results_json, []);
+      let nextManual = existingManual;
+
+      if (data.manual_checkpoint_results && data.manual_checkpoint_results.length > 0) {
+        const allArtIds = Array.from(
+          new Set(data.manual_checkpoint_results.flatMap((r) => r.artifact_ids ?? [])),
+        );
+        const validArtIds = this.loadValidArtifactIdSet(runId, executionId, allArtIds);
+        validateManualOrPartialCheckpointResults(
+          frozenCps,
+          data.manual_checkpoint_results,
+          validArtIds,
+        );
+        if (allArtIds.length > 0) {
+          const validList = allArtIds.filter((id) => validArtIds.has(id));
+          if (validList.length > 0) {
+            const ph = validList.map(() => '?').join(',');
+            this.db
+              .prepare(`UPDATE test_artifacts SET execution_id = ? WHERE id IN (${ph})`)
+              .run(executionId, ...validList);
+          }
+        }
+        const mergedMap = new Map<string, TestCheckpointResultDTO>();
+        for (const item of existingManual) mergedMap.set(item.checkpoint_key, item);
+        for (const item of data.manual_checkpoint_results) mergedMap.set(item.checkpoint_key, item);
+        nextManual = Array.from(mergedMap.values());
+      }
+
+      const savedRemaining =
+        e.remaining_lease_seconds !== null && e.remaining_lease_seconds !== undefined
+          ? Math.max(0, Number(e.remaining_lease_seconds))
+          : 0;
+      const restoredSeconds = Math.max(savedRemaining, 600);
+      const newLeaseExpiresAt = new Date(nowMs + restoredSeconds * 1000).toISOString();
+
+      this.db
+        .prepare(
+          `UPDATE test_executions
+           SET status = 'running',
+               resumed_at = ?,
+               lease_expires_at = ?,
+               last_heartbeat_at = ?,
+               human_resumed = 1,
+               human_response_note = ?,
+               manual_checkpoint_results_json = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'waiting_for_human'`,
+        )
+        .run(
+          now,
+          newLeaseExpiresAt,
+          now,
+          data.human_response_note ??
+            (e.human_response_note === null ? null : String(e.human_response_note)),
+          JSON.stringify(nextManual),
+          now,
+          executionId,
+        );
+
+      this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
+      const run = this.requireRunRow(runId);
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_resumed_from_human',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          stage_key: String(e.stage_key),
+          case_key: String(e.case_key),
+          restored_lease_seconds: restoredSeconds,
+          lease_expires_at: newLeaseExpiresAt,
+          manual_checkpoint_count: nextManual.length,
+        },
+        created_at: now,
+      });
+
+      const stageRow = this.db
+        .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
+        .get(runId, String(e.stage_key)) as { name: string } | undefined;
+      return {
+        execution: toExecutionDTO(
+          this.requireExecutionRow(executionId),
+          String(run.test_task_id),
+          nowMs,
+          stageRow?.name,
+        ),
+        run_status: String(run.status) as TestRunStatus,
+        restored_lease_seconds: restoredSeconds,
+      };
+    });
+  }
+
+  private loadValidArtifactIdSet(
+    runId: string,
+    executionId: string,
+    candidateIds: string[],
+  ): Set<string> {
+    if (candidateIds.length === 0) return new Set();
+    const placeholders = candidateIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id, run_id, execution_id FROM test_artifacts WHERE id IN (${placeholders})`)
+      .all(...candidateIds) as Row[];
+    return new Set(
+      rows
+        .filter(
+          (r) =>
+            String(r.run_id) === runId &&
+            (r.execution_id === null || String(r.execution_id) === executionId),
+        )
+        .map((r) => String(r.id)),
+    );
+  }
+
   reportTestResult(
     executionId: string,
     input: unknown,
@@ -2606,34 +3230,62 @@ export class TestHubService {
           `Cannot report result for execution ${executionId} in status "${String(e.status)}"`,
         );
       }
-      const artifactIds = Array.from(new Set(data.artifact_ids));
-      if (artifactIds.length > 0) {
-        const placeholders = artifactIds.map(() => '?').join(',');
-        const rows = this.db
-          .prepare(`SELECT id, run_id, execution_id FROM test_artifacts WHERE id IN (${placeholders})`)
-          .all(...artifactIds) as Row[];
-        const valid = new Set(
-          rows
-            .filter(
-              (r) =>
-                String(r.run_id) === runId && (r.execution_id === null || String(r.execution_id) === executionId),
-            )
-            .map((r) => String(r.id)),
-        );
-        const invalid = artifactIds.filter((id) => !valid.has(id));
-        if (invalid.length > 0) {
-          throw new HttpError(400, 'INVALID_ARTIFACT_IDS', `Unknown or foreign artifact ids: ${invalid.join(', ')}`, {
-            invalid,
-          });
-        }
+
+      const topArtifactIds = Array.from(new Set(data.artifact_ids));
+      const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+      const frozenCheckpoints: FrozenTestCheckpoint[] = Array.isArray(snap.checkpoints)
+        ? snap.checkpoints
+        : [];
+      const storedManualResults = parseJson<TestCheckpointResultDTO[]>(
+        e.manual_checkpoint_results_json,
+        [],
+      );
+      const cpCandidateArtifactIds = Array.from(
+        new Set([
+          ...topArtifactIds,
+          ...(data.checkpoint_results ?? []).flatMap((r) => r.artifact_ids ?? []),
+          ...storedManualResults.flatMap((r) => r.artifact_ids ?? []),
+        ]),
+      );
+      const validArtifactSet = this.loadValidArtifactIdSet(
+        runId,
+        executionId,
+        cpCandidateArtifactIds,
+      );
+
+      // Validate top-level artifact_ids first (400 INVALID_ARTIFACT_IDS for backwards compat)
+      const invalidTop = topArtifactIds.filter((id) => !validArtifactSet.has(id));
+      if (invalidTop.length > 0) {
+        throw new HttpError(400, 'INVALID_ARTIFACT_IDS', `Unknown or foreign artifact ids: ${invalidTop.join(', ')}`, {
+          invalid: invalidTop,
+        });
+      }
+
+      // APM-13 AC-3: Enforce strict 422 anti-skip checkpoint gate when applicable checkpoints exist
+      const validatedCheckpointResults = validateCheckpointResultsForReport({
+        frozenCheckpoints,
+        submittedResults: data.checkpoint_results,
+        storedManualResults,
+        topLevelResult: data.result,
+        validArtifactIds: validArtifactSet,
+      });
+
+      const allBoundArtifactIds = Array.from(
+        new Set([
+          ...topArtifactIds,
+          ...validatedCheckpointResults.flatMap((r) => r.artifact_ids ?? []),
+        ]),
+      );
+      if (allBoundArtifactIds.length > 0) {
+        const placeholders = allBoundArtifactIds.map(() => '?').join(',');
         this.db
           .prepare(`UPDATE test_artifacts SET execution_id = ? WHERE id IN (${placeholders})`)
-          .run(executionId, ...artifactIds);
+          .run(executionId, ...allBoundArtifactIds);
       }
       this.db
         .prepare(
           `UPDATE test_executions SET status = ?, result = ?, summary = ?, error_detail = ?, metrics_json = ?,
-             artifact_ids_json = ?, finished_at = ?, updated_at = ?
+             artifact_ids_json = ?, checkpoint_results_json = ?, finished_at = ?, updated_at = ?
            WHERE id = ? AND status = 'running'`,
         )
         .run(
@@ -2642,7 +3294,8 @@ export class TestHubService {
           data.summary,
           data.error_detail ?? null,
           data.metrics ? JSON.stringify(data.metrics) : null,
-          JSON.stringify(artifactIds),
+          JSON.stringify(allBoundArtifactIds),
+          JSON.stringify(validatedCheckpointResults),
           now,
           now,
           executionId,
@@ -2658,7 +3311,8 @@ export class TestHubService {
           stage_key: String(e.stage_key),
           case_key: String(e.case_key),
           result: data.result,
-          artifact_count: artifactIds.length,
+          artifact_count: allBoundArtifactIds.length,
+          checkpoint_result_count: validatedCheckpointResults.length,
         },
         created_at: now,
       });
@@ -2708,6 +3362,13 @@ export class TestHubService {
     if (target.execution_id) {
       const e = this.requireExecutionRow(target.execution_id);
       assertProjectAccess(actor, String(e.project_id));
+      if (String(e.status) === 'waiting_for_human') {
+        throw new HttpError(
+          409,
+          'EXECUTION_WAITING_FOR_HUMAN',
+          `Execution ${target.execution_id} is in status "waiting_for_human" (lease countdown is paused; use resume_test_execution_from_human instead)`,
+        );
+      }
       if (String(e.status) !== 'running') {
         throw new HttpError(409, 'EXECUTION_NOT_RUNNING', `Execution is in status "${String(e.status)}"`);
       }
@@ -2875,6 +3536,7 @@ export function buildTestHubProjectSnapshot(
   active_test_runs: ActiveTestRunSnapshotDTO[];
   blocked_test_runs: BlockedTestRunSnapshotDTO[];
   unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
+  waiting_human_executions: WaitingHumanExecutionDTO[];
 } {
   const runRows = db
     .prepare('SELECT * FROM test_runs WHERE project_id = ? ORDER BY seq DESC')
@@ -2884,6 +3546,7 @@ export function buildTestHubProjectSnapshot(
       active_test_runs: [],
       blocked_test_runs: [],
       unlinked_failed_executions: [],
+      waiting_human_executions: [],
     };
   }
 
@@ -2961,15 +3624,93 @@ export function buildTestHubProjectSnapshot(
   const activeTestRuns: ActiveTestRunSnapshotDTO[] = [];
   const blockedTestRuns: BlockedTestRunSnapshotDTO[] = [];
   const unlinkedFailedExecutions: UnlinkedFailedExecutionSnapshotDTO[] = [];
+  const waitingHumanExecutions: WaitingHumanExecutionDTO[] = [];
 
   for (const r of runRows) {
     const runId = String(r.id);
     const testTaskId = String(r.test_task_id);
     const rootRunId = r.root_run_id ? String(r.root_run_id) : runId;
     const status = String(r.status) as TestRunStatus;
+    const variantKey =
+      r.variant_key === null || r.variant_key === undefined ? null : String(r.variant_key);
+    const specRef = r.spec_ref === null || r.spec_ref === undefined ? null : String(r.spec_ref);
+    const scope = (r.scope === 'delta_plus_smoke' ? 'delta_plus_smoke' : 'full') as TestVariantScope;
     const artifact = parseJson<TestBuildArtifact>(r.artifact_json, { version: '', commits: [] });
     const runExecs = execsByRunId.get(runId) ?? [];
     const runStages = stagesByRunId.get(runId) ?? [];
+
+    // Compute per-execution and per-run checkpoint summaries + waiting_human_executions
+    const runCpStats = emptyCheckpointStats();
+    const runFailedCps: TestCheckpointIssueDTO[] = [];
+    const runWarningCps: TestCheckpointIssueDTO[] = [];
+    const execSummaryMap = new Map<
+      string,
+      ReturnType<typeof computeExecutionCheckpointSummary>
+    >();
+    let runWaitingHumanCount = 0;
+
+    for (const e of runExecs) {
+      const eid = String(e.id);
+      const stageKey = String(e.stage_key);
+      const stageName = stageNameByRunAndKey.get(`${runId}::${stageKey}`) ?? stageKey;
+      const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+      const cpResults = parseJson<TestCheckpointResultDTO[]>(e.checkpoint_results_json, []);
+      const manualResults = parseJson<TestCheckpointResultDTO[]>(
+        e.manual_checkpoint_results_json,
+        [],
+      );
+      const cpSummary = computeExecutionCheckpointSummary({
+        execution_id: eid,
+        stage_key: stageKey,
+        stage_name: stageName,
+        case_key: String(e.case_key),
+        case_title: String(e.title),
+        frozenCheckpoints: Array.isArray(snap.checkpoints) ? snap.checkpoints : [],
+        checkpointResults: cpResults,
+        manualCheckpointResults: manualResults,
+      });
+      execSummaryMap.set(eid, cpSummary);
+      addCheckpointStats(runCpStats, cpSummary.stats);
+      runFailedCps.push(...cpSummary.failed_checkpoints);
+      runWarningCps.push(...cpSummary.warning_checkpoints);
+
+      if (String(e.status) === 'waiting_for_human') {
+        runWaitingHumanCount += 1;
+        const waitArtIds = Array.from(
+          new Set([
+            ...parseJson<string[]>(e.waiting_artifact_ids_json, []),
+            ...parseJson<string[]>(e.artifact_ids_json, []),
+            ...(artIdsByExecId.get(eid) ?? []),
+          ]),
+        );
+        waitingHumanExecutions.push({
+          test_task_id: testTaskId,
+          test_run_id: runId,
+          execution_id: eid,
+          case_key: String(e.case_key),
+          case_title: String(e.title),
+          stage_key: stageKey,
+          stage_name: stageName,
+          checkpoint_key:
+            e.waiting_checkpoint_key === null || e.waiting_checkpoint_key === undefined
+              ? null
+              : String(e.waiting_checkpoint_key),
+          instruction_for_human:
+            e.instruction_for_human === null || e.instruction_for_human === undefined
+              ? null
+              : String(e.instruction_for_human),
+          artifact_ids: waitArtIds,
+          artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+          paused_at: e.paused_at === null || e.paused_at === undefined ? null : String(e.paused_at),
+          remaining_lease_seconds:
+            e.remaining_lease_seconds === null || e.remaining_lease_seconds === undefined
+              ? null
+              : Number(e.remaining_lease_seconds),
+          variant_key: variantKey,
+          spec_ref: specRef,
+        });
+      }
+    }
 
     if (status === 'queued' || status === 'running') {
       const counts: Record<TestExecutionStatus, number> & { inherited: number } = {
@@ -3014,6 +3755,9 @@ export function buildTestHubProjectSnapshot(
         suite_id: String(r.suite_id),
         suite_key: String(r.suite_key),
         suite_name: String(r.suite_name),
+        variant_key: variantKey,
+        spec_ref: specRef,
+        scope,
         status,
         round: Number(r.round),
         rerun_mode: String(r.rerun_mode) as TestRerunMode,
@@ -3028,6 +3772,8 @@ export function buildTestHubProjectSnapshot(
           percent: total === 0 ? 100 : Math.round((finished / total) * 1000) / 10,
           counts,
         },
+        checkpoint_stats: runCpStats,
+        waiting_human_count: runWaitingHumanCount,
         stale_executions_count: staleCount,
         pending_block: pendingBlock,
         started_at: r.started_at === null ? null : String(r.started_at),
@@ -3061,6 +3807,9 @@ export function buildTestHubProjectSnapshot(
         suite_id: String(r.suite_id),
         suite_key: String(r.suite_key),
         suite_name: String(r.suite_name),
+        variant_key: variantKey,
+        spec_ref: specRef,
+        scope,
         round: Number(r.round),
         rerun_mode: String(r.rerun_mode) as TestRerunMode,
         version: artifact.version,
@@ -3076,6 +3825,9 @@ export function buildTestHubProjectSnapshot(
         failed_case_keys: failedExecs.map((e) => String(e.case_key)),
         linked_task_keys: Array.from(runLinkedKeys),
         child_test_task_ids: childTestTaskIds,
+        checkpoint_stats: runCpStats,
+        failed_checkpoints: runFailedCps,
+        warning_checkpoints: runWarningCps,
         blocked_at: detail?.blocked_at ?? (r.completed_at === null ? null : String(r.completed_at)),
       });
     }
@@ -3099,6 +3851,11 @@ export function buildTestHubProjectSnapshot(
             ...(artIdsByExecId.get(eid) ?? []),
           ]),
         );
+        const execCp = execSummaryMap.get(eid) ?? {
+          stats: emptyCheckpointStats(),
+          failed_checkpoints: [],
+          warning_checkpoints: [],
+        };
         unlinkedFailedExecutions.push({
           test_run_id: runId,
           test_task_id: testTaskId,
@@ -3107,6 +3864,9 @@ export function buildTestHubProjectSnapshot(
           run_status: status,
           suite_id: String(r.suite_id),
           suite_key: String(r.suite_key),
+          variant_key: variantKey,
+          spec_ref: specRef,
+          scope,
           execution_id: eid,
           case_key: String(e.case_key),
           case_title: String(e.title),
@@ -3116,6 +3876,9 @@ export function buildTestHubProjectSnapshot(
           error_detail: e.error_detail === null ? null : String(e.error_detail),
           artifact_ids: artIds,
           artifact_urls: artIds.map((id) => `/api/test-artifacts/${id}`),
+          checkpoint_stats: execCp.stats,
+          failed_checkpoints: execCp.failed_checkpoints,
+          warning_checkpoints: execCp.warning_checkpoints,
           version: artifact.version,
           build_number: artifact.build_number ?? null,
           channel: artifact.channel ?? null,
@@ -3130,5 +3893,6 @@ export function buildTestHubProjectSnapshot(
     active_test_runs: activeTestRuns,
     blocked_test_runs: blockedTestRuns,
     unlinked_failed_executions: unlinkedFailedExecutions,
+    waiting_human_executions: waitingHumanExecutions,
   };
 }
