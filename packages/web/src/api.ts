@@ -23,6 +23,7 @@ import type {
   CreateUserInput,
   DedupeCheckInput,
   DedupeCheckResultDTO,
+  DeleteTestRunResponse,
   DerivedSuitePreviewDTO,
   FailureHandoffDTO,
   ImportTestSuiteInput,
@@ -846,6 +847,11 @@ export const api = {
             method: 'POST',
             body: input,
           },
+        ),
+      delete: (testTaskId: string) =>
+        request<DeleteTestRunResponse>(
+          `/api/test-runs/${encodeURIComponent(testTaskId)}`,
+          { method: 'DELETE' },
         ),
     },
 

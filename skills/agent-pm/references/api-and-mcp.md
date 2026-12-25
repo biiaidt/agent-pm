@@ -172,6 +172,7 @@
 | 发起 Round N+1 重测（按项目路由） | `POST /api/projects/:id/test-runs/rerun` | `admin` / `orchestrator` | Body 同上且必填 `parent_run_id`（支持 UUID 或 `TR-KEY`；跨项目返 `403 PROJECT_SCOPE_DENIED`）。返回 `201 TestRunStatusResponse`。 |
 | 查询版本 / 根轮次测试谱系 | `GET /api/projects/:id/test-runs/lineage?root_run_id=...&version=...&suite_id=...` | `admin` / `orchestrator` / `member`（`worker` `403`） | `root_run_id`（支持任意轮次 `TR-KEY` 或 UUID）与 `version` 至少传一个（否则返 `400 VALIDATION_ERROR`）。返回 `200 TestRunLineageResponse`。 |
 | 按单轮 ID 反查所属完整谱系 | `GET /api/test-runs/:testTaskId/lineage` | `admin` / `orchestrator` / `member`（`worker` `403`） | 自动解析 `:testTaskId` 对应的 `root_run_id` 并返回 `200 TestRunLineageResponse`。 |
+| 删除已运行/历史测试单（安全级联） | `DELETE /api/test-runs/:testTaskId` | **`admin` ONLY**（`orchestrator` / `member` / `worker` `403`，不存在 `404`） | 支持删除任意状态（含 `queued`/`running`/含 `waiting_for_human`）。单事务原子清理 `test_executions`/`test_run_stages`/`test_artifacts` 与物理附件，仅置空解绑研发台 `tasks` 来源外键（绝不误删修复 Ticket），自动重挂/重根剩余轮次 `parent_run_id`/`root_run_id` 保障 `get_test_run_lineage` 正常，记录 `test_run_deleted` 审计事件；返回 `200 DeleteTestRunResponse`。 |
 
 #### C. 用例执行查询、心跳、人工挂起/恢复、结果上报、缺陷绑单与跑测证据附件（10 个端点）
 

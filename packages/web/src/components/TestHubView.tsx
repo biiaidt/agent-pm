@@ -31,6 +31,7 @@ import {
   ListChecks,
 } from 'lucide-react';
 import type {
+  DeleteTestRunResponse,
   ProjectDTO,
   TaskDTO,
   TestCaseDTO,
@@ -59,7 +60,11 @@ import {
   SuiteFormModal,
   SuiteJsonModal,
 } from './TestSuiteModals';
-import { CreateTestRunModal, RerunTestRunModal } from './TestRunModals';
+import {
+  CreateTestRunModal,
+  DeleteTestRunModal,
+  RerunTestRunModal,
+} from './TestRunModals';
 import { TestRunDetailView } from './TestRunDetailView';
 import { SuiteVariantsPanel } from './SuiteVariantsPanel';
 import { SuiteDerivePreviewPanel } from './SuiteDerivePreviewPanel';
@@ -149,6 +154,7 @@ export function TestHubView({
   const [showCreateRunModal, setShowCreateRunModal] = useState(false);
   const [createRunDefaultSuiteId, setCreateRunDefaultSuiteId] = useState<string | null>(null);
   const [rerunParentRun, setRerunParentRun] = useState<TestRunDTO | null>(null);
+  const [deleteTargetRun, setDeleteTargetRun] = useState<TestRunDTO | null>(null);
 
   // Delete confirmations
   const [confirmDeleteSuiteId, setConfirmDeleteSuiteId] = useState<string | null>(null);
@@ -216,6 +222,7 @@ export function TestHubView({
     setPendingFocusExecId(null);
     setSelectedSuiteId(activeSuiteId ?? null);
     setSuiteDetail(null);
+    setDeleteTargetRun(null);
     setError(null);
     setBanner(null);
     void loadSuites(activeSuiteId ?? undefined, false);
@@ -435,6 +442,31 @@ export function TestHubView({
     }
   }
 
+  const handleRunDeleted = useCallback(
+    async (deleted: DeleteTestRunResponse, navigateBack = false) => {
+      setDeleteTargetRun(null);
+      setRuns((prev) => prev.filter((r) => r.id !== deleted.id));
+      const unboundNote =
+        deleted.unbound_task_keys.length > 0
+          ? `；已保留并解绑 ${deleted.unbound_task_keys.length} 条研发修复单`
+          : '';
+      setBanner(
+        `已永久删除测试单 ${deleted.test_task_id}（清理 ${deleted.deleted_executions_count} 条执行项、${deleted.deleted_artifacts_count} 个附件${unboundNote}）`,
+      );
+      if (navigateBack) {
+        onCloseRun();
+      }
+      await Promise.all([loadRuns(true), Promise.resolve(onDataMutated?.())]);
+    },
+    [loadRuns, onCloseRun, onDataMutated],
+  );
+
+  // Live snapshot of the targeted run while keeping modal state stable across 5s polling
+  const liveDeleteTargetRun = useMemo(() => {
+    if (!deleteTargetRun) return null;
+    return runs.find((r) => r.id === deleteTargetRun.id) ?? deleteTargetRun;
+  }, [deleteTargetRun, runs]);
+
   return (
     <div data-testid="test-hub-view" className="space-y-4 min-w-0">
       {/* Contextual Top Bar for Runs Dashboard / Suites (Dedicated Test Hub Sidebar & Bottom Nav handle section navigation) */}
@@ -569,6 +601,9 @@ export function TestHubView({
             onRunMutated={() => {
               void loadRuns(true);
               void onDataMutated?.();
+            }}
+            onRunDeleted={(deleted) => {
+              void handleRunDeleted(deleted, true);
             }}
           />
         ) : (
@@ -905,7 +940,7 @@ export function TestHubView({
                             </span>
                           </div>
 
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             {isAdmin &&
                               (run.status === 'blocked' ||
                                 run.status === 'passed' ||
@@ -923,6 +958,22 @@ export function TestHubView({
                                   重测 R{run.round + 1}
                                 </button>
                               )}
+
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                data-testid={`testhub-delete-run-btn-${run.test_task_id}`}
+                                aria-label={`删除测试单 ${run.test_task_id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setDeleteTargetRun(run);
+                                }}
+                                className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/35 text-xs font-medium text-red-300 transition cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                删除
+                              </button>
+                            )}
 
                             <span className="inline-flex items-center gap-0.5 text-xs text-slate-400">
                               拓扑
@@ -1820,6 +1871,15 @@ export function TestHubView({
               }}
             />
           )}
+
+          <DeleteTestRunModal
+            open={Boolean(liveDeleteTargetRun)}
+            run={liveDeleteTargetRun}
+            onClose={() => setDeleteTargetRun(null)}
+            onDeleted={async (deleted) => {
+              await handleRunDeleted(deleted, false);
+            }}
+          />
         </>
       )}
     </div>

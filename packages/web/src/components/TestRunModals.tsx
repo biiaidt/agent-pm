@@ -4,13 +4,18 @@ import {
   Play,
   RotateCcw,
   AlertCircle,
+  AlertTriangle,
   Package,
   GitCommit,
   ShieldCheck,
   GitBranch,
   Tag,
+  Trash2,
+  Loader2,
+  Hand,
 } from 'lucide-react';
 import type {
+  DeleteTestRunResponse,
   TestBuildArtifact,
   TestRerunMode,
   TestRunDTO,
@@ -19,7 +24,7 @@ import type {
   TestVariantScope,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
-import { TEST_VARIANT_SCOPE_META } from '../utils';
+import { TEST_RUN_STATUS_META, TEST_VARIANT_SCOPE_META } from '../utils';
 
 function serializeCommits(commits: TestBuildArtifact['commits'] | undefined): string {
   if (!commits || commits.length === 0) return '';
@@ -884,6 +889,346 @@ export function RerunTestRunModal({
             >
               <RotateCcw className="w-3.5 h-3.5" />
               {submitting ? '正在创建新一轮测试...' : `启动 Round ${nextRound} 重测`}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// =====================================================================
+// 3. Delete Test Run Confirmation Modal (APM-28 AC-3 / AC-4)
+//    - Never one-click deletes; shows full run/artifact/execution summary
+//    - Strong protection for active (running / queued / waiting_for_human) runs
+//    - APM-17 polling anti-flush guard: resets ONLY on (open, runId) change
+//    - Mobile bottom drawer & desktop centered modal, touch targets >= 44px
+// =====================================================================
+
+export function isActiveProtectedTestRun(
+  run: Pick<TestRunDTO, 'status' | 'counts'> | null,
+  waitingHumanCountOverride?: number,
+): boolean {
+  if (!run) return false;
+  const waitingHuman = waitingHumanCountOverride ?? run.counts?.waiting_for_human ?? 0;
+  return run.status === 'running' || run.status === 'queued' || waitingHuman > 0;
+}
+
+export function canConfirmDeleteTestRun(options: {
+  run: Pick<TestRunDTO, 'test_task_id' | 'status' | 'counts'> | null;
+  waitingHumanCountOverride?: number;
+  ackChecked: boolean;
+  confirmText: string;
+  submitting: boolean;
+}): boolean {
+  const { run, waitingHumanCountOverride, ackChecked, confirmText, submitting } = options;
+  if (!run || submitting) return false;
+  if (!isActiveProtectedTestRun(run, waitingHumanCountOverride)) return true;
+  return (
+    ackChecked &&
+    confirmText.trim().toUpperCase() === run.test_task_id.trim().toUpperCase()
+  );
+}
+
+export interface DeleteTestRunModalProps {
+  open: boolean;
+  run: TestRunDTO | null;
+  executionCount?: number;
+  artifactCount?: number;
+  waitingHumanCount?: number;
+  onClose: () => void;
+  onDeleted: (deleted: DeleteTestRunResponse) => Promise<void> | void;
+}
+
+export function DeleteTestRunModal({
+  open,
+  run,
+  executionCount,
+  artifactCount,
+  waitingHumanCount,
+  onClose,
+  onDeleted,
+}: DeleteTestRunModalProps) {
+  const [ackChecked, setAckChecked] = useState(false);
+  const [confirmText, setConfirmText] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const runId = run?.id ?? null;
+
+  // APM-17 guard: reset confirmation inputs ONLY when opening or targeting a different run ID.
+  // Background 4s/5s polling produces fresh `run` object references with the same `run.id`,
+  // so user checkbox/text input state is never wiped or closed during polling.
+  useEffect(() => {
+    if (!open) return;
+    setAckChecked(false);
+    setConfirmText('');
+    setSubmitting(false);
+    setError(null);
+  }, [open, runId]);
+
+  useEffect(() => {
+    if (!open) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !submitting) {
+        onClose();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, submitting, onClose]);
+
+  if (!open || !run) return null;
+
+  const effectiveExecCount = executionCount ?? run.counts?.total ?? 0;
+  const effectiveArtifactCount = artifactCount ?? run.artifact_count ?? 0;
+  const effectiveWaitingHuman = waitingHumanCount ?? run.counts?.waiting_for_human ?? 0;
+  const activeProtected = isActiveProtectedTestRun(run, effectiveWaitingHuman);
+  const confirmEnabled = canConfirmDeleteTestRun({
+    run,
+    waitingHumanCountOverride: effectiveWaitingHuman,
+    ackChecked,
+    confirmText,
+    submitting,
+  });
+  const stMeta = TEST_RUN_STATUS_META[run.status];
+
+  async function handleConfirmDelete(e: FormEvent) {
+    e.preventDefault();
+    if (!run || !confirmEnabled) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await api.testHub.runs.delete(run.test_task_id);
+      await onDeleted(res);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '删除测试单失败，请稍后重试');
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div
+      data-testid="delete-test-run-modal-backdrop"
+      className="fixed inset-0 z-[70] flex items-end md:items-center justify-center bg-black/75 backdrop-blur-xs md:p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !submitting) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="delete-test-run-modal-title"
+        data-testid="delete-test-run-modal"
+        className="w-full md:max-w-lg max-h-[92dvh] bg-[#11161f] border-t md:border border-red-500/35 rounded-t-2xl md:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+      >
+        {/* Header */}
+        <div className="px-4 md:px-5 py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 rounded-lg bg-red-500/15 border border-red-500/40 flex items-center justify-center shrink-0">
+              <Trash2 className="w-3.5 h-3.5 text-red-400" />
+            </div>
+            <h3
+              id="delete-test-run-modal-title"
+              className="text-sm font-semibold text-slate-100 truncate"
+            >
+              确认删除测试单
+            </h3>
+          </div>
+          <button
+            type="button"
+            data-testid="delete-run-close-btn"
+            disabled={submitting}
+            onClick={onClose}
+            aria-label="关闭删除确认弹窗"
+            className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] disabled:opacity-40 cursor-pointer shrink-0"
+          >
+            <X className="w-5 h-5 md:w-4 md:h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleConfirmDelete} className="flex-1 flex flex-col min-h-0">
+          <div className="flex-1 overflow-y-auto p-4 md:p-5 space-y-3.5 min-w-0">
+            {/* Run Summary Card */}
+            <div
+              data-testid="delete-run-summary"
+              className="p-3.5 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-2.5 text-xs min-w-0"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  data-testid="delete-run-target-id"
+                  className="font-mono text-sm font-bold text-sky-400"
+                >
+                  {run.test_task_id}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 font-mono text-[11px] font-semibold text-indigo-200">
+                  Round {run.round}
+                </span>
+                <span
+                  data-testid="delete-run-target-status"
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${stMeta.bg} ${stMeta.text} ${stMeta.border}`}
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${stMeta.dot}`} />
+                  {stMeta.label}
+                </span>
+                {effectiveWaitingHuman > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/55 text-[11px] font-semibold text-amber-200">
+                    <Hand className="w-3 h-3" />
+                    待人工配合 ({effectiveWaitingHuman})
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-[#232c3d]/70">
+                <div className="min-w-0">
+                  <span className="text-[10px] text-slate-500 block">版本号 / 渠道变体</span>
+                  <span className="font-mono text-slate-200 break-words">
+                    v{run.artifact.version}
+                    {run.artifact.build_number ? ` #${run.artifact.build_number}` : ''}
+                    {run.artifact.channel ? ` · ${run.artifact.channel}` : ''}
+                    {run.variant_key ? ` · 变体 ${run.variant_key}` : ' · 公共基线'}
+                  </span>
+                </div>
+                <div className="min-w-0">
+                  <span className="text-[10px] text-slate-500 block">包含数据摘要</span>
+                  <span
+                    data-testid="delete-run-counts-summary"
+                    className="font-mono text-slate-200 tabular-nums"
+                  >
+                    {effectiveExecCount} 条执行项 · {effectiveArtifactCount} 个证据附件
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-slate-400 truncate">
+                所属套件：{run.suite_name} ({run.suite_key})
+              </div>
+            </div>
+
+            {/* Permanent Cleanup & Ticket Preservation Notice */}
+            <div
+              data-testid="delete-run-impact-notice"
+              className="p-3 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-200 leading-relaxed flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <p className="min-w-0 break-words">
+                删除后本测试单、执行记录及证据附件将被永久清理且不可恢复；
+                <strong className="text-slate-100 font-semibold">
+                  研发台已生成的关联修复 Ticket 不会被删除
+                </strong>
+                （仅安全解绑来源引用）。
+              </p>
+            </div>
+
+            {/* Active Run Strong Protection */}
+            {activeProtected && (
+              <div
+                data-testid="delete-run-active-protection"
+                className="p-3.5 rounded-xl bg-amber-500/12 border border-amber-400/50 space-y-3"
+              >
+                <div className="flex items-start gap-2 text-xs text-amber-100 leading-relaxed">
+                  <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-amber-200">
+                      活跃测试单强保护警示
+                    </div>
+                    <p className="text-[11px] text-amber-100/90 break-words">
+                      当前测试单处于
+                      {run.status === 'running'
+                        ? '「运行中」'
+                        : run.status === 'queued'
+                          ? '「排队中」'
+                          : '活跃'}
+                      状态
+                      {effectiveWaitingHuman > 0
+                        ? `，且包含 ${effectiveWaitingHuman} 条待人工配合挂起项`
+                        : ''}
+                      。删除后在途跑测 Worker 迟到的心跳与上报将收到 404，请先完成下方双项确认：
+                    </p>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 min-h-[44px] py-1.5 px-2.5 rounded-lg bg-[#0b0e14]/80 border border-amber-500/35 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    data-testid="delete-run-confirm-checkbox"
+                    checked={ackChecked}
+                    disabled={submitting}
+                    onChange={(e) => setAckChecked(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded accent-red-500 shrink-0 cursor-pointer"
+                  />
+                  <span className="text-xs text-slate-200 leading-snug">
+                    我已确认停止该活跃测试单并知晓删除后数据不可恢复
+                  </span>
+                </label>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="delete-run-confirm-input"
+                    className="block text-[11px] font-medium text-amber-200"
+                  >
+                    请输入测试单号{' '}
+                    <code className="px-1.5 py-0.5 rounded bg-[#0b0e14] border border-amber-400/40 font-mono text-sky-300">
+                      {run.test_task_id}
+                    </code>{' '}
+                    以激活删除按钮：
+                  </label>
+                  <input
+                    id="delete-run-confirm-input"
+                    data-testid="delete-run-confirm-input"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={submitting}
+                    value={confirmText}
+                    onChange={(e) => setConfirmText(e.target.value)}
+                    placeholder={`输入 ${run.test_task_id}`}
+                    className="w-full min-h-[44px] md:min-h-[38px] px-3 py-2 rounded-lg bg-[#0b0e14] border border-amber-400/45 text-base md:text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-red-400"
+                  />
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div
+                role="alert"
+                data-testid="delete-run-error"
+                className="flex items-start gap-2 px-3 py-2.5 rounded-xl bg-red-500/10 border border-red-500/35 text-xs text-red-300"
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span className="break-words min-w-0">{error}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Sticky Mobile-Safe Footer */}
+          <div className="shrink-0 px-4 md:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3.5 border-t border-[#232c3d] bg-[#0e131b] flex items-center justify-end gap-2.5">
+            <button
+              type="button"
+              data-testid="delete-run-cancel-btn"
+              disabled={submitting}
+              onClick={onClose}
+              className="flex-1 md:flex-none min-h-[44px] md:min-h-[36px] px-4 py-2 rounded-lg text-xs font-medium text-slate-300 bg-[#161c28] md:bg-transparent border border-[#232c3d] md:border-transparent hover:bg-[#161c28] disabled:opacity-40 cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              data-testid="delete-run-confirm-btn"
+              disabled={!confirmEnabled}
+              className="flex-1 md:flex-none min-h-[44px] md:min-h-[36px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 disabled:opacity-45 disabled:hover:bg-red-600 text-white font-semibold text-xs cursor-pointer disabled:cursor-not-allowed whitespace-nowrap"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <span>正在删除...</span>
+                </>
+              ) : (
+                <>
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>确认删除</span>
+                </>
+              )}
             </button>
           </div>
         </form>

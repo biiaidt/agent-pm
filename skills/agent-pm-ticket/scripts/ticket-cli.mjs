@@ -631,6 +631,7 @@ Usage:
                                      [--installer-url URL] [--sha256 HEX64] [--commit SHA]... [--note STR] [--json-stdin]
   node ticket-cli.mjs test-run-lineage (--test-task-id TR_KEY_OR_UUID | [--project ID] [--root-run-id ID_OR_TR_KEY] [--version VER] [--suite SUITE_ID_OR_KEY])
                                        [--out JSON_FILE]
+  node ticket-cli.mjs test-run-delete --test-task-id TR_KEY_OR_UUID --confirm TR_KEY_OR_UUID (admin only)
   node ticket-cli.mjs test-link-task --execution-id EXEC_UUID --key TASK_KEY [--note STR]
   node ticket-cli.mjs test-execution-pause --execution-id EXEC_UUID --instruction STR
                                            [--checkpoint-key KEY] [--artifact-id ID]... [--json-stdin]
@@ -2042,6 +2043,32 @@ async function main() {
       url: cfg.url,
       ...(savedTo ? { saved_to: savedTo } : {}),
       ...lineageData,
+    });
+  }
+
+  if (command === 'test-run-delete') {
+    const testTaskId = String(flags['test-task-id'] || flags.id || '').trim();
+    const confirm = String(flags.confirm || '').trim();
+    if (!testTaskId) {
+      fail('MISSING_TEST_TASK_ID', '--test-task-id <TR_KEY_OR_UUID> is required', {}, 2);
+    }
+    if (!confirm || confirm.toUpperCase() !== testTaskId.toUpperCase()) {
+      fail(
+        'CONFIRM_REQUIRED',
+        `Pass --confirm ${testTaskId} to confirm permanent deletion of test run ${testTaskId}`,
+        { test_task_id: testTaskId },
+        2,
+      );
+    }
+    const deleted = await apiRequest(
+      cfg,
+      `/api/test-runs/${encodeURIComponent(testTaskId)}`,
+      { method: 'DELETE' },
+    );
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...deleted,
     });
   }
 

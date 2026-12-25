@@ -1325,6 +1325,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(testHub.getTestRunStatus(requireParam(c, 'testTaskId'), c.get('actor')));
   });
 
+  app.delete('/api/test-runs/:testTaskId', requireAuth, (c) => {
+    return c.json(testHub.deleteTestRun(requireParam(c, 'testTaskId'), c.get('actor')));
+  });
+
   app.get('/api/test-runs/:testTaskId/status', requireAuth, (c) => {
     return c.json(testHub.getTestRunStatus(requireParam(c, 'testTaskId'), c.get('actor')));
   });

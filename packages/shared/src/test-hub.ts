@@ -717,6 +717,7 @@ export interface TestRunDTO {
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
   counts?: TestRunExecutionCounts;
+  artifact_count?: number;
   artifact: TestBuildArtifact;
   note: string | null;
   blocked_reason: string | null;
@@ -727,6 +728,20 @@ export interface TestRunDTO {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+}
+
+export interface DeleteTestRunResponse {
+  deleted: true;
+  id: string;
+  test_task_id: string;
+  project_id: string;
+  previous_status: TestRunStatus;
+  deleted_executions_count: number;
+  deleted_artifacts_count: number;
+  deleted_files_count: number;
+  unbound_task_keys: string[];
+  relinked_child_run_ids: string[];
+  new_root_run_id: string | null;
 }
 
 export interface TestRunBlockedDetail {

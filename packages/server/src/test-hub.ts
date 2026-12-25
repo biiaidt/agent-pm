@@ -30,6 +30,7 @@ import {
   type ArtifactContentResponse,
   type BlockedTestRunSnapshotDTO,
   type ClaimTestCaseResponse,
+  type DeleteTestRunResponse,
   type DerivedSuitePreviewDTO,
   type FrozenTestCheckpoint,
   type HumanVerification,
@@ -104,6 +105,8 @@ const TEMPLATE_WRITE_ROLES: readonly ActorRole[] = ['admin', 'orchestrator'];
 const TEMPLATE_READ_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'member'];
 /** Create test runs. */
 const RUN_CREATE_ROLES: readonly ActorRole[] = ['admin', 'orchestrator'];
+/** Delete test runs (admin only). */
+const RUN_DELETE_ROLES: readonly ActorRole[] = ['admin'];
 /** List runs of a project. */
 const RUN_LIST_ROLES: readonly ActorRole[] = ['admin', 'orchestrator', 'member'];
 /** Read the status of a single run (workers may observe the runs they test). */
@@ -284,6 +287,7 @@ function toTestRunDTO(
   row: Row,
   warningsOverride?: TestWarningSummaryItem[],
   counts?: TestRunExecutionCounts,
+  artifactCount?: number,
 ): TestRunDTO {
   const id = String(row.id);
   const testTaskId = String(row.test_task_id);
@@ -320,6 +324,7 @@ function toTestRunDTO(
     warnings_summary:
       warningsOverride && warningsOverride.length > 0 ? warningsOverride : storedWarnings,
     ...(counts ? { counts } : {}),
+    ...(artifactCount !== undefined ? { artifact_count: artifactCount } : {}),
     artifact: parseJson<TestBuildArtifact>(row.artifact_json, { version: '', commits: [] }),
     note: row.note === null ? null : String(row.note),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
@@ -1763,7 +1768,232 @@ export class TestHubService {
       }
     }
 
-    return rows.map((r) => toTestRunDTO(r, undefined, countsByRunId.get(String(r.id))));
+    const artifactCountRows = this.db
+      .prepare(
+        `SELECT run_id, COUNT(*) AS cnt
+         FROM test_artifacts
+         WHERE run_id IN (${placeholders})
+         GROUP BY run_id`,
+      )
+      .all(...runIds) as Array<{ run_id: string; cnt: number }>;
+    const artifactCountByRunId = new Map<string, number>();
+    for (const rid of runIds) artifactCountByRunId.set(rid, 0);
+    for (const ar of artifactCountRows) {
+      artifactCountByRunId.set(String(ar.run_id), Number(ar.cnt));
+    }
+
+    return rows.map((r) =>
+      toTestRunDTO(
+        r,
+        undefined,
+        countsByRunId.get(String(r.id)),
+        artifactCountByRunId.get(String(r.id)) ?? 0,
+      ),
+    );
+  }
+
+  /**
+   * APM-28: Safely delete any Test Run (queued / running / blocked / passed /
+   * passed_with_warnings / with waiting_for_human) in a single atomic transaction.
+   *
+   * - Strictly admin-only + project-scoped RBAC.
+   * - Never deletes dev fix tasks in `tasks`; unbinds `source_test_run_id`,
+   *   `source_test_execution_id`, and `source_test_case_key`.
+   * - Re-parents direct child runs (`parent_run_id`) and re-roots surviving
+   *   lineage runs (`root_run_id`) so `getTestRunLineage` always stays valid.
+   * - Clears `inherited_from_execution_id` on surviving runs that inherited
+   *   from this run's executions.
+   * - Atomically removes `test_artifacts`, `test_executions`, `test_run_stages`,
+   *   and `test_runs`, records `test_run_deleted` audit event, then safely unlinks
+   *   disk artifact files post-commit (tolerating missing files).
+   */
+  deleteTestRun(testTaskIdOrId: string, actor: AuthActor): DeleteTestRunResponse {
+    assertRole(actor, RUN_DELETE_ROLES, 'Only admin can delete test runs');
+    const initial = this.requireRunRow(testTaskIdOrId);
+    const projectId = String(initial.project_id);
+    assertProjectAccess(actor, projectId);
+
+    const now = nowIso();
+    let runId = '';
+    let testTaskId = '';
+    let previousStatus: TestRunStatus = 'queued';
+    let deletedExecutionsCount = 0;
+    let artifactStoragePaths: string[] = [];
+    let unboundTaskKeys: string[] = [];
+    let relinkedChildRunIds: string[] = [];
+    let newRootRunId: string | null = null;
+
+    withImmediateTransaction(this.db, () => {
+      const run = this.requireRunRow(String(initial.id));
+      runId = String(run.id);
+      testTaskId = String(run.test_task_id);
+      previousStatus = String(run.status) as TestRunStatus;
+      const parentRunId = run.parent_run_id === null ? null : String(run.parent_run_id);
+      const artifactMeta = parseJson<TestBuildArtifact>(run.artifact_json, {
+        version: '',
+        commits: [],
+      });
+      const variantKey =
+        run.variant_key === null || run.variant_key === undefined
+          ? null
+          : String(run.variant_key);
+
+      const execRows = this.db
+        .prepare('SELECT id, status FROM test_executions WHERE run_id = ?')
+        .all(runId) as Array<{ id: string; status: string }>;
+      deletedExecutionsCount = execRows.length;
+      const waitingHumanCount = execRows.filter(
+        (e) => String(e.status) === 'waiting_for_human',
+      ).length;
+
+      const artRows = this.db
+        .prepare('SELECT id, storage_path FROM test_artifacts WHERE run_id = ?')
+        .all(runId) as Array<{ id: string; storage_path: string }>;
+      artifactStoragePaths = artRows.map((a) => String(a.storage_path));
+
+      // 1. Unbind linked dev fix tasks without deleting them
+      const boundTasks = this.db
+        .prepare(
+          `SELECT id, key FROM tasks
+           WHERE project_id = ?
+             AND (
+               source_test_run_id = ?
+               OR UPPER(COALESCE(source_test_run_id, '')) = UPPER(?)
+               OR source_test_execution_id IN (SELECT id FROM test_executions WHERE run_id = ?)
+             )`,
+        )
+        .all(projectId, runId, testTaskId, runId) as Array<{ id: string; key: string }>;
+      unboundTaskKeys = boundTasks.map((t) => String(t.key));
+      if (boundTasks.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET source_test_run_id = NULL,
+                 source_test_execution_id = NULL,
+                 source_test_case_key = NULL,
+                 updated_at = ?
+             WHERE project_id = ?
+               AND (
+                 source_test_run_id = ?
+                 OR UPPER(COALESCE(source_test_run_id, '')) = UPPER(?)
+                 OR source_test_execution_id IN (SELECT id FROM test_executions WHERE run_id = ?)
+               )`,
+          )
+          .run(now, projectId, runId, testTaskId, runId);
+      }
+
+      // 2. Clear inherited_from_execution_id on surviving executions referencing this run
+      if (execRows.length > 0) {
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET inherited_from_execution_id = NULL, updated_at = ?
+             WHERE run_id != ?
+               AND inherited_from_execution_id IN (SELECT id FROM test_executions WHERE run_id = ?)`,
+          )
+          .run(now, runId, runId);
+      }
+
+      // 3. Re-parent direct children so no test_runs.parent_run_id points to the deleted run
+      const childRuns = this.db
+        .prepare('SELECT id FROM test_runs WHERE project_id = ? AND parent_run_id = ?')
+        .all(projectId, runId) as Array<{ id: string }>;
+      relinkedChildRunIds = childRuns.map((c) => String(c.id));
+      if (childRuns.length > 0) {
+        this.db
+          .prepare(
+            'UPDATE test_runs SET parent_run_id = ?, updated_at = ? WHERE project_id = ? AND parent_run_id = ?',
+          )
+          .run(parentRunId, now, projectId, runId);
+      }
+
+      // 4. Re-root surviving runs in the same lineage if this run was their root_run_id
+      const survivingLineageRuns = this.db
+        .prepare(
+          `SELECT id FROM test_runs
+           WHERE project_id = ? AND root_run_id = ? AND id != ?
+           ORDER BY round ASC, seq ASC`,
+        )
+        .all(projectId, runId, runId) as Array<{ id: string }>;
+      if (survivingLineageRuns.length > 0) {
+        newRootRunId = String(survivingLineageRuns[0].id);
+        this.db
+          .prepare(
+            'UPDATE test_runs SET root_run_id = ?, updated_at = ? WHERE project_id = ? AND root_run_id = ? AND id != ?',
+          )
+          .run(newRootRunId, now, projectId, runId, runId);
+      }
+
+      // 5. Delete artifacts, executions, stages, and the run itself atomically
+      this.db.prepare('DELETE FROM test_artifacts WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM test_executions WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM test_run_stages WHERE run_id = ?').run(runId);
+      this.db.prepare('DELETE FROM test_runs WHERE id = ?').run(runId);
+
+      // 6. Record deletion audit event
+      recordEvent(this.db, {
+        project_id: projectId,
+        ...this.actorEvent(actor),
+        event_type: 'test_run_deleted',
+        payload: {
+          run_id: runId,
+          test_task_id: testTaskId,
+          suite_id: String(run.suite_id),
+          suite_key: String(run.suite_key),
+          suite_name: String(run.suite_name),
+          round: Number(run.round),
+          previous_status: previousStatus,
+          version: artifactMeta.version,
+          variant_key: variantKey,
+          deleted_executions_count: deletedExecutionsCount,
+          deleted_artifacts_count: artifactStoragePaths.length,
+          cleared_waiting_human_count: waitingHumanCount,
+          unbound_task_keys: unboundTaskKeys,
+          relinked_child_run_ids: relinkedChildRunIds,
+          new_root_run_id: newRootRunId,
+        },
+        created_at: now,
+      });
+    });
+
+    // 7. Post-commit safe cleanup of physical artifact files (tolerates missing files)
+    const rootDir = path.resolve(this.artifactsDir);
+    let deletedFilesCount = 0;
+    for (const relPath of artifactStoragePaths) {
+      try {
+        const abs = path.resolve(rootDir, relPath);
+        if (!abs.startsWith(`${rootDir}${path.sep}`)) continue;
+        if (fs.existsSync(abs)) {
+          fs.rmSync(abs, { force: true });
+          deletedFilesCount += 1;
+        }
+      } catch {
+        // Ignore filesystem errors during best-effort post-commit cleanup
+      }
+    }
+    try {
+      const runDir = path.resolve(rootDir, 'test-runs', projectId, runId);
+      const projectRunsDir = path.resolve(rootDir, 'test-runs', projectId);
+      if (runDir.startsWith(`${projectRunsDir}${path.sep}`) && fs.existsSync(runDir)) {
+        fs.rmdirSync(runDir);
+      }
+    } catch {
+      // Directory non-empty or already removed; safe to ignore
+    }
+
+    return {
+      deleted: true,
+      id: runId,
+      test_task_id: testTaskId,
+      project_id: projectId,
+      previous_status: previousStatus,
+      deleted_executions_count: deletedExecutionsCount,
+      deleted_artifacts_count: artifactStoragePaths.length,
+      deleted_files_count: deletedFilesCount,
+      unbound_task_keys: unboundTaskKeys,
+      relinked_child_run_ids: relinkedChildRunIds,
+      new_root_run_id: newRootRunId,
+    };
   }
 
   /**
@@ -2390,7 +2620,7 @@ export class TestHubService {
     });
 
     const total = stages.reduce((n, s) => n + s.counts.total, 0);
-    const run = toTestRunDTO(runRow, warnings, { ...totals, total });
+    const run = toTestRunDTO(runRow, warnings, { ...totals, total }, artifacts.length);
     const finished = totals.passed + totals.warning + totals.failed + totals.skipped;
     return {
       generated_at: new Date(nowMs).toISOString(),
@@ -2600,7 +2830,10 @@ export class TestHubService {
     const touchedRuns = new Set<string>();
     const recovered: string[] = [];
     for (const e of rows) {
-      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as Row;
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as
+        | Row
+        | undefined;
+      if (!run) continue;
       const runTerminal = TERMINAL_RUN_STATUSES.has(String(run.status) as TestRunStatus);
       const attempt = Number(e.attempt);
       const reason = options.reason ?? 'lease expired';
@@ -2898,7 +3131,12 @@ export class TestHubService {
           `UPDATE test_executions SET phase_note = ?, last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ? WHERE id = ?`,
         )
         .run(data.phase_note ?? (e.phase_note === null ? null : String(e.phase_note)), now, newLease, now, executionId);
-      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as Row;
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(String(e.run_id)) as
+        | Row
+        | undefined;
+      if (!run) {
+        throw new HttpError(404, 'TEST_RUN_NOT_FOUND', `Test run "${String(e.run_id)}" not found`);
+      }
       recordEvent(this.db, {
         project_id: String(e.project_id),
         ...this.actorEvent(actor),
@@ -3307,7 +3545,12 @@ export class TestHubService {
           now,
           executionId,
         );
-      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as Row;
+      const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as
+        | Row
+        | undefined;
+      if (!run) {
+        throw new HttpError(404, 'TEST_RUN_NOT_FOUND', `Test run "${runId}" not found`);
+      }
       recordEvent(this.db, {
         project_id: String(e.project_id),
         ...this.actorEvent(actor),

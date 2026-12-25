@@ -33,8 +33,10 @@ import {
   PauseCircle,
   Tag,
   ListChecks,
+  Trash2,
 } from 'lucide-react';
 import type {
+  DeleteTestRunResponse,
   LineageLinkedTaskDTO,
   ProjectDTO,
   TaskDTO,
@@ -77,6 +79,7 @@ import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { ArtifactLogViewer, type ArtifactLogViewerItem } from './ArtifactLogViewer';
 import { WaitingHumanBanner } from './WaitingHumanBanner';
 import { ExecutionCheckpointsPanel } from './ExecutionCheckpointsPanel';
+import { DeleteTestRunModal } from './TestRunModals';
 
 interface TestRunDetailViewProps {
   testTaskId: string;
@@ -91,6 +94,7 @@ interface TestRunDetailViewProps {
   onSelectTask: (taskKey: string) => void;
   onProjectResolved?: (projectId: string) => void;
   onRunMutated: () => void;
+  onRunDeleted?: (deleted: DeleteTestRunResponse) => void;
 }
 
 function getExecutionStatusLabel(exec: TestExecutionDTO): string {
@@ -134,6 +138,7 @@ export function TestRunDetailView({
   onSelectTask,
   onProjectResolved,
   onRunMutated,
+  onRunDeleted,
 }: TestRunDetailViewProps) {
   const [statusData, setStatusData] = useState<TestRunStatusResponse | null>(null);
   const [lineageData, setLineageData] = useState<TestRunLineageResponse | null>(null);
@@ -166,6 +171,9 @@ export function TestRunDetailView({
   // Admin stale lease recover state
   const [recoveringExec, setRecoveringExec] = useState(false);
 
+  // Admin delete confirmation modal state (kept open across 4s/5s background polling)
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+
   const loadRunDetail = useCallback(async (targetTestTaskId: string, silent = false) => {
     const seq = ++loadSeqRef.current;
     if (!silent) {
@@ -197,6 +205,7 @@ export function TestRunDetailView({
     setHighlightedCheckpointKey(null);
     setLightboxState(null);
     setLogViewerArtifactId(null);
+    setShowDeleteModal(false);
     setLinkBanner(null);
     setLinkTaskKeyInput('');
     void loadRunDetail(testTaskId, false);
@@ -490,15 +499,27 @@ export function TestRunDetailView({
           </button>
 
           {isAdmin && (
-            <button
-              type="button"
-              data-testid="run-detail-rerun-btn"
-              onClick={() => onOpenRerun(run)}
-              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              发起重测 (Round {run.round + 1})
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid="run-detail-rerun-btn"
+                onClick={() => onOpenRerun(run)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                发起重测 (Round {run.round + 1})
+              </button>
+
+              <button
+                type="button"
+                data-testid="run-detail-delete-btn"
+                onClick={() => setShowDeleteModal(true)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 border border-red-500/40 text-red-300 font-medium text-xs transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                删除测试单
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -2124,6 +2145,29 @@ export function TestRunDetailView({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Admin Delete Test Run Confirmation Modal (z-70) */}
+      {isAdmin && (
+        <DeleteTestRunModal
+          open={showDeleteModal}
+          run={run}
+          executionCount={progress.total}
+          artifactCount={statusData.artifacts.length}
+          waitingHumanCount={
+            progress.counts.waiting_for_human ?? statusData.waiting_human_executions.length
+          }
+          onClose={() => setShowDeleteModal(false)}
+          onDeleted={(deleted) => {
+            setShowDeleteModal(false);
+            if (onRunDeleted) {
+              onRunDeleted(deleted);
+            } else {
+              onRunMutated();
+              onBackToList();
+            }
+          }}
+        />
       )}
 
       {/* Fullscreen Multi-Image Lightbox (z-70) */}
