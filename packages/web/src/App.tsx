@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   ActorRole,
+  AndonStatusDTO,
   ProjectDTO,
   ProjectSnapshot,
   SubmissionDTO,
@@ -51,6 +52,7 @@ import { ProjectContextView } from './components/ProjectContextView';
 import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { AndonBanner } from './components/AndonBanner';
 
 type ProductNavView =
   | 'cockpit'
@@ -125,6 +127,7 @@ export default function App() {
   );
 
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
+  const [andonStatus, setAndonStatus] = useState<AndonStatusDTO | null>(null);
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
   const [loadingData, setLoadingData] = useState(false);
 
@@ -406,12 +409,14 @@ export default function App() {
     async (projectId: string, silent = false) => {
       if (!silent) setLoadingData(true);
       try {
-        const [snap, taskRes] = await Promise.all([
+        const [snap, taskRes, andonRes] = await Promise.all([
           api.projects.snapshot(projectId),
           api.tasks.list(projectId),
+          api.andon.get(projectId),
         ]);
         setSnapshot(snap);
         setTasks(taskRes.tasks);
+        setAndonStatus(andonRes);
       } catch {
         // preserve last state on transient polling failure
       } finally {
@@ -421,11 +426,21 @@ export default function App() {
     [],
   );
 
-  // Initial load + 5s polling for live agent monitor & waiting-human counts
+  // Initial load + 5s polling for live agent monitor, Andon status & waiting-human counts
   useEffect(() => {
-    if (authState !== 'authenticated' || !activeProjectId) {
+    if (authState !== 'authenticated') {
+      setSnapshot(null);
+      setAndonStatus(null);
+      setTasks([]);
+      return;
+    }
+    if (!activeProjectId) {
       setSnapshot(null);
       setTasks([]);
+      void api.andon
+        .get()
+        .then((res) => setAndonStatus(res))
+        .catch(() => {});
       return;
     }
     void loadProjectData(activeProjectId, false);
@@ -1177,6 +1192,16 @@ export default function App() {
           className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 md:p-6"
         >
           <div className="max-w-[1440px] mx-auto min-w-0">
+            <AndonBanner
+              andon={andonStatus}
+              project={activeProject}
+              isAdmin={isAdmin}
+              workbench={workbench}
+              onStatusChanged={(next) => {
+                setAndonStatus(next);
+                if (activeProjectId) void loadProjectData(activeProjectId, true);
+              }}
+            />
             {isTestHub ? (
               loadingProjects && projects.length === 0 ? (
                 <div className="py-24 flex items-center justify-center text-slate-400 text-xs gap-2">

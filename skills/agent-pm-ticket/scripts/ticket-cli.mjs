@@ -32,6 +32,21 @@ const VALID_TEST_RUN_STATUSES = new Set([
   'passed',
   'passed_with_warnings',
 ]);
+const VALID_ANDON_ACTIONS = new Set(['status', 'raise', 'clear']);
+const VALID_ANDON_SCOPES = new Set(['global', 'project']);
+const VALID_REPRO_ACTIONS = new Set(['attempt', 'gate']);
+const VALID_REPRO_GATE_STATES = new Set([
+  'pending',
+  'reproducing',
+  'repro_confirmed',
+  'could_not_reproduce',
+  'blocked',
+  'verify_existing_fix',
+  'owned_externally',
+]);
+const VALID_COMPENSATE_ROLLBACK_STATUSES = new Set(['pending_review', 'in_review']);
+const VALID_MEASUREMENTS_ACTIONS = new Set(['get', 'check', 'record', 'audit-gate']);
+const SUBCOMMAND_VERBS = new Set(['andon', 'repro', 'measurements']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function printJson(data, code = 0) {
@@ -45,6 +60,18 @@ function fail(error, message, extra = {}, code = 1) {
 
 function parseArgs(argv) {
   const command = argv[0];
+  let subcommand = null;
+  let startIdx = 1;
+  if (
+    command &&
+    SUBCOMMAND_VERBS.has(command) &&
+    argv.length > 1 &&
+    !argv[1].startsWith('-')
+  ) {
+    subcommand = argv[1];
+    startIdx = 2;
+  }
+
   const flags = {};
   const multi = new Set([
     'ac',
@@ -55,22 +82,44 @@ function parseArgs(argv) {
     'linked-task',
     'commit',
     'artifact-id',
+    'keyword',
+    'step',
+    'evidence',
+    'task-key',
   ]);
-  const boolFlags = new Set(['json-stdin', 'help', 'all-projects']);
+  const boolFlags = new Set([
+    'json-stdin',
+    'json',
+    'help',
+    'all-projects',
+    'dry-run',
+    'yes',
+    'force',
+  ]);
   const optionalBoolFlags = new Set([
     'prune',
     'allow-duplicate-test-ticket',
     'include-awaiting-device-test',
+    'include-closed',
+    'auto-apply-duplicate',
+    'reproduced',
+    'require-repro-gate',
+    'execute',
   ]);
 
-  for (let i = 1; i < argv.length; i++) {
+  for (let i = startIdx; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '-h' || arg === '--help') {
       flags.help = true;
       continue;
     }
     if (!arg.startsWith('--')) {
-      fail('INVALID_ARGUMENT', `Unexpected positional argument: ${arg}`, {}, 2);
+      fail(
+        'INVALID_ARGUMENT',
+        `Unexpected positional argument: ${arg}`,
+        { example: `node ticket-cli.mjs ${command || '<command>'} --help` },
+        2,
+      );
     }
     const eqIdx = arg.indexOf('=');
     let key;
@@ -90,7 +139,12 @@ function parseArgs(argv) {
         }
       } else {
         if (i + 1 >= argv.length) {
-          fail('MISSING_VALUE', `Flag --${key} requires a value`, {}, 2);
+          fail(
+            'MISSING_VALUE',
+            `Flag --${key} requires a value`,
+            { example: `node ticket-cli.mjs ${command || '<command>'} --help` },
+            2,
+          );
         }
         value = argv[++i];
       }
@@ -104,7 +158,7 @@ function parseArgs(argv) {
     }
   }
 
-  return { command, flags };
+  return { command, subcommand, flags };
 }
 
 function readJsonFileSafe(filePath) {
@@ -325,6 +379,15 @@ function summarizeSubmission(s) {
     linked_task_keys: Array.isArray(s.linked_task_keys) ? s.linked_task_keys : [],
     duplicate_of_task_key: s.duplicate_of_task_key ?? null,
     duplicate_of_submission_id: s.duplicate_of_submission_id ?? null,
+    source_coordinates: s.source_coordinates ?? null,
+    triage_category: s.triage_category ?? null,
+    triage_receipt_tag: s.triage_receipt_tag ?? null,
+    dedupe_classification: s.dedupe_classification ?? null,
+    recurrence_count: s.recurrence_count ?? 1,
+    require_repro_gate: Boolean(s.require_repro_gate),
+    repro_gate: s.repro_gate ?? 'pending',
+    repro_attempts_count: Array.isArray(s.repro_attempts) ? s.repro_attempts.length : 0,
+    redaction_reasons: Array.isArray(s.redaction_reasons) ? s.redaction_reasons : [],
     attachments_count: Array.isArray(s.attachments) ? s.attachments.length : 0,
     attachments: Array.isArray(s.attachments)
       ? s.attachments.map((a) => ({
@@ -407,6 +470,22 @@ Usage:
                                            [--checkpoint-key KEY] [--artifact-id ID]... [--json-stdin]
   node ticket-cli.mjs test-execution-resume --execution-id EXEC_UUID [--note STR]
                                             [--manual-results-file JSON_FILE | --json-stdin]
+  node ticket-cli.mjs andon <status|raise|clear> [--scope global|project] [--project ID]
+                                                 [--reason STR] [--source-run-id RUN_ID] [--note STR] [--dry-run] [--json]
+  node ticket-cli.mjs dedupe-check --id SUBMISSION_ID [--error-signature STR] [--module-area STR]
+                                   [--trigger-path STR] [--keyword STR]... [--time-window-hours N]
+                                   [--include-closed true|false] [--max-candidates N] [--auto-apply-duplicate true|false]
+                                   [--json-stdin] [--json]
+  node ticket-cli.mjs repro <attempt|gate> --id SUBMISSION_ID [--env STR] [--step STR]... [--expected STR]
+                                           [--observed STR] [--divergence STR] [--cross-check STR] [--evidence STR]...
+                                           [--reproduced true|false] [--state STATE] [--require-repro-gate true|false]
+                                           [--candidate-fix-ref STR] [--external-owner STR] [--file JSON_FILE] [--json-stdin] [--json]
+  node ticket-cli.mjs compensate --id SUBMISSION_ID --reason STR [--channel-error STR] [--task-key KEY]...
+                                 [--rollback-status pending_review|in_review] [--dry-run] [--json-stdin] [--json]
+  node ticket-cli.mjs measurements <get|check|record|audit-gate> --run-id RUN_ID [--cwd DIR]
+                                                                 [--file JSON_FILE] [--json-stdin] [--json]
+
+Run 'node ticket-cli.mjs <command> --help' for layered subcommand options and concrete examples.
 
 Env / Config priority:
   AGENT_PM_URL / AGENT_PM_TOKEN / AGENT_PM_DEFAULT_PROJECT
@@ -414,10 +493,194 @@ Env / Config priority:
 `);
 }
 
+const SUBCOMMAND_HELP = {
+  andon: `Usage:
+  node ticket-cli.mjs andon <status|raise|clear> [options]
+
+Actions:
+  status   Query global and optional project-level Andon stop-the-line state
+  raise    Pull global or project-level Andon cord (halts new claims with 409 ANDON_ACTIVE)
+  clear    Clear active global or project-level Andon cord (admin/orchestrator only; idempotent)
+
+Options:
+  --action <status|raise|clear>   Alternative to positional action
+  --scope <global|project>        Target scope (defaults to project if --project given, else global)
+  --project <ID>                  Target project ID (required when --scope project)
+  --reason <STR>                  Required non-empty reason when raising Andon (truncated <=500 chars)
+  --source-run-id <RUN_ID>        Optional originating run ID when raising Andon
+  --note <STR>                    Optional clearance note when clearing Andon
+  --dry-run                       Preview request payload without mutating server state
+  --yes                           Explicit non-interactive confirmation flag
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs andon status --project agentpm --json
+  node ticket-cli.mjs andon raise --scope project --project agentpm --reason "Staging DB migration regression" --json
+  node ticket-cli.mjs andon raise --scope global --reason "CI build mirror outage" --dry-run --json
+  node ticket-cli.mjs andon clear --scope project --project agentpm --note "Hotfix verified" --yes --json
+`,
+  'dedupe-check': `Usage:
+  node ticket-cli.mjs dedupe-check --id <SUBMISSION_ID> [options]
+
+Description:
+  Run 4-tier multi-dimensional duplicate check on a submission (confident_duplicate |
+  possibly_related | weak_resemblance | no_match). Admin/orchestrator only.
+
+Options:
+  --id <SUBMISSION_ID>                  Target submission UUID (required)
+  --error-signature <STR>               Override/supplement error or crash signature
+  --module-area <STR>                   Override/supplement module or component area
+  --trigger-path <STR>                  Override/supplement route or trigger path
+  --keyword <STR>                       Symptom keyword (repeatable)
+  --time-window-hours <N>               Lookback window in hours (1..8760, default 720)
+  --include-closed <true|false>         Include closed/done tasks (default true)
+  --max-candidates <N>                  Max returned candidates (1..50, default 10)
+  --auto-apply-duplicate <true|false>   Auto-increment recurrence & link on confident_duplicate (default true)
+  --json-stdin                          Read JSON body from stdin (flags override stdin fields)
+  --json                                Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs dedupe-check --id sub-123 --json
+  node ticket-cli.mjs dedupe-check --id sub-123 --error-signature "ERR_SURFACE_LOST" --module-area "player/renderer" --keyword "black-screen" --json
+  node ticket-cli.mjs dedupe-check --id sub-123 --time-window-hours 168 --auto-apply-duplicate false --json
+`,
+  repro: `Usage:
+  node ticket-cli.mjs repro <attempt|gate> --id <SUBMISSION_ID> [options]
+
+Actions:
+  attempt  Record an independent reproduction attempt (upgrades gate to repro_confirmed at >=2 independent runs)
+  gate     Update submission repro_gate state, require_repro_gate, candidate_fix_ref, or external_owner
+
+Options (attempt):
+  --id <SUBMISSION_ID>            Target submission UUID (required)
+  --env <STR>                     Reproduction environment (required)
+  --step <STR>                    Ordered reproduction step (repeatable, >=1 required)
+  --expected <STR>                Expected behavior (required)
+  --observed <STR>                Actual observed behavior (required)
+  --divergence <STR>              Exact divergence point (required)
+  --cross-check <STR>             Independent state cross-check (required)
+  --evidence <STR>                Evidence artifact ID/filename/URL (repeatable, >=1 required)
+  --reproduced <true|false>       Whether bug reproduced (required)
+  --run-label <STR>               Optional label (e.g. "repro-run-1")
+  --session-id <STR>              Independent session identifier (prevents duplicate-session reuse)
+  --recorded-by <STR>             Recorder display name
+  --file <JSON_FILE>              Read attempt payload from JSON file
+  --json-stdin                    Read attempt payload from stdin
+
+Options (gate):
+  --id <SUBMISSION_ID>            Target submission UUID (required)
+  --state <STATE>                 pending|reproducing|repro_confirmed|could_not_reproduce|blocked|verify_existing_fix|owned_externally
+  --require-repro-gate <bool>     Enable/disable mandatory double-repro gate
+  --candidate-fix-ref <STR>       Candidate fix commit/PR ref (for verify_existing_fix)
+  --external-owner <STR>          External owning team (for owned_externally)
+  --note <STR>                    Optional audit note
+  --file <JSON_FILE>              Read gate update payload from JSON file
+  --json-stdin                    Read gate update payload from stdin
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs repro attempt --id sub-123 --env "macOS 15 / Chrome 131" --step "Open /tasks/APM-1" --step "Click preview" --expected "Modal opens" --observed "Blank screen" --divergence "After click" --cross-check "Console TypeError" --evidence "repro-1.png" --reproduced true --session-id "sess-a" --json
+  node ticket-cli.mjs repro gate --id sub-123 --state verify_existing_fix --candidate-fix-ref "commit:abc1234" --note "Testing candidate fix" --json
+  node ticket-cli.mjs repro gate --id sub-123 --require-repro-gate true --json
+`,
+  compensate: `Usage:
+  node ticket-cli.mjs compensate --id <SUBMISSION_ID> --reason <STR> [options]
+
+Description:
+  Atomically cancel newly created linked fix Ticket(s), unlink them, and roll back submission
+  status when downstream channel receipt posting fails. Admin/orchestrator only.
+
+Options:
+  --id <SUBMISSION_ID>                     Target submission UUID (required)
+  --reason <STR>                           Mandatory rollback reason (required)
+  --channel-error <STR>                    Optional downstream channel error detail
+  --task-key <KEY>                         Specific linked task key to cancel (repeatable; defaults to all linked)
+  --rollback-status <pending_review|in_review>  Restored submission status (default pending_review)
+  --dry-run                                Preview compensation request without mutating state
+  --json-stdin                             Read JSON payload from stdin
+  --json                                   Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs compensate --id sub-123 --reason "Feishu receipt 502 timeout" --channel-error "HTTP 502" --json
+  node ticket-cli.mjs compensate --id sub-123 --reason "Dry run check" --rollback-status in_review --dry-run --json
+`,
+  measurements: `Usage:
+  node ticket-cli.mjs measurements <get|check|record|audit-gate> --run-id <RUN_ID> [options]
+
+Actions:
+  get         Read persisted measurement_checks[] and verification_gate for a run
+  check       Trigger server-side sandboxed re-check (execute=true) of task.measurements_spec
+  record      Record externally computed measurement_checks[] from --file or --json-stdin
+  audit-gate  Inspect APM-20 five-tier verification_tier & measurement reconciliation audit gate
+
+Options:
+  --action <get|check|record|audit-gate>  Alternative to positional action
+  --run-id <RUN_ID>                       Target agent run UUID (required)
+  --cwd <DIR>                             Optional working directory for sandboxed check
+  --file <JSON_FILE>                      JSON file containing checks array or { "checks": [...] }
+  --json-stdin                            Read checks payload from stdin
+  --json                                  Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs measurements get --run-id run-123 --json
+  node ticket-cli.mjs measurements check --run-id run-123 --cwd /path/to/repo --json
+  node ticket-cli.mjs measurements record --run-id run-123 --file ./checks.json --json
+  node ticket-cli.mjs measurements audit-gate --run-id run-123 --json
+`,
+};
+
+function printSubcommandHelp(command) {
+  if (command && SUBCOMMAND_HELP[command]) {
+    process.stdout.write(SUBCOMMAND_HELP[command]);
+    return;
+  }
+  printUsage();
+}
+
+function readJsonInputFromFileOrStdin(flags, rawStdin) {
+  if (flags.file) {
+    const filePath = path.resolve(String(flags.file));
+    if (!fs.existsSync(filePath)) {
+      fail('FILE_NOT_FOUND', `JSON file not found: ${filePath}`, {}, 2);
+    }
+    try {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch (err) {
+      fail(
+        'INVALID_JSON_FILE',
+        `Failed to parse JSON file: ${filePath}`,
+        { detail: err instanceof Error ? err.message : String(err) },
+        2,
+      );
+    }
+  }
+  if (rawStdin !== undefined) {
+    const trimmed = rawStdin.trim();
+    if (!trimmed) {
+      fail('EMPTY_STDIN', 'Expected JSON payload on stdin with --json-stdin', {}, 2);
+    }
+    try {
+      return JSON.parse(trimmed);
+    } catch (err) {
+      fail(
+        'INVALID_STDIN_JSON',
+        'Failed to parse JSON from stdin',
+        { detail: err instanceof Error ? err.message : String(err) },
+        2,
+      );
+    }
+  }
+  return {};
+}
+
 async function main() {
-  const { command, flags } = parseArgs(process.argv.slice(2));
-  if (!command || command === 'help' || command === '--help' || command === '-h' || flags.help) {
+  const { command, subcommand, flags } = parseArgs(process.argv.slice(2));
+  if (!command || command === 'help' || command === '--help' || command === '-h') {
     printUsage();
+    process.exit(0);
+  }
+  if (flags.help) {
+    printSubcommandHelp(command);
     process.exit(0);
   }
 
@@ -481,6 +744,7 @@ async function main() {
         name: snap.project?.name,
       },
       generated_at: snap.generated_at,
+      andon: snap.andon ?? null,
       capacity: snap.capacity,
       counts: snap.counts,
       pending_submissions_count: snap.pending_submissions_count ?? 0,
@@ -576,6 +840,7 @@ async function main() {
       linked_test_executions: Array.isArray(detail.linked_test_executions)
         ? detail.linked_test_executions
         : [],
+      latest_failure_handoff: detail.latest_failure_handoff ?? null,
       runs_count: runs.length,
       latest_run: latest
         ? {
@@ -590,6 +855,13 @@ async function main() {
             lease_remaining_seconds: latest.run?.lease_remaining_seconds,
             started_at: latest.run?.started_at,
             submitted_at: latest.run?.submitted_at,
+            verification_tier:
+              latest.report?.verification_tier ?? latest.run?.verification_tier ?? null,
+            redaction_reasons: latest.report?.redaction_reasons ?? [],
+            measurement_checks:
+              latest.measurement_checks ?? latest.report?.measurement_checks ?? [],
+            verification_gate: latest.verification_gate ?? null,
+            failure_handoff: latest.failure_handoff ?? null,
             report_summary: latest.report?.report?.summary || null,
             implementation_diffs: latest.report?.report?.implementation_diffs || null,
             no_diff_confirmed: latest.report?.report?.no_diff_confirmed ?? null,
@@ -1610,7 +1882,452 @@ async function main() {
     });
   }
 
-  fail('UNKNOWN_COMMAND', `Unknown command "${command}". Run with --help for usage.`, {}, 2);
+  if (command === 'andon') {
+    const action = String(subcommand || flags.action || 'status').trim().toLowerCase();
+    if (!VALID_ANDON_ACTIONS.has(action)) {
+      fail(
+        'INVALID_ANDON_ACTION',
+        `Invalid andon action "${action}". Use status|raise|clear.`,
+        { example: 'node ticket-cli.mjs andon status --project agentpm --json' },
+        2,
+      );
+    }
+
+    const explicitScope = flags.scope !== undefined ? String(flags.scope).trim().toLowerCase() : null;
+    if (explicitScope && !VALID_ANDON_SCOPES.has(explicitScope)) {
+      fail(
+        'INVALID_ANDON_SCOPE',
+        `Invalid --scope "${flags.scope}". Use global|project.`,
+        { example: 'node ticket-cli.mjs andon raise --scope project --project agentpm --reason "Regression" --json' },
+        2,
+      );
+    }
+
+    if (action === 'status') {
+      const projectId =
+        explicitScope === 'global'
+          ? ''
+          : String(flags.project || (explicitScope === 'project' ? cfg.defaultProject : '') || '').trim();
+      const apiPath = projectId
+        ? `/api/projects/${encodeURIComponent(projectId)}/andon`
+        : '/api/andon';
+      const andon = await apiRequest(cfg, apiPath);
+      printJson({ ok: true, url: cfg.url, andon });
+    }
+
+    const resolvedScope =
+      explicitScope || (flags.project ? 'project' : 'global');
+    const projectId =
+      resolvedScope === 'project'
+        ? await resolveProjectId(cfg, flags.project)
+        : null;
+
+    if (action === 'raise') {
+      const reason = String(flags.reason || '').trim();
+      if (!reason) {
+        fail(
+          'MISSING_REASON',
+          'Non-empty --reason is required for "andon raise".',
+          {
+            example:
+              'node ticket-cli.mjs andon raise --scope project --project agentpm --reason "Staging regression" --json',
+          },
+          2,
+        );
+      }
+      const body =
+        resolvedScope === 'project'
+          ? { scope: 'project', project_id: projectId, reason }
+          : { scope: 'global', reason };
+      if (flags['source-run-id']) {
+        body.source_run_id = String(flags['source-run-id']).trim();
+      }
+      const apiPath =
+        resolvedScope === 'project'
+          ? `/api/projects/${encodeURIComponent(projectId)}/andon/raise`
+          : '/api/andon/raise';
+      if (flags['dry-run']) {
+        printJson({
+          ok: true,
+          dry_run: true,
+          method: 'POST',
+          endpoint: `${cfg.url}${apiPath}`,
+          payload: body,
+        });
+      }
+      const andon = await apiRequest(cfg, apiPath, { method: 'POST', body });
+      printJson({ ok: true, url: cfg.url, andon });
+    }
+
+    if (action === 'clear') {
+      const body =
+        resolvedScope === 'project'
+          ? { scope: 'project', project_id: projectId }
+          : { scope: 'global' };
+      if (flags.note !== undefined) {
+        body.note = String(flags.note);
+      }
+      const apiPath =
+        resolvedScope === 'project'
+          ? `/api/projects/${encodeURIComponent(projectId)}/andon/clear`
+          : '/api/andon/clear';
+      if (flags['dry-run']) {
+        printJson({
+          ok: true,
+          dry_run: true,
+          method: 'POST',
+          endpoint: `${cfg.url}${apiPath}`,
+          payload: body,
+        });
+      }
+      const andon = await apiRequest(cfg, apiPath, { method: 'POST', body });
+      printJson({ ok: true, url: cfg.url, andon });
+    }
+  }
+
+  if (command === 'dedupe-check') {
+    const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+    const basePayload =
+      flags['json-stdin'] || flags.file
+        ? readJsonInputFromFileOrStdin(flags, rawStdin)
+        : {};
+    if (!basePayload || typeof basePayload !== 'object' || Array.isArray(basePayload)) {
+      fail('INVALID_JSON', 'Input JSON must be an object', {}, 2);
+    }
+    const payload = { ...basePayload };
+    const id = String(flags.id || payload.submission_id || '').trim();
+    delete payload.submission_id;
+    if (!id) {
+      fail(
+        'MISSING_ID',
+        'Pass --id <SUBMISSION_ID> (or submission_id in stdin JSON).',
+        { example: 'node ticket-cli.mjs dedupe-check --id <SUBMISSION_ID> --json' },
+        2,
+      );
+    }
+
+    if (flags['error-signature'] !== undefined) {
+      payload.error_signature = String(flags['error-signature']);
+    }
+    if (flags['module-area'] !== undefined) {
+      payload.module_area = String(flags['module-area']);
+    }
+    if (flags['trigger-path'] !== undefined) {
+      payload.trigger_path = String(flags['trigger-path']);
+    }
+    if (Array.isArray(flags.keyword)) {
+      payload.symptom_keywords = flags.keyword;
+    }
+    const windowHours = parseNonNegIntFlag(flags['time-window-hours'], 'time-window-hours', {
+      min: 1,
+      max: 24 * 365,
+    });
+    if (windowHours !== undefined) payload.time_window_hours = windowHours;
+    if (flags['include-closed'] !== undefined) {
+      payload.include_closed = parseBoolFlag(flags['include-closed']);
+    }
+    const maxCand = parseNonNegIntFlag(flags['max-candidates'], 'max-candidates', {
+      min: 1,
+      max: 50,
+    });
+    if (maxCand !== undefined) payload.max_candidates = maxCand;
+    if (flags['auto-apply-duplicate'] !== undefined) {
+      payload.auto_apply_duplicate = parseBoolFlag(flags['auto-apply-duplicate']);
+    }
+
+    const result = await apiRequest(
+      cfg,
+      `/api/submissions/${encodeURIComponent(id)}/dedupe-check`,
+      { method: 'POST', body: payload },
+    );
+    printJson({ ok: true, url: cfg.url, ...result });
+  }
+
+  if (command === 'repro') {
+    const action = String(subcommand || flags.action || '').trim().toLowerCase();
+    if (!VALID_REPRO_ACTIONS.has(action)) {
+      fail(
+        'INVALID_REPRO_ACTION',
+        `Invalid repro action "${action}". Use attempt|gate.`,
+        {
+          example:
+            'node ticket-cli.mjs repro gate --id <SUBMISSION_ID> --require-repro-gate true --json',
+        },
+        2,
+      );
+    }
+
+    const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+    const basePayload =
+      flags['json-stdin'] || flags.file
+        ? readJsonInputFromFileOrStdin(flags, rawStdin)
+        : {};
+    if (!basePayload || typeof basePayload !== 'object' || Array.isArray(basePayload)) {
+      fail('INVALID_JSON', 'Input JSON must be an object', {}, 2);
+    }
+    const payload = { ...basePayload };
+    const id = String(flags.id || payload.submission_id || '').trim();
+    delete payload.submission_id;
+    if (!id) {
+      fail(
+        'MISSING_ID',
+        'Pass --id <SUBMISSION_ID> (or submission_id in JSON input).',
+        { example: `node ticket-cli.mjs repro ${action} --id <SUBMISSION_ID> --help` },
+        2,
+      );
+    }
+
+    if (action === 'attempt') {
+      if (flags.env !== undefined) payload.environment = String(flags.env);
+      if (flags.environment !== undefined) payload.environment = String(flags.environment);
+      if (Array.isArray(flags.step)) payload.steps = flags.step;
+      if (flags.expected !== undefined) payload.expected = String(flags.expected);
+      if (flags.observed !== undefined) payload.observed = String(flags.observed);
+      if (flags.divergence !== undefined) payload.divergence_point = String(flags.divergence);
+      if (flags['divergence-point'] !== undefined) {
+        payload.divergence_point = String(flags['divergence-point']);
+      }
+      if (flags['cross-check'] !== undefined) {
+        payload.state_cross_check = String(flags['cross-check']);
+      }
+      if (flags['state-cross-check'] !== undefined) {
+        payload.state_cross_check = String(flags['state-cross-check']);
+      }
+      if (Array.isArray(flags.evidence)) payload.evidence_refs = flags.evidence;
+      if (flags.reproduced !== undefined) {
+        payload.reproduced = parseBoolFlag(flags.reproduced);
+      }
+      if (flags['run-label'] !== undefined) payload.run_label = String(flags['run-label']);
+      if (flags['session-id'] !== undefined) {
+        payload.independent_session_id = String(flags['session-id']);
+      }
+      if (flags['recorded-by'] !== undefined) payload.recorded_by = String(flags['recorded-by']);
+
+      const missing = [];
+      if (!payload.environment) missing.push('--env');
+      if (!Array.isArray(payload.steps) || payload.steps.length === 0) missing.push('--step');
+      if (!payload.expected) missing.push('--expected');
+      if (!payload.observed) missing.push('--observed');
+      if (!payload.divergence_point) missing.push('--divergence');
+      if (!payload.state_cross_check) missing.push('--cross-check');
+      if (!Array.isArray(payload.evidence_refs) || payload.evidence_refs.length === 0) {
+        missing.push('--evidence');
+      }
+      if (typeof payload.reproduced !== 'boolean') missing.push('--reproduced');
+      if (missing.length > 0) {
+        fail(
+          'MISSING_REQUIRED_FLAGS',
+          `Missing required flags for "repro attempt": ${missing.join(', ')}`,
+          { example: 'node ticket-cli.mjs repro --help' },
+          2,
+        );
+      }
+
+      const submission = await apiRequest(
+        cfg,
+        `/api/submissions/${encodeURIComponent(id)}/repro-attempts`,
+        { method: 'POST', body: payload },
+      );
+      printJson({ ok: true, url: cfg.url, submission });
+    }
+
+    if (action === 'gate') {
+      const stateVal = flags.state ?? flags['repro-gate'];
+      if (stateVal !== undefined) {
+        const st = String(stateVal).trim();
+        if (!VALID_REPRO_GATE_STATES.has(st)) {
+          fail(
+            'INVALID_REPRO_GATE_STATE',
+            `Invalid repro gate state "${st}". Use pending|reproducing|repro_confirmed|could_not_reproduce|blocked|verify_existing_fix|owned_externally.`,
+            { example: 'node ticket-cli.mjs repro gate --id <SUBMISSION_ID> --state reproducing --json' },
+            2,
+          );
+        }
+        payload.repro_gate = st;
+      }
+      if (flags['require-repro-gate'] !== undefined) {
+        payload.require_repro_gate = parseBoolFlag(flags['require-repro-gate']);
+      }
+      if (flags['candidate-fix-ref'] !== undefined) {
+        payload.candidate_fix_ref = String(flags['candidate-fix-ref']).trim();
+      }
+      if (flags['external-owner'] !== undefined) {
+        payload.external_owner = String(flags['external-owner']).trim();
+      }
+      if (flags.note !== undefined) {
+        payload.note = String(flags.note);
+      }
+
+      const submission = await apiRequest(
+        cfg,
+        `/api/submissions/${encodeURIComponent(id)}/repro-gate`,
+        { method: 'POST', body: payload },
+      );
+      printJson({ ok: true, url: cfg.url, submission });
+    }
+  }
+
+  if (command === 'compensate') {
+    const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+    const basePayload =
+      flags['json-stdin'] || flags.file
+        ? readJsonInputFromFileOrStdin(flags, rawStdin)
+        : {};
+    if (!basePayload || typeof basePayload !== 'object' || Array.isArray(basePayload)) {
+      fail('INVALID_JSON', 'Input JSON must be an object', {}, 2);
+    }
+    const payload = { ...basePayload };
+    const id = String(flags.id || payload.submission_id || '').trim();
+    delete payload.submission_id;
+    if (!id) {
+      fail(
+        'MISSING_ID',
+        'Pass --id <SUBMISSION_ID> (or submission_id in stdin JSON).',
+        {
+          example:
+            'node ticket-cli.mjs compensate --id <SUBMISSION_ID> --reason "Channel receipt 502" --json',
+        },
+        2,
+      );
+    }
+
+    if (flags.reason !== undefined) payload.reason = String(flags.reason);
+    if (flags['channel-error'] !== undefined) {
+      payload.channel_error = String(flags['channel-error']);
+    }
+    if (Array.isArray(flags['task-key'])) {
+      payload.task_keys = flags['task-key'];
+    }
+    if (flags['rollback-status'] !== undefined) {
+      const rb = String(flags['rollback-status']).trim();
+      if (!VALID_COMPENSATE_ROLLBACK_STATUSES.has(rb)) {
+        fail(
+          'INVALID_ROLLBACK_STATUS',
+          `Invalid --rollback-status "${rb}". Use pending_review|in_review.`,
+          {
+            example:
+              'node ticket-cli.mjs compensate --id <SUBMISSION_ID> --reason "Rollback" --rollback-status pending_review --json',
+          },
+          2,
+        );
+      }
+      payload.rollback_status = rb;
+    }
+
+    if (!payload.reason || !String(payload.reason).trim()) {
+      fail(
+        'MISSING_REASON',
+        'Non-empty --reason is required for "compensate".',
+        {
+          example:
+            'node ticket-cli.mjs compensate --id <SUBMISSION_ID> --reason "Feishu receipt 502" --json',
+        },
+        2,
+      );
+    }
+
+    const apiPath = `/api/submissions/${encodeURIComponent(id)}/compensate`;
+    if (flags['dry-run']) {
+      printJson({
+        ok: true,
+        dry_run: true,
+        method: 'POST',
+        endpoint: `${cfg.url}${apiPath}`,
+        payload,
+      });
+    }
+
+    const result = await apiRequest(cfg, apiPath, { method: 'POST', body: payload });
+    printJson({ ok: true, url: cfg.url, ...result });
+  }
+
+  if (command === 'measurements') {
+    const action = String(subcommand || flags.action || 'get').trim().toLowerCase();
+    if (!VALID_MEASUREMENTS_ACTIONS.has(action)) {
+      fail(
+        'INVALID_MEASUREMENTS_ACTION',
+        `Invalid measurements action "${action}". Use get|check|record|audit-gate.`,
+        { example: 'node ticket-cli.mjs measurements get --run-id <RUN_ID> --json' },
+        2,
+      );
+    }
+
+    const runId = String(flags['run-id'] || flags.id || '').trim();
+    if (!runId) {
+      fail(
+        'MISSING_RUN_ID',
+        'Pass --run-id <RUN_ID>.',
+        { example: `node ticket-cli.mjs measurements ${action} --run-id <RUN_ID> --json` },
+        2,
+      );
+    }
+
+    if (action === 'get') {
+      const result = await apiRequest(
+        cfg,
+        `/api/runs/${encodeURIComponent(runId)}/measurement-checks`,
+      );
+      printJson({ ok: true, url: cfg.url, ...result });
+    }
+
+    if (action === 'audit-gate') {
+      const result = await apiRequest(
+        cfg,
+        `/api/runs/${encodeURIComponent(runId)}/audit-gate`,
+      );
+      printJson({ ok: true, url: cfg.url, ...result });
+    }
+
+    if (action === 'check') {
+      const body = { execute: true };
+      if (flags.cwd !== undefined) body.cwd = String(flags.cwd);
+      const result = await apiRequest(
+        cfg,
+        `/api/runs/${encodeURIComponent(runId)}/measurement-checks`,
+        { method: 'POST', body },
+      );
+      printJson({ ok: true, url: cfg.url, ...result });
+    }
+
+    if (action === 'record') {
+      const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+      if (!flags.file && !flags['json-stdin']) {
+        fail(
+          'MISSING_INPUT',
+          'Pass --file <JSON_FILE> or --json-stdin with checks array for "measurements record".',
+          { example: 'node ticket-cli.mjs measurements record --run-id <RUN_ID> --file ./checks.json --json' },
+          2,
+        );
+      }
+      const parsed = readJsonInputFromFileOrStdin(flags, rawStdin);
+      let checks;
+      if (Array.isArray(parsed)) {
+        checks = parsed;
+      } else if (parsed && typeof parsed === 'object' && Array.isArray(parsed.checks)) {
+        checks = parsed.checks;
+      } else {
+        fail(
+          'INVALID_CHECKS_JSON',
+          'Expected JSON array of checks or { "checks": [...] }.',
+          { example: 'node ticket-cli.mjs measurements --help' },
+          2,
+        );
+      }
+      const result = await apiRequest(
+        cfg,
+        `/api/runs/${encodeURIComponent(runId)}/measurement-checks`,
+        { method: 'POST', body: { checks } },
+      );
+      printJson({ ok: true, url: cfg.url, ...result });
+    }
+  }
+
+  fail(
+    'UNKNOWN_COMMAND',
+    `Unknown command "${command}". Run with --help for usage.`,
+    { example: 'node ticket-cli.mjs --help' },
+    2,
+  );
 }
 
 main().catch((err) => {

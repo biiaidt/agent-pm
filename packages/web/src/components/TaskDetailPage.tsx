@@ -67,10 +67,16 @@ import {
   RunStatusBadge,
   TaskStatusBadge,
   TaskTypeBadge,
+  VerificationTierBadge,
 } from './Badges';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { ArtifactLogViewer } from './ArtifactLogViewer';
+import {
+  FailureHandoffCard,
+  MeasurementReconciliationCard,
+  VerificationSignalCard,
+} from './TaskDiagnosticsCards';
 
 export interface TaskDetailPageProps {
   taskKey: string;
@@ -663,6 +669,23 @@ export function TaskDetailPage({
               <TaskTypeBadge type={task.type} />
               <TaskStatusBadge status={task.status} />
               <HumanVerificationBadge status={task.human_verification} />
+              {(selectedBundle?.verification_gate?.effective_tier ??
+                selectedBundle?.report?.verification_tier ??
+                selectedBundle?.run.verification_tier) && (
+                <VerificationTierBadge
+                  tier={
+                    (selectedBundle?.verification_gate?.effective_tier ??
+                      selectedBundle?.report?.verification_tier ??
+                      selectedBundle?.run.verification_tier)!
+                  }
+                  compact
+                />
+              )}
+              {task.recurrence_count > 1 && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] font-semibold bg-orange-500/18 border border-orange-400/50 text-orange-200">
+                  复发 ×{task.recurrence_count}
+                </span>
+              )}
             </div>
 
             <h1
@@ -975,6 +998,15 @@ export function TaskDetailPage({
             </div>
           </section>
 
+          {/* Latest Synthetic Failure Handoff Banner when not already rendered inside selected Run */}
+          {detail?.latest_failure_handoff &&
+            selectedBundle?.failure_handoff?.id !== detail.latest_failure_handoff.id && (
+              <FailureHandoffCard
+                handoff={detail.latest_failure_handoff}
+                title="最新失败交接诊断卡 (Latest Failure Handoff)"
+              />
+            )}
+
           {/* =====================================================================
               SECTION 3: Run History Switcher & Structured Run Report
           ===================================================================== */}
@@ -1030,9 +1062,15 @@ export function TaskDetailPage({
               </div>
             ) : (
               <RunStructuredReportSection
+                task={task}
                 bundle={selectedBundle}
+                isAdmin={isAdmin}
                 onOpenImageArtifact={openImageByArtifactId}
                 onFocusLogArtifact={focusLogByArtifactId}
+                onMeasurementRechecked={() => {
+                  void loadDetail(task.key, true);
+                  onTaskChanged();
+                }}
               />
             )}
           </section>
@@ -1617,16 +1655,34 @@ function EvidenceRefChip({
 }
 
 function RunStructuredReportSection({
+  task,
   bundle,
+  isAdmin,
   onOpenImageArtifact,
   onFocusLogArtifact,
+  onMeasurementRechecked,
 }: {
+  task: TaskDTO;
   bundle: RunDetailBundle;
+  isAdmin: boolean;
   onOpenImageArtifact: (artifactId: string) => void;
   onFocusLogArtifact: (artifactId: string) => void;
+  onMeasurementRechecked: () => void;
 }) {
   const { run, report } = bundle;
   const r = report?.report;
+  const latestAuditTier =
+    bundle.audits.length > 0
+      ? bundle.audits[bundle.audits.length - 1].verification_tier
+      : null;
+  const effectiveChecks =
+    bundle.measurement_checks ?? report?.measurement_checks ?? [];
+  const combinedRedactionReasons = Array.from(
+    new Set([
+      ...(report?.redaction_reasons ?? []),
+      ...(bundle.failure_handoff?.redaction_reasons ?? []),
+    ]),
+  );
 
   return (
     <div className="space-y-4 min-w-0">
@@ -1638,6 +1694,18 @@ function RunStructuredReportSection({
               Attempt #{run.attempt}
             </span>
             <RunStatusBadge status={run.status} />
+            {(bundle.verification_gate?.effective_tier ??
+              report?.verification_tier ??
+              run.verification_tier) && (
+              <VerificationTierBadge
+                tier={
+                  (bundle.verification_gate?.effective_tier ??
+                    report?.verification_tier ??
+                    run.verification_tier)!
+                }
+                compact
+              />
+            )}
             <span className="text-slate-200 font-medium">{run.agent_name}</span>
             <span className="text-slate-500 font-mono">@ {run.host}</span>
             {run.model && (
@@ -1661,6 +1729,33 @@ function RunStructuredReportSection({
           conv: {run.conversation_id}
         </div>
       </div>
+
+      {/* Synthetic Failure Handoff Diagnostic Card (APM-19 / APM-22 AC-2) */}
+      {bundle.failure_handoff && (
+        <FailureHandoffCard
+          handoff={bundle.failure_handoff}
+          runAttempt={run.attempt}
+        />
+      )}
+
+      {/* Five-Tier Verification Signal & Redaction Audit Card (APM-20 / APM-22 AC-2) */}
+      <VerificationSignalCard
+        runTier={run.verification_tier}
+        reportTier={report?.verification_tier}
+        auditTier={latestAuditTier}
+        gate={bundle.verification_gate}
+        redactionReasons={combinedRedactionReasons}
+      />
+
+      {/* Quantitative Measurement Reconciliation Table (APM-20 / APM-22 AC-2) */}
+      <MeasurementReconciliationCard
+        specs={task.measurements_spec ?? []}
+        claims={r?.measurements_claims ?? []}
+        checks={effectiveChecks}
+        runId={run.id}
+        isAdmin={isAdmin}
+        onRecheckSuccess={onMeasurementRechecked}
+      />
 
       {/* Report Summary */}
       {r && (
@@ -2139,7 +2234,10 @@ function AuditVerdictCard({ audit }: { audit: AuditVerdictDTO }) {
             三轴证据审计结论 (3-Axis Audit Verdict)
           </h3>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {audit.verification_tier && (
+            <VerificationTierBadge tier={audit.verification_tier} compact />
+          )}
           <span
             className={`font-mono text-[11px] font-semibold px-2.5 py-0.5 rounded-full border ${decisionMeta.badge}`}
           >

@@ -16,7 +16,10 @@
   - **人工配合挂起（`waiting_for_human`）与租约倒计时暂停协议**：遇真机扫码/支付等人工步骤，Worker 调用 `pause_test_execution_for_human` 挂起并冻结租约（`lease_expires_at = null`、保存 `remaining_lease_seconds`），`recover_stale_test_execution` 严格跳过（直接回收返回 `409 EXECUTION_WAITING_FOR_HUMAN`）；主控通过 `waiting_human_executions[]` 第一时间呼叫老板处理，完成后由 `admin`/`orchestrator` 调用 `resume_test_execution_from_human` 恢复执行（`lease_expires_at = now + max(remaining_lease_seconds, 600)s`）并可附带 `manual_checkpoint_results[]`。
   - **4 条核心测试策略**：① 串行阶段（`serial`）失败**立即阻断**（`block_immediately`）并锁死后续节点；② 并行阶段（`parallel`）默认**跑完当前阶段全部无依赖冲突用例后再阻断**（`finish_stage_then_block`，可选 `fail_fast`），一次性暴露同阶段全部问题且支持多 VM / 多 Agent 并发防冲突领单；③ `warning` **永不阻断流水线**，全绿含告警收敛为 `passed_with_warnings`（满足 `release_qualified = true`）并聚合 `warnings_summary` 供发版前高亮复核；④ 多轮重测默认**全量回归**（`full`），支持从失败阶段续跑（`from_failed`，只读继承上游已通过阶段快照）。
   - **双向缺陷关联与多轮版本谱系（Lineage）**：主控巡检 `unlinked_failed_executions` 消费逐条 `failed_checkpoints[]` 调用 `create_task(source_test_execution_id)` 自动建精准修复单（内置 `409 DUPLICATE_TEST_FIX_TASK` 防重）或 `link_test_execution_task` 合并同根因失败，修复重出包后调用 `rerun_test_run`（自动继承或覆写 `variant_key` / `spec_ref` / `scope`）推进 Round N+1，直至 `get_test_run_lineage` 确认 `release_qualified === true`。
-- **内置 MCP Streamable HTTP（`/mcp`，35 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
+- **Andon 止损绳与合成失败交接（APM-19）**：支持全局与项目级紧急停线（拉闸后新 `claim_task` / `claim_next_test_case` 返回 `409 ANDON_ACTIVE`，在跑任务可正常收尾），双工作台顶部实时呈现止损横幅并提供管理员一键拉闸与二次确认解除；任务超时回收、异常中止或缺段报告自动生成持久化 `failure_handoff`（`oom > cap-hit > tool-error > network-drop > no-handoff > unknown` 分类与差异化 `suggested_next_steps[]`）。
+- **脱敏审计、量化基线对账与五级验证门禁（APM-20）**：在 `422 SECRET_LEAK_DETECTED` 硬门禁外提供自动脱敏审计引擎（`redaction_reasons[]`）、任务量化基线声明（`measurements_spec`）与沙盒独立复测对账表（`claimed` vs `measured`、`drift_fraction`），以及五级验证信号（`live-ui-verified` / `unit-test-verified` / `type-check-only` / `verifier-blocked` / `verifier-failed`）反伪装拦截（UI 任务禁止凭 `type-check-only` 放行）。
+- **问题收件箱（Submission）与 Benny 报障分拣闭环（APM-21）**：支持不可变 `source_coordinates`（按 `permalink` 幂等）、四档多维查重（`confident_duplicate` 自动追加来源并递增 `recurrence_count` 阻止重复建单）、`triage_category` / 回执标签、双次独立实证复现门禁（`repro_gate` 7 态状态机 + `repro_attempts[]` 证据附件）及回执失败原子补偿回滚（`compensate_submission`）。
+- **内置 MCP Streamable HTTP（`/mcp`，46 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
 
 ## 环境要求
 
@@ -80,7 +83,7 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 }
 ```
 
-> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **35 个 MCP 工具**（13 个项目管理/研发调度审计与 Run 证据上传工具［含 `upload_run_artifact`］ + 3 个问题收件箱分拣工具 + 19 个 Test Hub 流水线编排、Base+Variant 派生预览、跑测领单、人工挂起/恢复与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、Checkpoints & 422 防漏测门禁、人工挂起倒计时暂停协议、AI 跑测 Worker 打卡规范及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **46 个 MCP 工具**（27 个项目管理/研发调度审计/Andon 止损绳/量化对账与五级验证门禁/问题收件箱分拣复现补偿工具 + 19 个 Test Hub 流水线编排、Base+Variant 派生预览、跑测领单、人工挂起/恢复与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、Checkpoints & 422 防漏测门禁、人工挂起倒计时暂停协议、AI 跑测 Worker 打卡规范及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
 
 ## 内置 Skills 与 30 秒长期循环
 
@@ -148,6 +151,6 @@ server {
 ```text
 packages/
   shared/   # Zod Schema（含 Test Hub Checkpoints/Variants/Human-Wait 契约）、状态机、敏感信息扫描与共享类型
-  server/   # Hono REST API、node:sqlite WAL、Test Hub Derive/抗漏测/调度引擎、MCP Streamable HTTP（35 工具）、静态托管
-  web/      # React 19 + Vite + Tailwind v4 控制台（任务驾驶舱、问题收件箱、Test Hub 派生预览与逐条检查点核验大盘）
+  server/   # Hono REST API、node:sqlite WAL、Andon/对账/报障分拣、Test Hub Derive 引擎、MCP Streamable HTTP（46 工具）、静态托管
+  web/      # React 19 + Vite + Tailwind v4 双独立工作台（Andon 横幅、失败交接/基线对账/五级验证诊断、报障复现与 Test Hub 大盘）
 ```

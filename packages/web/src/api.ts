@@ -1,9 +1,14 @@
 import type {
+  AbortRunInput,
   ActorRole,
   AgentRunDTO,
+  AndonStatusDTO,
   ApiTokenDTO,
   ArtifactContentResponse,
   ChangePasswordInput,
+  ClearAndonInput,
+  CompensateSubmissionInput,
+  CompensateSubmissionResponseDTO,
   ContextBlockDTO,
   CreateProjectInput,
   CreateSubmissionInput,
@@ -14,14 +19,21 @@ import type {
   CreateTestSuiteInput,
   CreateTokenInput,
   CreateUserInput,
+  DedupeCheckInput,
+  DedupeCheckResultDTO,
   DerivedSuitePreviewDTO,
+  FailureHandoffDTO,
   ImportTestSuiteInput,
   ImportTestSuitesInput,
   LinkTestExecutionTaskInput,
+  MeasurementCheckDTO,
   PreviewDerivedSuiteInput,
   ProjectDTO,
   ProjectSnapshot,
+  RaiseAndonInput,
+  RecordMeasurementChecksInput,
   RecoverStaleTestExecutionInput,
+  ReproAttemptInput,
   RerunTestRunInput,
   ResetUserPasswordInput,
   ResumeTestExecutionFromHumanInput,
@@ -42,6 +54,7 @@ import type {
   TestStageDTO,
   TestSuiteDTO,
   UpdateProjectInput,
+  UpdateReproGateInput,
   UpdateSubmissionInput,
   UpdateTaskInput,
   UpdateTestCaseInput,
@@ -50,6 +63,7 @@ import type {
   UpdateUserInput,
   UpsertContextBlockInput,
   UserDTO,
+  VerificationGateResult,
 } from '@agent-pm/shared';
 
 export class ApiError extends Error {
@@ -353,18 +367,78 @@ export const api = {
       ),
   },
 
+  andon: {
+    get: (projectId?: string) =>
+      request<AndonStatusDTO>(
+        projectId
+          ? `/api/projects/${encodeURIComponent(projectId)}/andon`
+          : '/api/andon',
+      ),
+    raise: (input: RaiseAndonInput) =>
+      request<AndonStatusDTO>(
+        input.scope === 'project' && input.project_id
+          ? `/api/projects/${encodeURIComponent(input.project_id)}/andon/raise`
+          : '/api/andon/raise',
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    clear: (input: ClearAndonInput) =>
+      request<AndonStatusDTO>(
+        input.scope === 'project' && input.project_id
+          ? `/api/projects/${encodeURIComponent(input.project_id)}/andon/clear`
+          : '/api/andon/clear',
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+  },
+
   runs: {
     recover: (
       runId: string,
       input: { next_task_status: 'ready' | 'blocked'; reason: string },
     ) =>
-      request<{ run: AgentRunDTO; task: TaskDTO }>(
+      request<{ run: AgentRunDTO; task: TaskDTO; failure_handoff?: FailureHandoffDTO }>(
         `/api/runs/${encodeURIComponent(runId)}/recover`,
         {
           method: 'POST',
           body: input,
         },
       ),
+    abort: (runId: string, input: AbortRunInput) =>
+      request<{ run: AgentRunDTO; task: TaskDTO; failure_handoff?: FailureHandoffDTO }>(
+        `/api/runs/${encodeURIComponent(runId)}/abort`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    measurementChecks: (runId: string) =>
+      request<{
+        run_id: string;
+        task_key: string;
+        measurement_checks: MeasurementCheckDTO[];
+        verification_gate: VerificationGateResult;
+      }>(`/api/runs/${encodeURIComponent(runId)}/measurement-checks`),
+    recordMeasurementChecks: (runId: string, input: RecordMeasurementChecksInput) =>
+      request<{
+        run_id: string;
+        task_key: string;
+        measurement_checks: MeasurementCheckDTO[];
+        verification_gate: VerificationGateResult;
+      }>(`/api/runs/${encodeURIComponent(runId)}/measurement-checks`, {
+        method: 'POST',
+        body: input,
+      }),
+    auditGate: (runId: string) =>
+      request<{
+        run_id: string;
+        task_key: string;
+        verification_gate: VerificationGateResult;
+      }>(`/api/runs/${encodeURIComponent(runId)}/audit-gate`),
   },
 
   artifacts: {
@@ -447,6 +521,38 @@ export const api = {
         method: 'POST',
         body: input,
       }),
+    dedupeCheck: (id: string, input: Partial<DedupeCheckInput> = {}) =>
+      request<DedupeCheckResultDTO>(
+        `/api/submissions/${encodeURIComponent(id)}/dedupe-check`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    recordReproAttempt: (id: string, input: ReproAttemptInput) =>
+      request<SubmissionDTO>(
+        `/api/submissions/${encodeURIComponent(id)}/repro-attempts`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    updateReproGate: (id: string, input: UpdateReproGateInput) =>
+      request<SubmissionDTO>(
+        `/api/submissions/${encodeURIComponent(id)}/repro-gate`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+    compensate: (id: string, input: CompensateSubmissionInput) =>
+      request<CompensateSubmissionResponseDTO>(
+        `/api/submissions/${encodeURIComponent(id)}/compensate`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
     uploadAttachment: (id: string, file: File) => {
       const fd = new FormData();
       fd.append('file', file);

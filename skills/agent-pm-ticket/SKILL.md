@@ -7,7 +7,7 @@ description: >-
   pipelines & multi-round reruns, linking failed test executions to fix tickets,
   and relaying real-device verification feedback. Does NOT execute repo code,
   claim agent coding runs, or audit worker reports.
-version: 1.2.0
+version: 1.3.0
 platforms: [macos, windows, linux]
 metadata:
   hermes:
@@ -21,8 +21,9 @@ prerequisites:
 
 面向 **Hermes（飞书/聊天机器人）、Antigravity、Claude Code、Codex、打包/发版机器人与 AI 分拣 Agent** 的轻量单据与测试管理入口技能。自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持：
 - 结构化提单（含 `--source-submission-id` 问题溯源与 `--source-test-*` 失败用例双向关联及 `409` 防重）；
-- 项目态势查询（含待审问题数 `pending_submissions_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联失败项 `unlinked_failed_executions` 与等待人工配合 `waiting_human_executions`）；
-- 问题收件箱查询、附件读取与 7 态审核结论回写；
+- 项目态势查询（含 Andon 止损绳状态 `andon`、待审问题数 `pending_submissions_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联失败项 `unlinked_failed_executions` 与等待人工配合 `waiting_human_executions`）；
+- **Andon 止损绳控制（`andon status|raise|clear`）与量化基线对账/五级验证门禁（`measurements get|check|record|audit-gate`）**；
+- **问题收件箱 Benny 报障分拣闭环**：查询、附件读取、7 态审核回写、四档多维查重（`dedupe-check`）、双次实证复现记录与门禁更新（`repro attempt|gate`）及原子补偿回滚（`compensate`）；
 - **Test Hub 流水线套件查询/导入/导出、Base+Variant 派生预览（`test-suite-preview`）、按 `--variant`/`--scope`/`--spec-ref` 发起与重测、实时状态与检查点统计导出、人工配合挂起与恢复（`test-execution-pause` / `test-execution-resume`）、同根因失败手动绑单、多轮重测（`full` / `from_failed`）与版本测试谱系（`lineage`）查询**；
 - 转达人类真机验收反馈（`verified` / `reopen` / `file_bug`）。
 
@@ -33,9 +34,10 @@ prerequisites:
 - **允许做的事**：
   1. 在指定项目中创建结构化 Ticket（需求 / 优化 / Bug / 杂项），支持通过 `--source-submission-id` / `--reporter-name` 透传原始提交人，或通过 `--source-test-execution-id`（或 `--source-test-run-id` + `--source-test-case-key`）绑定失败测试用例；
   2. 查询项目整体队列、运行中 Agent、Test Hub 活跃/阻断/未关联失败态势，以及单条 Ticket 详情（含 `linked_test_executions`、实现差异与待真机清单）；
-  3. 按 Token 的 `project_ids` 权限查询问题收件箱（`submissions` / `submission-get` / `submission-attachment`）并回写审核结论（`submission-review`）；
-  4. 按 Token 的 `project_ids` 权限管理与查询 Test Hub（`test-suites` / `test-suite-get` / `test-suite-preview`［别名 `preview-derived`］ / `test-suite-import` / `test-suite-export` / `test-runs` / `test-run-create` / `test-run-status` / `test-run-rerun` / `test-run-lineage` / `test-link-task` / `test-execution-pause` / `test-execution-resume`）；
-  5. 仅在人类明确表态后，转达真机验收反馈（`verified` / `reopen` / `file_bug`）。
+  3. 按 Token 的 `project_ids` 权限查询问题收件箱（`submissions` / `submission-get` / `submission-attachment`）、执行四档多维查重（`dedupe-check`）、记录双次独立复现与更新复现门禁（`repro attempt|gate`）、回写审核结论（`submission-review`）及触发原子补偿回滚（`compensate`）；
+  4. 查询或触发 Andon 止损绳（`andon status|raise|clear`）以及查询/执行量化基线复测对账与五级验证门禁（`measurements get|check|record|audit-gate`）；
+  5. 按 Token 的 `project_ids` 权限管理与查询 Test Hub（`test-suites` / `test-suite-get` / `test-suite-preview`［别名 `preview-derived`］ / `test-suite-import` / `test-suite-export` / `test-runs` / `test-run-create` / `test-run-status` / `test-run-rerun` / `test-run-lineage` / `test-link-task` / `test-execution-pause` / `test-execution-resume`）；
+  6. 仅在人类明确表态后，转达真机验收反馈（`verified` / `reopen` / `file_bug`）。
 - **严格禁止的事**：
   - 严禁调用 `claim_task`、`heartbeat_run`、`submit_run_report`、`submit_audit_verdict`、`recover_stale_run`；
   - 严禁修改业务代码、删除项目/任务或自行伪造验收/跑测结论。
@@ -143,7 +145,9 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" get --key <TASK_KEY>
 
 ---
 
-## 5. 问题收件箱查询与 AI 分拣审核流程（CLI 封装）
+## 5. 问题收件箱查询与 Benny 报障分拣闭环（CLI 封装）
+
+> 所有新增子命令均遵循 `cli-for-agents` 规范：支持分层 `--help`（如 `node ticket-cli.mjs dedupe-check --help` 查看完整选项与真实例子）、纯非交互参数、`--json` 机器可读输出、`--dry-run` 演练与清晰退出码（`2` 参数错误 / `3` 网络异常 / `1` 业务拒绝）。
 
 ```bash
 # 1. 查询待审核队列（默认 status=pending_review；--status all 查全部；--all-projects 按 Token 作用域跨项目查）
@@ -153,9 +157,66 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" submissions --project <PROJECT_ID> --s
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" submission-get --id <SUBMISSION_ID>
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" submission-attachment --id <ATTACHMENT_ID> --out /tmp/attachment.log
 
-# 3. 占锁防并发 -> create --source-submission-id 建单 -> 回写结论（approved / rejected[--note 必填] / duplicate / already_resolved）
+# 3. 四档多维查重（confident_duplicate 自动递增复发并阻断建重复单；possibly_related / weak_resemblance / no_match）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" dedupe-check \
+  --id <SUBMISSION_ID> \
+  --error-signature "ERR_SURFACE_LOST" \
+  --module-area "player/renderer" \
+  --keyword "black-screen" \
+  --json
+
+# 4. 双次独立实证复现（repro attempt）与复现门禁状态切换（repro gate）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" repro attempt \
+  --id <SUBMISSION_ID> \
+  --env "macOS 15 / Chrome 131" \
+  --step "打开 /tasks/APM-1" --step "点击附件预览" \
+  --expected "灯箱正常展示截图" --observed "白屏报错" \
+  --divergence "点击后渲染器抛出空指针" \
+  --cross-check "控制台捕获 TypeError，接口返回 200" \
+  --evidence "repro-1.png" \
+  --reproduced true --session-id "repro-sess-1" --json
+
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" repro gate \
+  --id <SUBMISSION_ID> \
+  --state verify_existing_fix \
+  --candidate-fix-ref "commit:abc1234" \
+  --note "核验候选修复是否根除故障" --json
+
+# 5. 占锁防并发 -> create --source-submission-id 建单 -> 回写结论（approved / rejected[--note 必填] / duplicate / already_resolved）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" submission-review --id <SUBMISSION_ID> --status in_review --reviewer-name "triage-agent"
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" submission-review --id <SUBMISSION_ID> --status approved --linked-task <TASK_KEY> --note "已拆解入库"
+
+# 6. 下游群/客服通道回执失败时，触发原子补偿回滚（取消关联孤儿单并回退状态；支持 --dry-run 预演）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" compensate \
+  --id <SUBMISSION_ID> \
+  --reason "飞书群回执 502 超时，回滚刚创建的孤儿 Ticket" \
+  --channel-error "HTTP 502 Bad Gateway" \
+  --rollback-status pending_review --json
+```
+
+---
+
+## 5.5 Andon 止损绳与量化基线对账（CLI 封装）
+
+```bash
+# 查询全局 / 项目级 Andon 止损绳状态
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" andon status --project <PROJECT_ID> --json
+
+# 拉响止损绳（必填 --reason；支持 --dry-run；新领单立即返回 409 ANDON_ACTIVE，在跑任务可收尾）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" andon raise \
+  --scope project --project <PROJECT_ID> \
+  --reason "Staging 数据库迁移异常，暂停新派单排查" --json
+
+# 解除止损绳（仅 admin/orchestrator 可调用，幂等安全）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" andon clear \
+  --scope project --project <PROJECT_ID> \
+  --note "迁移回滚并验证恢复" --yes --json
+
+# 量化基线对账与五级验证门禁（get / check 沙盒复测 / record 写入外部对账 / audit-gate 查看门禁）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" measurements get --run-id <RUN_ID> --json
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" measurements check --run-id <RUN_ID> --cwd <REPO_DIR> --json
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" measurements record --run-id <RUN_ID> --file ./checks.json --json
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" measurements audit-gate --run-id <RUN_ID> --json
 ```
 
 ---
@@ -275,5 +336,5 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" feedback --key SV-12 --action file_bug
 - `400`：参数或跨项目校验失败（如 `INVALID_FAILURE_POLICY`、`INVALID_DEPENDENCY`、`DUPLICATE_KEY`、`PARENT_RUN_REQUIRED`、`SUBMISSION_PROJECT_MISMATCH`、`TEST_EXECUTION_PROJECT_MISMATCH`、`TASK_PROJECT_MISMATCH`、`SOURCE_TEST_MISMATCH`）。
 - `403`：角色或项目作用域不足（`FORBIDDEN` 如 `worker` 调用 `test-suite-preview`/`test-execution-resume`，或 `PROJECT_SCOPE_DENIED`）。
 - `404`：目标实体不存在（含 `VARIANT_NOT_FOUND` 等）。
-- `409`：状态或防重冲突（如 `DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
-- `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）、套件模板/派生错误（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID` / `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `UNRESOLVED_TEMPLATE_PARAM` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`）或检查点防漏测门禁（`CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`），按返回 `details` 修正后再重试。
+- `409`：状态或防重冲突（如 **`ANDON_ACTIVE`** 止损绳已拉响暂停新领单、**`CONFIDENT_DUPLICATE_BLOCKED`** 高置信重复阻断新建单、**`REPRO_GATE_NOT_SATISFIED`** 未达成双次独立复现门禁、`DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
+- `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）、五级验证/基线对账放行拦截（`VERIFICATION_GATE_BLOCKED`）、不可变来源坐标篡改或非独立复现（`IMMUTABLE_SOURCE_COORDINATES` / `REPRO_ATTEMPT_NOT_INDEPENDENT`）、套件模板/派生错误（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID` / `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `UNRESOLVED_TEMPLATE_PARAM` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`）或检查点防漏测门禁（`CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`），按返回 `details` 修正后再重试。

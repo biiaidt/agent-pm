@@ -35,9 +35,16 @@ import {
   formatRelativeTime,
   SUBMISSION_STATUS_META,
 } from '../utils';
-import { SubmissionCategoryBadge, SubmissionStatusBadge } from './Badges';
+import {
+  DedupeClassificationBadge,
+  ReproGateBadge,
+  SubmissionCategoryBadge,
+  SubmissionStatusBadge,
+  TriageCategoryBadge,
+} from './Badges';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { ImageLightbox } from './ImageLightbox';
+import { SubmissionTriagePanels } from './SubmissionTriagePanels';
 
 interface SubmissionsViewProps {
   project: ProjectDTO;
@@ -471,6 +478,23 @@ export function SubmissionsView({
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <SubmissionStatusBadge status={sub.status} />
                       <SubmissionCategoryBadge category={sub.category} />
+                      {sub.triage_category && (
+                        <TriageCategoryBadge category={sub.triage_category} />
+                      )}
+                      {sub.dedupe_classification && (
+                        <DedupeClassificationBadge
+                          classification={sub.dedupe_classification}
+                          compact
+                        />
+                      )}
+                      {(sub.require_repro_gate || sub.repro_gate !== 'pending') && (
+                        <ReproGateBadge state={sub.repro_gate} compact />
+                      )}
+                      {sub.recurrence_count > 1 && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-orange-500/18 border border-orange-400/50 text-[10px] font-mono font-semibold text-orange-200">
+                          复发 ×{sub.recurrence_count}
+                        </span>
+                      )}
                       {sub.attachments.length > 0 && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-[10px] text-slate-300 font-mono">
                           <Paperclip className="w-2.5 h-2.5 text-sky-400" />
@@ -565,9 +589,31 @@ export function SubmissionsView({
                     <div className="flex flex-wrap items-center gap-2">
                       <SubmissionStatusBadge status={sub.status} />
                       <SubmissionCategoryBadge category={sub.category} />
+                      {sub.triage_category && (
+                        <TriageCategoryBadge category={sub.triage_category} />
+                      )}
                       <span className="text-xs font-semibold text-slate-100 truncate">
                         {sub.title}
                       </span>
+                      {sub.dedupe_classification && (
+                        <DedupeClassificationBadge
+                          classification={sub.dedupe_classification}
+                          compact
+                        />
+                      )}
+                      {(sub.require_repro_gate || sub.repro_gate !== 'pending') && (
+                        <ReproGateBadge state={sub.repro_gate} compact />
+                      )}
+                      {sub.recurrence_count > 1 && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded-full bg-orange-500/18 border border-orange-400/50 text-[10px] font-mono font-semibold text-orange-200">
+                          复发 ×{sub.recurrence_count}
+                        </span>
+                      )}
+                      {sub.source_coordinates && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-cyan-500/12 border border-cyan-500/35 text-[10px] font-mono text-cyan-300">
+                          {sub.source_coordinates.platform}
+                        </span>
+                      )}
                       {sub.attachments.length > 0 && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-[10px] text-slate-300 font-mono">
                           <Paperclip className="w-2.5 h-2.5 text-sky-400" />
@@ -752,6 +798,22 @@ export function SubmissionsView({
                   emptyText="暂无详细描述"
                 />
               </section>
+
+              {/* Benny Triage: Immutable Coordinates, 4-Tier Dedupe, Double-Repro Gate & Compensation */}
+              <SubmissionTriagePanels
+                submission={selectedSubmission}
+                isAdmin={isAdmin}
+                onSelectTask={(key) => {
+                  setSelectedId(null);
+                  onSelectTask(key);
+                }}
+                onPreviewAttachment={(att) => setPreviewImage(att)}
+                onMutated={async (msg) => {
+                  setBanner(msg);
+                  await loadSubmissions();
+                  onSubmissionsChanged();
+                }}
+              />
 
               {/* Attachments */}
               <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 space-y-3 min-w-0">

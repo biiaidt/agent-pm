@@ -1,15 +1,15 @@
 # `agent-pm` MCP 工具、REST API 与 Test Hub 协同协议参考
 
-> 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts`、`packages/server/src/service.ts`、`packages/server/src/test-hub.ts`、`packages/server/src/test-hub-engine.ts`、`packages/shared/src/schemas.ts`、`packages/shared/src/artifacts.ts`、`packages/shared/src/test-hub.ts` 与 `packages/shared/src/state-machine.ts`。
+> 对齐服务端源码：`packages/server/src/mcp.ts`、`packages/server/src/app.ts`、`packages/server/src/service.ts`、`packages/server/src/andon.ts`、`packages/server/src/measurements.ts`、`packages/server/src/submission-triage.ts`、`packages/server/src/test-hub.ts`、`packages/server/src/test-hub-engine.ts`、`packages/shared/src/schemas.ts`、`packages/shared/src/andon.ts`、`packages/shared/src/failure-handoff.ts`、`packages/shared/src/measurements.ts`、`packages/shared/src/redaction.ts`、`packages/shared/src/verification.ts`、`packages/shared/src/submission-triage.ts`、`packages/shared/src/artifacts.ts`、`packages/shared/src/test-hub.ts` 与 `packages/shared/src/state-machine.ts`。
 
 ---
 
-## 1. 35 个 MCP 工具全量速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
+## 1. 46 个 MCP 工具全量速查（端点：`/mcp`，Stateless POST-only Streamable HTTP）
 
 > 服务端 `/mcp` 为**无状态仅 POST 端点**（`GET` / `DELETE` 返回 `405 Method Not Allowed` 与 `Allow: POST`），请求头需携带 `Accept: application/json, text/event-stream`、`Content-Type: application/json` 与 `Authorization: Bearer <TOKEN>`（仅接受 API Bearer Token；Web Session Cookie 访问 `/mcp` 返回 `401`）。
-> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 **35 个工具 Schema**，由各自的 Bearer Token 在服务端强制执行角色 RBAC（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）校验；调用 `call_mcp_tool` 时务必选对 `ServerName`。
+> `agent-pm-orchestrator` 与 `agent-pm-worker` 暴露同一套 **46 个工具 Schema**（27 个研发控制面/止损绳/对账门禁/报障分拣工具 + 19 个 Test Hub 工具），由各自的 Bearer Token 在服务端强制执行角色 RBAC（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`）校验；调用 `call_mcp_tool` 时务必选对 `ServerName`。
 
-### 1.1 项目管理、研发调度审计与问题收件箱工具（#1 ~ #16）
+### 1.1 项目管理、止损绳、基线对账、失败交接与报障分拣工具（#1 ~ #27）
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -27,10 +27,21 @@
 | 12 | `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 8 节完整结构 | 返回 `{ task, run, verdict }`；提交三轴审计结论，`pass` 自动置 `done` + `human_verification="pending"` |
 | 13 | `recover_stale_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 返回 `{ task, run }`；回收僵死/异常研发 Run 并释放任务锁 |
 | 14 | `list_submissions` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `status?`（默认 `pending_review`，传 `all` 查全部）, `submitted_by?`, `search?`, `sort?` (`asc\|desc`), `limit?` (`1..200`), `offset?` | 返回 `{ submissions, total, limit, offset }`，按 Token `project_ids` 严格过滤/校验 |
-| 15 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id` | 返回单条 `SubmissionDTO`（含完整描述、附件元信息与 `download_url`） |
-| 16 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?` | 返回更新后的 `SubmissionDTO`（遵循 7 态审核状态机与敏感扫描 `422`） |
+| 15 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id` | 返回单条 `SubmissionDTO`（含不可变 `source_coordinates`、四档查重结果、`repro_gate`/`repro_attempts[]`、`compensation_history[]`、脱敏原因与附件元信息） |
+| 16 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?`, `triage_category?`, `triage_receipt_tag?`, `dedupe_classification?`, `require_repro_gate?`, `repro_gate?`, `candidate_fix_ref?`, `external_owner?`, `verify_fix_result?`, `repro_attempt?` | 返回更新后的 `SubmissionDTO`（遵循 7 态审核状态机、高置信重复拦截、双次复现门禁与敏感扫描 `422`） |
+| 17 | `record_measurement_checks` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `run_id`, `checks?` (`MeasurementCheckDTO[]`), `execute?` (`boolean`), `cwd?` | 写入外部对账结果或触发服务端沙盒复测 `task.measurements_spec`（`execute=true`）对比 `measurements_claims[]`，返回 `{ run_id, task_key, measurement_checks, verification_gate }` |
+| 18 | `get_run_audit_gate` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `run_id` | 返回 `{ run_id, task_key, verification_gate }`：预检五级 `verification_tier`、反伪装检测（如 UI 任务禁用 `type-check-only`）与量化基线漂移阻断项 |
+| 19 | `abort_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `reason`, `next_task_status?` (`ready\|blocked`), `error_detail?`, `duration_ms?`, `max_duration_ms?`, `exit_code?` | 中止异常运行、原子生成持久化合成失败交接 `failure_handoff`（按 `oom > cap-hit > tool-error > network-drop > no-handoff > unknown` 分类并给出 `suggested_next_steps[]`）并释放任务锁 |
+| 20 | `raise_andon` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / `worker` | `scope?` (`global\|project`), `project_id?`, `reason`（非空，超 500 字自动截断）, `source_run_id?` | 拉响全局或项目级 Andon 止损绳，立即阻断新 `claim_task` / `claim_next_test_case`（返回 `409 ANDON_ACTIVE`），允许在跑任务收尾 |
+| 21 | `clear_andon` | `agent-pm-orchestrator` | **`admin` / `orchestrator`**（`worker` `403`） | `scope?` (`global\|project`), `project_id?`, `note?` | 幂等解除激活的全局或项目级 Andon 止损绳，恢复新任务与跑测领单 |
+| 22 | `get_andon_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / `worker` | `project_id?` | 返回 `AndonStatusDTO`（含全局 `global`、可选项目 `project` 节点及当前生效的 `active`/`scope`/`reason`/`raised_by`/`raised_at`） |
+| 23 | `create_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `member`（`worker` `403`） | `project_id`, `title`, `category?`, `description?`, `source_coordinates?`, `triage_category?`, `error_signature?`, `module_area?`, `trigger_path?`, `symptom_keywords?`, `require_repro_gate?`, `candidate_fix_ref?`, `external_owner?` | 创建问题收件箱记录；提供 `source_coordinates.permalink` 时自动执行幂等重放（返回 `idempotent_replayed: true`），来源坐标写入后不可篡改 |
+| 24 | `dedupe_check_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `error_signature?`, `module_area?`, `trigger_path?`, `symptom_keywords?`, `time_window_hours?`, `include_closed?`, `max_candidates?`, `auto_apply_duplicate?` | 执行多维查重并返回 `confident_duplicate \| possibly_related \| weak_resemblance \| no_match`；命中 `confident_duplicate` 自动追加来源链接、递增目标 `recurrence_count++` 并阻止重复建单 |
+| 25 | `record_submission_repro_attempt` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `environment`, `steps[]`, `expected`, `observed`, `divergence_point`, `state_cross_check`, `evidence_refs[]`, `reproduced`, `run_label?`, `independent_session_id?`, `recorded_by?` | 记录一次独立复现实验（校验独立会话与独立证据集）；达成 `>= 2` 次独立确认复现时自动推进 `repro_gate` 至 `repro_confirmed` |
+| 26 | `update_submission_repro_gate` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `require_repro_gate?`, `repro_gate?`, `candidate_fix_ref?`, `external_owner?`, `verify_fix_result?`, `note?` | 更新复现门禁状态机（7 态）与外部归属/既有修复验证信息；切换为 `repro_confirmed` 时强制校验已满足双次独立复现 |
+| 27 | `compensate_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `reason`, `channel_error?`, `task_keys?`, `rollback_status?` (`pending_review\|in_review`) | 下游群/通道回执失败时原子取消已创建的关联修复 Ticket、清空关联并回退收件箱状态，写入 `compensation_history[]` |
 
-### 1.2 Test Hub 流水线编排、Base+Variant 派生、人工挂起/恢复与多轮修复谱系工具（#17 ~ #35）
+### 1.2 Test Hub 流水线编排、Base+Variant 派生、人工挂起/恢复与多轮修复谱系工具（#28 ~ #46）
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -104,7 +115,9 @@
 | 查询 / 创建任务 | `GET /api/projects/:id/tasks?status=...&human_verification=...&type=...&reporter=...&search=...`、`POST /api/projects/:id/tasks` | 读全角色；创建限 `admin`/`orchestrator`（支持 `source_submission_id`、`reporter_name` 与 `source_test_*`，返回 `201`） |
 | 任务详情 / 更新 / 删除 | `GET /api/tasks/:key`、`PATCH /api/tasks/:key`、`DELETE /api/tasks/:key` | 详情含 `linked_test_executions`、完整 `artifacts` 及 `resolved_evidence_refs`；更新限 `admin`/`orchestrator`；删除仅限 `admin` |
 | 原子领单 / 真机反馈 | `POST /api/tasks/:key/claim`、`POST /api/tasks/:key/feedback` | 领单限 `admin`/`orchestrator`/`worker`（`201`）；真机反馈仅限 `admin`（`action`: `verified` / `reopen` / `file_bug`） |
-| 研发 Run 心跳 / 回收 / 报告 / 审计 | `POST /api/runs/:runId/heartbeat`、`POST /api/runs/:runId/recover`、`POST /api/runs/:runId/report`、`POST /api/runs/:runId/audit` | 心跳/报告限 `admin`/`orchestrator`/`worker`；回收/审计限 `admin`/`orchestrator`（严格 Schema + 敏感扫描 `422`） |
+| Andon 止损绳查询 / 拉闸 / 解除 | `GET /api/andon?project_id=...`、`POST /api/andon/raise`、`POST /api/andon/clear`、`GET /api/projects/:id/andon`、`POST /api/projects/:id/andon/raise`、`POST /api/projects/:id/andon/clear` | 读/拉闸限 `admin`/`orchestrator`/`worker`（Web 读含 `member`）；**解除仅限 `admin`/`orchestrator`**（`worker` 返回 `403`） |
+| 研发 Run 心跳 / 回收 / 中止 / 报告 / 审计 / 导出 | `POST /api/runs/:runId/heartbeat`、`POST /api/runs/:runId/recover`、`POST /api/runs/:runId/abort`、`POST /api/runs/:runId/report`、`POST /api/runs/:runId/audit`、`GET /api/runs/:runId/export` | 心跳/报告限 `admin`/`orchestrator`/`worker`；回收/中止/审计限 `admin`/`orchestrator`；`recover`/`abort`/缺段报告自动合成持久化 `failure_handoff`；`export` 自动脱敏并附 `redaction_reasons[]` |
+| 量化基线对账与五级验证审计门禁 | `GET /api/runs/:runId/measurement-checks`、`POST /api/runs/:runId/measurement-checks`、`GET /api/runs/:runId/audit-gate` | 读全角色；写/触发沙盒复测（`execute: true`）限 `admin`/`orchestrator`（`worker` 返回 `403`） |
 | 上传 / 下载研发 Run 证据附件 | `POST /api/runs/:runId/artifacts`、`GET /api/artifacts/:id` | 上传限 `admin`/`orchestrator`/`worker`（上限 **25MB** `413`，支持 `multipart/form-data` 或 JSON `content_text`/`content_base64`，文本/JSON/SVG 自动敏感扫描 `422`）；读取兼容 Cookie（`admin`/`member`）与 Bearer Token（按 `project_ids` 隔离，越权 `403`）；安全图片（`png/jpeg/webp/gif`）默认 `inline` + `X-Content-Type-Options: nosniff`，`?download=1` 触发 `attachment`，`svg` 强制 `attachment` 防 XSS，附带 `X-Content-SHA256` |
 | 大日志/文本分页读取 | `GET /api/artifacts/:id/content?page=1&page_size=200&tail=true&q=...` | 兼容 Cookie（`admin`/`member`）与 Bearer Token（`admin`/`orchestrator`/`worker`），越权 `403`；支持 `page`（1-based）、`page_size`（默认 200，上限 1000 自动裁剪）、`tail=true`（直达尾页）、`q`（关键词过滤并保留原始行号 `line_number`）；流式按行读取防爆内存，非文本/二进制附件返回 `415 UNSUPPORTED_ARTIFACT_CONTENT_TYPE` |
 
@@ -114,7 +127,8 @@
 | :--- | :--- | :--- | :--- |
 | 项目 / 跨项目收件箱列表 | `GET /api/projects/:id/submissions`、`GET /api/submissions` | `admin` / `orchestrator` / `member`（`worker` `403`） | Query：`project_id?`、`status`（默认 `pending_review`，支持逗号分隔或 `all`/`*`）、`submitted_by`、`mine=true\|1`、`search`、`sort=asc\|desc`、`limit`（`1..200`）、`offset`。返回 `{ submissions, total, limit, offset }`。 |
 | 提交 / 编辑 / 撤回问题 | `POST /api/projects/:id/submissions`、`POST /api/submissions`、`PATCH /api/submissions/:id`、`POST /api/submissions/:id/withdraw` | 新建限 `admin`/`orchestrator`/`member`；编辑/撤回仅限原提交人且 `pending_review` | 新建返回 `201 SubmissionDTO`；非 `pending_review` 编辑/撤回返 `409`。 |
-| 单条详情 / 审核回写 | `GET /api/submissions/:id`、`POST /api/submissions/:id/review` | 详情限 `admin`/`orchestrator`/`member`；审核仅限 `admin`/`orchestrator` | `rejected` 时 `review_note` 必填非空（`400`）；重复置 `in_review` 返 `409 SUBMISSION_ALREADY_IN_REVIEW`。 |
+| 单条详情 / 审核回写 / 脱敏导出 | `GET /api/submissions/:id`、`POST /api/submissions/:id/review`、`GET /api/submissions/export`、`GET /api/projects/:id/submissions/export` | 详情/导出限 `admin`/`orchestrator`/`member`；审核仅限 `admin`/`orchestrator`（`rejected` 时 `review_note` 必填非空 `400`；重复置 `in_review` 返 `409 SUBMISSION_ALREADY_IN_REVIEW`） |
+| 多维查重 / 双次复现 / 门禁更新 / 原子补偿回滚 | `POST /api/submissions/:id/dedupe-check`、`POST /api/submissions/:id/repro-attempts`、`POST /api/submissions/:id/repro-gate`、`POST /api/submissions/:id/compensate` | 仅限 `admin`/`orchestrator`（`worker`/`member` `403`）；执行四档查重防重、双次独立复现证据校验与回执失败原子回滚取消孤儿单 |
 | 上传 / 删除 / 下载问题附件 | `POST /api/submissions/:id/attachments`、`DELETE /api/submissions/:id/attachments/:attachmentId`、`GET /api/submission-attachments/:id` | 上传/删除限原提交人或 `admin`（`pending_review`）；下载限 `admin`/`orchestrator`/`member` | 单文件上限 **10MB**（`413`）；仅限图片与文本日志（`415`）；文本敏感扫描（`422`）。 |
 
 ### 2.3 Test Hub 流水线模板、Base+Variant 派生、跑测调度、人工挂起与版本谱系接口（36 个端点）
@@ -1107,8 +1121,17 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **Task `status`**：`draft | ready | in_progress | in_audit | done | blocked | canceled`
 - **Task `human_verification`**：`none | pending | verified | issue_reported`
 - **Run `status`**：`claimed | coding | building | testing | submitted | audit_passed | audit_retry | rejected_fabrication | stale | aborted`
+- **Andon `scope`**：`global | project`
+- **Failure Handoff `failure_mode`（优先级顺序）**：`oom > cap-hit > tool-error > network-drop > no-handoff > unknown`
+- **Failure Handoff `trigger`**：`recover_stale_run | run_aborted | incomplete_report | stale_detected`
+- **五级验证信号 `VerificationTier`**：`live-ui-verified | unit-test-verified | type-check-only | verifier-blocked | verifier-failed`
+- **脱敏审计原因 `RedactionReason`**：`sensitive_kv_redacted | host_path_redacted | bare_sha_redacted | log_flood_detected | body_too_long`
+- **量化基线对账结论 `MeasurementCheckOutcome`**：`match | claim-missing | value-mismatch | command-failed | parse-failed`
 - **Submission `category`**：`bug | feature | improvement | question`
 - **Submission `status`（7 态）**：`pending_review | in_review | approved | rejected | already_resolved | duplicate | withdrawn`
+- **Submission `triage_category`（5 类）**：`bug | performance | feature | question | reroute`
+- **Submission `dedupe_classification`（4 档）**：`confident_duplicate | possibly_related | weak_resemblance | no_match`
+- **Submission `repro_gate`（7 态）**：`pending | reproducing | repro_confirmed | could_not_reproduce | blocked | verify_existing_fix | owned_externally`
 - **Test Hub `TestStageMode`**：`serial | parallel`
 - **Test Hub `TestFailurePolicy`**：`block_immediately`（仅 `serial`）| `finish_stage_then_block`（`parallel` 默认）| `fail_fast`（`parallel` 可选）
 - **Test Hub `TestRerunMode`**：`full`（默认）| `from_failed`（仅限 `blocked` 父轮次）
@@ -1141,12 +1164,14 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **`404`**：`PROJECT_NOT_FOUND` / `TASK_NOT_FOUND` / `SUBMISSION_NOT_FOUND` / `ATTACHMENT_NOT_FOUND` / `TEST_SUITE_NOT_FOUND` / `TEST_STAGE_NOT_FOUND` / `TEST_CASE_NOT_FOUND` / `TEST_RUN_NOT_FOUND` / `TEST_EXECUTION_NOT_FOUND` / `TEST_ARTIFACT_NOT_FOUND` / `VARIANT_NOT_FOUND` / `ARTIFACT_FILE_MISSING`
 - **`405`**：`/mcp` 收到非 `POST` 请求（返回 `Allow: POST`）
 - **`409`**（状态机或并发/防重冲突）：
-  - 研发任务与收件箱：并发领单冲突、槽位已满、`SUBMISSION_ALREADY_IN_REVIEW`、`SUBMISSION_WITHDRAWN`、`SUBMISSION_NOT_EDITABLE`、`SUBMISSION_NOT_WITHDRAWABLE`、`INVALID_SUBMISSION_TRANSITION`
+  - 研发任务、止损绳与收件箱：并发领单冲突、槽位已满、**`ANDON_ACTIVE`**（全局或项目级止损绳已拉响，阻断新领单）、**`CONFIDENT_DUPLICATE_BLOCKED`**（命中高置信重复阻断新建重复单）、**`REPRO_GATE_NOT_SATISFIED`**（强制复现门禁下未达 2 次独立复现）、`SUBMISSION_ALREADY_IN_REVIEW`、`SUBMISSION_WITHDRAWN`、`SUBMISSION_NOT_EDITABLE`、`SUBMISSION_NOT_WITHDRAWABLE`、`INVALID_SUBMISSION_TRANSITION`
   - Test Hub：`TEST_SUITE_EXISTS`、`TEST_STAGE_EXISTS`、`TEST_CASE_EXISTS`、`TEST_SUITE_DISABLED`、`PARENT_SUITE_MISMATCH`、`PARENT_NOT_BLOCKED`（对非 `blocked` 父轮次请求 `from_failed`）、`CLAIM_CONFLICT`、`EXECUTION_NOT_RUNNING`、**`EXECUTION_WAITING_FOR_HUMAN`**（定向回收处于 `waiting_for_human` 的执行项被拒）、**`EXECUTION_NOT_WAITING_FOR_HUMAN`**（对非 `waiting_for_human` 执行项调用 `resume`）、`LEASE_NOT_EXPIRED`（未过期且 `force=false`）、`EXECUTION_NOT_ATTACHABLE`（对 `pending`/`skipped`/`inherited` 传证据）、`EXECUTION_NOT_FAILED`（对非 `failed` 执行项建修复单或绑单）、`TASK_CANCELED`（试图绑定已取消 Ticket）、**`DUPLICATE_TEST_FIX_TASK`**（失败执行项已关联活跃修复单，防重拦截）
 - **`413`**：`ATTACHMENT_TOO_LARGE`（问题收件箱附件 > 10MB）| `ARTIFACT_TOO_LARGE`（研发 Run 或 Test Hub 跑测证据附件 > 25MB）
 - **`415`**：`UNSUPPORTED_MEDIA_TYPE` / `UNSUPPORTED_ATTACHMENT_TYPE` / `UNSUPPORTED_ARTIFACT_TYPE` / `UNSUPPORTED_ARTIFACT_CONTENT_TYPE`（非 `multipart/form-data` / `application/json`，扩展名/MIME 不在图片/视频/文本白名单内，或对二进制/图片附件请求 `/api/artifacts/:id/content` 或 `/api/test-artifacts/:id/content`）
 - **`422`**（敏感扫描、派生引擎与检查点防漏测硬门禁）：
   - `SECRET_LEAK_DETECTED`（命中敏感信息扫描：API Key、`apm_*` 真实令牌、私钥、含密码连接串等）
+  - `VERIFICATION_GATE_BLOCKED`（五级验证门禁或量化基线对账未通过：如 UI 任务提交 `type-check-only`、`verifier-blocked`/`verifier-failed` 或基线指标漂移超容差）
+  - `IMMUTABLE_SOURCE_COORDINATES` / `REPRO_ATTEMPT_NOT_INDEPENDENT`（尝试篡改不可变来源坐标，或复现实验复用相同会话/证据集）
   - `TEST_SUITE_EMPTY`（创建 Test Run 时当前变体/范围下无任何适用用例）
   - `TEST_TEMPLATE_INVALID`（冻结快照时依赖图校验不合法）
   - `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `DUPLICATE_VARIANT_KEY` / `INVALID_VARIANT_OVERRIDE`

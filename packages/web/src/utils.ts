@@ -1,7 +1,14 @@
 import type {
   ArtifactKind,
   ContextCategory,
+  DedupeClassification,
+  DedupeRecommendedAction,
+  FailureHandoffTrigger,
+  FailureMode,
   HumanVerification,
+  MeasurementCheckOutcome,
+  RedactionReason,
+  ReproGateState,
   Role,
   RunStatus,
   SubmissionCategory,
@@ -19,7 +26,9 @@ import type {
   TestRunStatus,
   TestStageMode,
   TestVariantScope,
+  TriageCategory,
   UserRole,
+  VerificationTier,
 } from '@agent-pm/shared';
 
 export const CAPABILITY_PRESETS = [
@@ -850,6 +859,343 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+export const FAILURE_MODE_META: Record<
+  FailureMode,
+  { label: string; shortLabel: string; text: string; bg: string; border: string }
+> = {
+  oom: {
+    label: 'OOM 内存耗尽',
+    shortLabel: 'oom',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/50',
+  },
+  'cap-hit': {
+    label: '耗时触顶 cap-hit',
+    shortLabel: 'cap-hit',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/20',
+    border: 'border-orange-500/50',
+  },
+  'tool-error': {
+    label: '工具故障 tool-error',
+    shortLabel: 'tool-error',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-500/50',
+  },
+  'network-drop': {
+    label: '网络中断 network-drop',
+    shortLabel: 'network-drop',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/20',
+    border: 'border-sky-500/50',
+  },
+  'no-handoff': {
+    label: '缺交接报告 no-handoff',
+    shortLabel: 'no-handoff',
+    text: 'text-violet-200',
+    bg: 'bg-violet-500/20',
+    border: 'border-violet-500/50',
+  },
+  unknown: {
+    label: '未知异常 unknown',
+    shortLabel: 'unknown',
+    text: 'text-zinc-200',
+    bg: 'bg-zinc-500/20',
+    border: 'border-zinc-500/50',
+  },
+};
+
+export const FAILURE_TRIGGER_LABELS: Record<FailureHandoffTrigger, string> = {
+  recover_stale_run: '租约超时回收',
+  run_aborted: '运行异常中止',
+  incomplete_report: '交接报告缺失',
+  stale_detected: '检测到僵死租约',
+};
+
+export const VERIFICATION_TIER_META: Record<
+  VerificationTier,
+  { label: string; description: string; text: string; bg: string; border: string; dot: string }
+> = {
+  'live-ui-verified': {
+    label: '实测 UI 验证',
+    description: '已启动真实前后端并完成真机/浏览器端到端 UI 实测与截图留证',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/18',
+    border: 'border-emerald-400/55',
+    dot: 'bg-emerald-400',
+  },
+  'unit-test-verified': {
+    label: '单测/集成验证',
+    description: '已通过真实自动化单元测试或接口集成测试验证',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/18',
+    border: 'border-sky-400/50',
+    dot: 'bg-sky-400',
+  },
+  'type-check-only': {
+    label: '仅类型检查',
+    description: '仅执行了编译/类型检查，缺少真实运行态或 UI 验证（UI 任务禁止凭此放行）',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-400/60',
+    dot: 'bg-amber-400',
+  },
+  'verifier-blocked': {
+    label: '验证器阻塞',
+    description: '环境/工具/权限受阻导致无法完成真实校验，禁止放行',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/22',
+    border: 'border-orange-400/60',
+    dot: 'bg-orange-400',
+  },
+  'verifier-failed': {
+    label: '验证失败',
+    description: '实测或验证器执行失败，禁止放行',
+    text: 'text-red-200',
+    bg: 'bg-red-500/22',
+    border: 'border-red-500/60',
+    dot: 'bg-red-400',
+  },
+};
+
+export const REDACTION_REASON_META: Record<
+  RedactionReason,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  sensitive_kv_redacted: {
+    label: '敏感键值已脱敏',
+    text: 'text-rose-200',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-500/40',
+  },
+  host_path_redacted: {
+    label: '宿主机路径已脱敏',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/15',
+    border: 'border-amber-500/40',
+  },
+  bare_sha_redacted: {
+    label: '裸 SHA 已脱敏',
+    text: 'text-indigo-200',
+    bg: 'bg-indigo-500/15',
+    border: 'border-indigo-500/40',
+  },
+  log_flood_detected: {
+    label: '日志刷屏告警',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/15',
+    border: 'border-orange-500/40',
+  },
+  body_too_long: {
+    label: '正文超长截断',
+    text: 'text-zinc-200',
+    bg: 'bg-zinc-500/18',
+    border: 'border-zinc-500/45',
+  },
+};
+
+export const MEASUREMENT_OUTCOME_META: Record<
+  MeasurementCheckOutcome | 'pending',
+  { label: string; text: string; bg: string; border: string; rowClass: string }
+> = {
+  match: {
+    label: '一致 (match)',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-500/40',
+    rowClass: 'bg-transparent',
+  },
+  'value-mismatch': {
+    label: '数值漂移 (value-mismatch)',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/55',
+    rowClass: 'bg-red-500/[0.10]',
+  },
+  'claim-missing': {
+    label: '缺少宣称 (claim-missing)',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/20',
+    border: 'border-amber-500/55',
+    rowClass: 'bg-amber-500/[0.09]',
+  },
+  'command-failed': {
+    label: '复测命令失败 (command-failed)',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/55',
+    rowClass: 'bg-red-500/[0.10]',
+  },
+  'parse-failed': {
+    label: '解析失败 (parse-failed)',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/20',
+    border: 'border-orange-500/55',
+    rowClass: 'bg-orange-500/[0.09]',
+  },
+  pending: {
+    label: '待复测 (pending)',
+    text: 'text-slate-300',
+    bg: 'bg-slate-500/15',
+    border: 'border-slate-600/45',
+    rowClass: 'bg-slate-500/[0.04]',
+  },
+};
+
+export const TRIAGE_CATEGORY_META: Record<
+  TriageCategory,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  bug: {
+    label: '缺陷 bug',
+    text: 'text-rose-200',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-500/40',
+  },
+  performance: {
+    label: '性能 performance',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/15',
+    border: 'border-orange-500/40',
+  },
+  feature: {
+    label: '需求 feature',
+    text: 'text-violet-200',
+    bg: 'bg-violet-500/15',
+    border: 'border-violet-500/40',
+  },
+  question: {
+    label: '咨询 question',
+    text: 'text-teal-200',
+    bg: 'bg-teal-500/15',
+    border: 'border-teal-500/40',
+  },
+  reroute: {
+    label: '转派 reroute',
+    text: 'text-cyan-200',
+    bg: 'bg-cyan-500/15',
+    border: 'border-cyan-500/40',
+  },
+};
+
+export const DEDUPE_CLASSIFICATION_META: Record<
+  DedupeClassification,
+  { label: string; shortLabel: string; text: string; bg: string; border: string }
+> = {
+  confident_duplicate: {
+    label: '高置信重复 (confident_duplicate)',
+    shortLabel: '高置信重复',
+    text: 'text-red-200',
+    bg: 'bg-red-500/20',
+    border: 'border-red-500/50',
+  },
+  possibly_related: {
+    label: '疑似相关 (possibly_related)',
+    shortLabel: '疑似相关',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/18',
+    border: 'border-amber-400/50',
+  },
+  weak_resemblance: {
+    label: '弱相似 (weak_resemblance)',
+    shortLabel: '弱相似',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/15',
+    border: 'border-sky-500/40',
+  },
+  no_match: {
+    label: '无重复命中 (no_match)',
+    shortLabel: '无重复',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/14',
+    border: 'border-emerald-500/35',
+  },
+};
+
+export const DEDUPE_ACTION_LABELS: Record<DedupeRecommendedAction, string> = {
+  append_recurrence_and_block_new_ticket: '已追加来源链接并累加复发计数，阻止新建重复单',
+  link_related_for_human_review: '建议关联相似单并交由人工/分拣复核',
+  note_weak_link: '记录弱关联线索，可继续正常分拣',
+  proceed_to_triage: '未发现重复问题，可进入常规分拣流程',
+};
+
+export const REPRO_GATE_META: Record<
+  ReproGateState,
+  { label: string; shortLabel: string; text: string; bg: string; border: string; dot: string }
+> = {
+  pending: {
+    label: '待复现 (pending)',
+    shortLabel: '待复现',
+    text: 'text-slate-300',
+    bg: 'bg-slate-500/15',
+    border: 'border-slate-500/40',
+    dot: 'bg-slate-400',
+  },
+  reproducing: {
+    label: '复现验证中 (reproducing)',
+    shortLabel: '复现中',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/18',
+    border: 'border-sky-400/50',
+    dot: 'bg-sky-400',
+  },
+  repro_confirmed: {
+    label: '双次实证已确认 (repro_confirmed)',
+    shortLabel: '已确认复现',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/18',
+    border: 'border-emerald-400/50',
+    dot: 'bg-emerald-400',
+  },
+  could_not_reproduce: {
+    label: '无法复现 (could_not_reproduce)',
+    shortLabel: '无法复现',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/18',
+    border: 'border-amber-400/50',
+    dot: 'bg-amber-400',
+  },
+  blocked: {
+    label: '复现受阻 (blocked)',
+    shortLabel: '复现受阻',
+    text: 'text-red-200',
+    bg: 'bg-red-500/18',
+    border: 'border-red-500/50',
+    dot: 'bg-red-400',
+  },
+  verify_existing_fix: {
+    label: '验证既有修复 (verify_existing_fix)',
+    shortLabel: '验既有修复',
+    text: 'text-violet-200',
+    bg: 'bg-violet-500/18',
+    border: 'border-violet-400/50',
+    dot: 'bg-violet-400',
+  },
+  owned_externally: {
+    label: '外部团队归属 (owned_externally)',
+    shortLabel: '外部归属',
+    text: 'text-cyan-200',
+    bg: 'bg-cyan-500/18',
+    border: 'border-cyan-400/50',
+    dot: 'bg-cyan-400',
+  },
+};
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return '-';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (min < 60) return `${min}m ${String(sec).padStart(2, '0')}s`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return `${hr}h ${String(remMin).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s`;
 }
 
 export function isTypingTarget(el: EventTarget | null): boolean {

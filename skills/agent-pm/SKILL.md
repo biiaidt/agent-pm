@@ -21,12 +21,12 @@ description: >-
 
 ## 1. 连接解析与双角色 MCP 映射（零硬编码）
 
-严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。本环境已配置**两个按角色隔离的懒加载 MCP 服务**（共 **35 个 MCP 工具**，服务端按 Bearer Token 角色与 `project_ids` 强制执行 RBAC），调用时必须通过 `call_mcp_tool` 严格选对 `ServerName`：
+严禁在对话、任务记录或受控文件中硬编码真实 Token、密码或个人用户名路径。本环境已配置**两个按角色隔离的懒加载 MCP 服务**（共 **46 个 MCP 工具**，服务端按 Bearer Token 角色与 `project_ids` 强制执行 RBAC），调用时必须通过 `call_mcp_tool` 严格选对 `ServerName`：
 
 | MCP `ServerName` | 适用角色 | 权限边界与允许调用的工具 |
 | :--- | :--- | :--- |
-| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 发版测试调度 / 人类管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单（含 `source_submission_id` 与 `source_test_*` 防重关联）、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`）、维护上下文、提交三轴审计（`submit_audit_verdict`）、问题收件箱查询与审核回写（`list_submissions`、`get_submission_detail`、`review_submission`），以及 Test Hub 套件管理/导入导出、Base+Variant 派生预览（`preview_derived_suite`）、发起与重测 Test Run（`create_test_run`、`rerun_test_run`，支持 `variant_key`/`spec_ref`/`scope`）、查询列表与版本谱系（`list_test_runs`、`get_test_run_lineage`）、关联修复单（`link_test_execution_task`）、人工配合恢复放行（`resume_test_execution_from_human`，**仅 `admin`/`orchestrator` 可调用**）与回收过期跑测租约（`recover_stale_test_execution`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
-| **`agent-pm-worker`** | 研发子 Agent（Dev Worker）& 跑测子 Agent（Test Runner Worker） | 最小权限（受 Token `project_ids` 约束）：<br>• **研发 Worker**：`get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`；<br>• **跑测 Worker**：`claim_next_test_case`、`heartbeat_test_execution`、`pause_test_execution_for_human`、`upload_test_artifact`、`report_test_result`、`get_test_run_status`。<br>（任何模板读写、`preview_derived_suite`、`resume_test_execution_from_human`、建单、审计、收件箱、重测或谱系查询服务端直接返回 `403 FORBIDDEN`。）**所有 Worker 子 Agent 只能使用此 ServerName。** |
+| **`agent-pm-orchestrator`** | 主控（Orchestrator）/ AI 分拣 / 发版测试调度 / 人类管理会话 | 全量权限（受 Token `project_ids` 约束）：读态势、录单（含 `measurements_spec`、`source_submission_id` 与 `source_test_*` 防重关联）、改单、原子领单（`claim_task`）、回收僵死锁（`recover_stale_run`、`abort_run`，自动生成合成失败交接 `failure_handoff`）、**Andon 止损绳拉闸与解除**（`raise_andon`、`clear_andon`、`get_andon_status`）、**量化基线复测与五级验证审计门禁**（`record_measurement_checks`、`get_run_audit_gate`）、维护上下文、提交三轴审计（`submit_audit_verdict`，强制校验五级 `verification_tier` 与基线对账门禁）、**问题收件箱全链路报障分拣**（`create_submission`、`list_submissions`、`get_submission_detail`、`dedupe_check_submission`、`record_submission_repro_attempt`、`update_submission_repro_gate`、`review_submission`、`compensate_submission`），以及 Test Hub 套件管理/导入导出、Base+Variant 派生预览（`preview_derived_suite`）、发起与重测 Test Run（`create_test_run`、`rerun_test_run`）、查询列表与版本谱系（`list_test_runs`、`get_test_run_lineage`）、关联修复单（`link_test_execution_task`）、人工配合恢复放行（`resume_test_execution_from_human`）与回收过期跑测租约（`recover_stale_test_execution`）。**仅主控/分拣 AI 可用，严禁子 Agent 调用。** |
+| **`agent-pm-worker`** | 研发子 Agent（Dev Worker）& 跑测子 Agent（Test Runner Worker） | 最小权限（受 Token `project_ids` 约束）：<br>• **研发 Worker**：`get_task_detail`、`get_project_context`、`get_andon_status`、`raise_andon`（异常紧急拉闸，**禁止调用 `clear_andon`**）、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`（支持 `measurements_claims[]` 与五级 `verification_tier`）；<br>• **跑测 Worker**：`claim_next_test_case`、`heartbeat_test_execution`、`pause_test_execution_for_human`、`upload_test_artifact`、`report_test_result`、`get_test_run_status`。<br>（任何 `clear_andon`、`record_measurement_checks`、模板读写、`preview_derived_suite`、`resume_test_execution_from_human`、建单、审计、收件箱分拣/查重/复现/补偿、重测或谱系查询服务端直接返回 `403 FORBIDDEN`。）**所有 Worker 子 Agent 只能使用此 ServerName。** |
 
 按以下优先级解析连接：
 
@@ -44,8 +44,9 @@ description: >-
 严禁一次性拉取并常驻项目的全部历史需求、全部文档块或全部历史测试执行明细：
 
 1. **先读轻量快照**：总是先调用 `get_project_snapshot(project_id, capabilities?, host?, detail_level?, include_awaiting_device_test?)`，默认以 **`detail_level="summary"` + `include_awaiting_device_test=false`** 瘦身模式返回全局研发与测试态势（需要展开待真机试测列表或历史全文时再显式传 `include_awaiting_device_test=true` / `detail_level="full"`）：
+   - `andon`（当前项目与全局 Andon 止损绳状态：`active`、`scope`、`reason`、`raised_by`、`raised_at`、`source_run_id`；激活时新领单返回 `409 ANDON_ACTIVE`）
    - `capacity`（`active_count` / `max_concurrency` / `available_slots`）
-   - `active_runs` / `stale_runs`（活跃与超时研发 Agent，携带 `task_title` / `task_type` / `task_priority` / `task_summary` / `task_reporter_name`）
+   - `active_runs` / `stale_runs`（活跃与超时研发 Agent，携带 `task_title` / `task_type` / `task_priority` / `task_summary` / `task_reporter_name` 与 `failure_handoff` 摘要）
    - `queues`（`dispatchable` / `pending_audit` / `awaiting_device_test`［默认 `[]`］ / `blocked` / `draft`，默认仅含调度/查重/排序轻量摘要字段，剔除长文本 `description` 与 `acceptance_criteria`）与 `counts`（`counts.awaiting_device_test` 始终保持真实准确总数）
    - `pending_submissions_count`（当前项目待审核的问题收件箱条目数，`> 0` 时可触发分拣流程）
    - `active_test_runs`（处于 `queued` / `running` 的活跃 Test Run 进度、`variant_key`、`spec_ref`、`scope`、`current_stage`、`checkpoint_stats`、`waiting_human_count`、`stale_executions_count`、`pending_block`）
@@ -66,7 +67,9 @@ description: >-
 - 读取项目态势、维护并发槽位、做需求可执行性预检（验收条款清晰度、阻塞是否清零、平台能力是否匹配）；
 - 通过 `claim_task` 获取原子租约锁后，再启动独立子 Agent（`invoke_subagent`）干活；
 - 监控 `stale_runs`（用 `recover_stale_run` 回收）与 `active_test_runs[*].stale_executions_count`（用 `recover_stale_test_execution` 回收）；
-- **无代码审查的三轴证据审计**：**不审业务代码风格，也不拉其他 Review Agent**，仅依据报告 + 子 Agent 的原生 `transcript.jsonl` + 测试/构建产物与 `diff_summary` 核查 **合理性 / 遗漏 / 防造假**，然后调用 `submit_audit_verdict`；`decision: "pass"` 时服务端**自动将任务流转至 `done` 并标记 `human_verification = "pending"`**；
+- **无代码审查的三轴证据审计 + 五级验证与基线对账硬门禁**：**不审业务代码风格，也不拉其他 Review Agent**，仅依据报告 + 子 Agent 的原生 `transcript.jsonl` + 测试/构建产物与 `diff_summary` 核查 **合理性 / 遗漏 / 防造假**；若任务声明了 `measurements_spec`，先调用 `record_measurement_checks(run_id, execute=true)` 执行沙盒独立复测对账，并调用 `get_run_audit_gate(run_id)` 检查五级验证信号（`live-ui-verified` / `unit-test-verified` / `type-check-only` / `verifier-blocked` / `verifier-failed` — UI 任务禁止凭 `type-check-only` 放行，`verifier-blocked`/`verifier-failed` 或基线漂移超容差自动拦截 `pass`），然后调用 `submit_audit_verdict`；`decision: "pass"` 时服务端**自动将任务流转至 `done` 并标记 `human_verification = "pending"`**；
+- **Andon 止损绳与合成失败交接（Synthetic Failure Handoff）**：发现系统性故障、环境污染或连续异常时调用 `raise_andon(scope, project_id?, reason)` 暂停新领单（在跑任务可收尾），定位修复后再调 `clear_andon` 恢复；回收超时/异常中止任务（`recover_stale_run` / `abort_run`）时服务端自动合成持久化 `failure_handoff`（按 `oom > cap-hit > tool-error > network-drop > no-handoff > unknown` 优先级分类并附差异化 `suggested_next_steps[]`）；
+- **问题收件箱 Benny 报障分拣闭环**：`create_submission` 支持不可变 `source_coordinates`（按 `permalink` 幂等）；分拣前先调 `dedupe_check_submission` 执行四档多维查重（`confident_duplicate` 自动追加来源并递增 `recurrence_count` 阻止重复建单）；开启 `require_repro_gate` 时需经 2 次独立会话/独立证据的 `record_submission_repro_attempt` 达成 `repro_confirmed` 方可转单；下游群回执失败时调用 `compensate_submission` 原子取消关联孤儿单并回退收件箱状态；
 - **Test Hub 人工协同、自动修复与发版门禁闭环**：
   1. **最高优先级人工介入呼叫**：巡检 `snapshot.waiting_human_executions[]`，发现任何挂起项立即将 `test_task_id`、`case_key`、`checkpoint_key`、`instruction_for_human` 及二维码/截图 `artifact_urls` 推送呼叫老板配合；收到老板确认完成后，由主控调用 `resume_test_execution_from_human(execution_id, human_response_note?, manual_checkpoint_results?)` 恢复执行（租约按 `now + max(remaining_lease_seconds, 600)s` 续期，严禁对 `waiting_for_human` 调用 `recover_stale_test_execution`）；
   2. 巡检 `blocked_test_runs` 与 `unlinked_failed_executions`，优先读取逐条 `failed_checkpoints[]`（`checkpoint_key`、`expected` vs `observed`、`artifact_urls`）与 `variant_key`/`spec_ref`/`scope`；
@@ -77,8 +80,8 @@ description: >-
 1. **不审核代码，也不要让其他 Agent 参与审核**；
 2. 干完活后**必须自己真实编译代码**，**自己做分层实际测试**（`L1_unit` / `L2_runtime` / 物理不可自动测项诚实标为 `L3_manual_required` 并给出 `manual_steps` 与 `device_test_checklist`）；
 3. 耗时较长时主动调用 `heartbeat_run(run_id, phase, note?, extend_minutes?)` 续租；
-4. 实测完成后调用 `submit_run_report` 提交严格结构化报告（逐条 `requirement_matrix`、`implementation_diffs` 或 `no_diff_confirmed: true`、真实 `conversation_id`、`diff_summary`）；
-5. **严禁越权**：禁止调用 `agent-pm-orchestrator`、`submit_audit_verdict`、`recover_stale_run` 或强改任务为 `done`。
+4. 实测完成后调用 `submit_run_report` 提交严格结构化报告（逐条 `requirement_matrix`、`implementation_diffs` 或 `no_diff_confirmed: true`、真实 `conversation_id`、`diff_summary`、五级 `verification_tier` 及量化指标 `measurements_claims[]`）；若缺少必需结构化字段，服务端在返回 `400 VALIDATION_ERROR` 前自动持久化 `no-handoff` 合成失败交接；
+5. **严禁越权**：禁止调用 `agent-pm-orchestrator`、`clear_andon`、`record_measurement_checks`、`submit_audit_verdict`、`recover_stale_run` 或强改任务为 `done`；仅在发现紧急阻断风险时可调用 `raise_andon` 拉闸止损。
 
 ### 3.3 跑测子 Agent（`Test Runner Worker`）职责、检查点打卡与人工挂起协议
 1. **仅凭 `test_task_id` 循环领单执行（Checkpoints 逐条打卡）**：使用 `agent-pm-worker` 循环调用 `claim_next_test_case(test_task_id, agent_name, host, capabilities?)`：
@@ -114,4 +117,5 @@ description: >-
 ## 5. 安全与脱敏红线
 
 - 服务端对所有任务、收件箱、报告、审计、Test Hub 套件/运行备注/结果与文本附件内置递归敏感信息扫描，命中密钥/Token/密码 URI 会直接返回 **`422 SECRET_LEAK_DETECTED`** 拒收。
+- 在 422 密钥硬拒收之外，服务端同时对 Run 总结、失败交接、公开报障与导出内容运行自动脱敏审计引擎（`redactBody`）：自动脱敏敏感键值（`sensitive_kv_redacted`）、宿主机路径（`host_path_redacted`）、反引号外裸 40 位 SHA（`bare_sha_redacted`），并标记日志刷屏（`log_flood_detected`）与超长截断（`body_too_long`），将 `redaction_reasons[]` 持久化展示在 Ticket 详情与问题收件箱中。
 - 严禁向 `agent-pm` 写入：API Token、`apm_*` 真实令牌、私钥、数据库密码 URI、真实姓名/邮箱，或含本机用户名的绝对路径（统一改写为仓库相对路径或 `$HOME` / `~` / `%USERPROFILE%`）。
