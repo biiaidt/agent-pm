@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import type { SnapshotAndonDTO } from './andon.js';
+import type { FailureHandoffDTO, FailureHandoffSummaryDTO } from './failure-handoff.js';
 import type {
   ActiveTestRunSnapshotDTO,
   BlockedTestRunSnapshotDTO,
@@ -272,8 +274,22 @@ export type HeartbeatRunInput = z.infer<typeof HeartbeatRunSchema>;
 export const RecoverStaleRunSchema = z.object({
   next_task_status: z.enum(['ready', 'blocked']),
   reason: z.string().min(1).max(1000),
+  error_detail: z.string().max(10000).optional(),
+  duration_ms: z.number().int().min(0).optional(),
+  max_duration_ms: z.number().int().min(1).optional(),
+  exit_code: z.number().int().optional(),
 });
 export type RecoverStaleRunInput = z.infer<typeof RecoverStaleRunSchema>;
+
+export const AbortRunSchema = z.object({
+  reason: z.string().trim().min(1).max(1000),
+  next_task_status: z.enum(['ready', 'blocked']).optional(),
+  error_detail: z.string().max(10000).optional(),
+  duration_ms: z.number().int().min(0).optional(),
+  max_duration_ms: z.number().int().min(1).optional(),
+  exit_code: z.number().int().optional(),
+});
+export type AbortRunInput = z.infer<typeof AbortRunSchema>;
 
 // --- Human Real-Device Feedback ---
 
@@ -354,7 +370,7 @@ export type RepoDiffSummary = z.infer<typeof RepoDiffSummarySchema>;
 
 export const SubmitRunReportSchema = z
   .object({
-    summary: z.string().min(10).max(5000),
+    summary: z.string().trim().min(10).max(5000),
     conversation_id: z.string().min(1).max(200),
     requirement_matrix: z.array(RequirementMatrixItemSchema).min(1),
     implementation_diffs: z.array(ImplementationDiffSchema),
@@ -603,6 +619,7 @@ export interface TaskDTO {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  latest_failure_handoff?: FailureHandoffSummaryDTO;
 }
 
 export interface SubmissionAttachmentDTO {
@@ -674,6 +691,7 @@ export interface AgentRunDTO {
   task_priority?: number;
   task_summary?: string;
   task_reporter_name?: string | null;
+  failure_handoff?: FailureHandoffSummaryDTO;
 }
 
 export interface RunReportDTO {
@@ -821,7 +839,9 @@ export type SnapshotTaskSummaryDTO = Pick<
   | 'created_at'
   | 'updated_at'
   | 'completed_at'
->;
+> & {
+  latest_failure_handoff?: FailureHandoffSummaryDTO;
+};
 
 export type SnapshotPendingAuditRunSummaryDTO = Pick<
   AgentRunDTO,
@@ -848,6 +868,7 @@ export type SnapshotPendingAuditItem =
 export interface ProjectSnapshot {
   generated_at: string;
   project: ProjectDTO;
+  andon: SnapshotAndonDTO;
   capacity: {
     active_count: number;
     max_concurrency: number;
@@ -877,6 +898,7 @@ export interface ProjectSnapshot {
 export interface RunDetailBundle {
   run: AgentRunDTO;
   report: RunReportDTO | null;
+  failure_handoff: FailureHandoffDTO | null;
   audits: AuditVerdictDTO[];
   artifacts: ArtifactDTO[];
   resolved_evidence_refs?: Record<string, ResolvedEvidenceRef>;
@@ -901,6 +923,7 @@ export interface TaskDetailResponse {
   blocking_tasks: Array<{ key: string; title: string; status: TaskStatus }>;
   related_tasks: Array<{ key: string; title: string; status: TaskStatus; type: TaskType }>;
   linked_test_executions: LinkedTestExecutionSummaryDTO[];
+  latest_failure_handoff: FailureHandoffDTO | null;
   runs: RunDetailBundle[];
   events: EventDTO[];
 }

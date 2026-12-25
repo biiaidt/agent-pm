@@ -410,6 +410,52 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(service.deleteProject(requireParam(c, 'id'), c.get('actor')));
   });
 
+  // --- Andon (Stop-the-line) ---
+  app.get('/api/andon', requireAuth, (c) => {
+    const projectId = c.req.query('project_id') || undefined;
+    return c.json(service.getAndonStatus(projectId, c.get('actor')));
+  });
+
+  app.post('/api/andon/raise', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.raiseAndon(body, c.get('actor')));
+  });
+
+  app.post('/api/andon/clear', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(service.clearAndon(body, c.get('actor')));
+  });
+
+  app.get('/api/projects/:id/andon', requireAuth, (c) => {
+    return c.json(service.getAndonStatus(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.post('/api/projects/:id/andon/raise', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const payload =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? { ...(body as Record<string, unknown>), scope: 'project', project_id: requireParam(c, 'id') }
+        : body;
+    return c.json(service.raiseAndon(payload, c.get('actor')));
+  });
+
+  app.post('/api/projects/:id/andon/clear', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    const payload =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? { ...(body as Record<string, unknown>), scope: 'project', project_id: requireParam(c, 'id') }
+        : { scope: 'project', project_id: requireParam(c, 'id') };
+    return c.json(service.clearAndon(payload, c.get('actor')));
+  });
+
   app.get('/api/projects/:id/snapshot', requireAuth, (c) => {
     const capabilities = splitCsv(c.req.query('capabilities'));
     const host = c.req.query('host') || undefined;
@@ -713,6 +759,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.post('/api/runs/:runId/recover', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(service.recoverStaleRun(requireParam(c, 'runId'), body, c.get('actor')));
+  });
+
+  app.post('/api/runs/:runId/abort', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.abortRun(requireParam(c, 'runId'), body, c.get('actor')));
   });
 
   app.post('/api/runs/:runId/report', requireAuth, async (c) => {

@@ -4,13 +4,16 @@ import path from 'node:path';
 import readline from 'node:readline';
 import {
   ACTIVE_RUN_STATUSES,
+  AbortRunSchema,
   ChangePasswordSchema,
+  ClearAndonSchema,
   CreateProjectSchema,
   CreateSubmissionSchema,
   CreateTaskSchema,
   CreateTokenSchema,
   CreateUserSchema,
   HeartbeatRunSchema,
+  RaiseAndonSchema,
   RecoverStaleRunSchema,
   ResetUserPasswordSchema,
   ReviewSubmissionSchema,
@@ -25,8 +28,10 @@ import {
   UploadRunArtifactSchema,
   UpsertContextBlockSchema,
   ClaimTaskSchema,
+  buildSuggestedNextSteps,
   canTransitionSubmission,
   canTransitionTask,
+  classifyFailureMode,
   isActiveRunStatus,
   isSafeInlineImageArtifact,
   isTextArtifact,
@@ -36,7 +41,11 @@ import {
   resolveRunEvidenceRefs,
   scanForSecrets,
   summarizeTaskDescription,
+  truncateAndonReason,
+  truncateFailureError,
   type AgentRunDTO,
+  type AndonScope,
+  type AndonStatusDTO,
   type ApiTokenDTO,
   type ArtifactContentLineDTO,
   type ArtifactContentResponse,
@@ -47,6 +56,10 @@ import {
   type ContextCategory,
   type ContextIndexItemDTO,
   type EventDTO,
+  type FailureHandoffDTO,
+  type FailureHandoffSummaryDTO,
+  type FailureHandoffTrigger,
+  type FailureMode,
   type HumanVerification,
   type LinkedTestExecutionSummaryDTO,
   type ProjectDTO,
@@ -76,6 +89,12 @@ import {
   type UserRole,
 } from '@agent-pm/shared';
 import type { z } from 'zod';
+import {
+  andonScopeKey,
+  assertAndonNotActive,
+  buildAndonStatusDTO,
+  toSnapshotAndonDTO,
+} from './andon.js';
 import {
   assertProjectAccess,
   assertRole,
@@ -453,6 +472,184 @@ function toReportDTO(row: Row): RunReportDTO {
     report: parseJson<SubmitRunReportInput>(row.report_json, {} as SubmitRunReportInput),
     created_at: String(row.created_at),
   };
+}
+
+function toFailureHandoffDTO(row: Row): FailureHandoffDTO {
+  return {
+    id: String(row.id),
+    run_id: String(row.run_id),
+    task_id: String(row.task_id),
+    task_key: String(row.task_key),
+    project_id: String(row.project_id),
+    trigger: String(row.trigger) as FailureHandoffTrigger,
+    failure_mode: String(row.failure_mode) as FailureMode,
+    duration_ms: Number(row.duration_ms),
+    last_activity: String(row.last_activity),
+    truncated_error:
+      row.truncated_error === null || row.truncated_error === undefined
+        ? null
+        : String(row.truncated_error),
+    suggested_next_steps: parseJson<string[]>(row.suggested_next_steps_json, []),
+    missing_sections: parseJson<string[]>(row.missing_sections_json, []),
+    retry_count: Number(row.retry_count ?? 0),
+    max_retries: Number(row.max_retries ?? 2),
+    created_at: String(row.created_at),
+  };
+}
+
+function toFailureHandoffSummaryDTO(dto: FailureHandoffDTO): FailureHandoffSummaryDTO {
+  return {
+    run_id: dto.run_id,
+    trigger: dto.trigger,
+    failure_mode: dto.failure_mode,
+    duration_ms: dto.duration_ms,
+    last_activity: dto.last_activity,
+    truncated_error: dto.truncated_error,
+    suggested_next_steps: dto.suggested_next_steps,
+    created_at: dto.created_at,
+  };
+}
+
+function formatRunLastActivity(runRow: Row): string {
+  const status = String(runRow.status ?? 'unknown');
+  const phaseNote =
+    runRow.phase_note === null || runRow.phase_note === undefined
+      ? ''
+      : String(runRow.phase_note).trim();
+  const lastHb = String(runRow.last_heartbeat_at ?? runRow.started_at ?? '');
+  if (phaseNote) {
+    return `${status}: ${phaseNote} (last_heartbeat=${lastHb})`;
+  }
+  return `${status} (last_heartbeat=${lastHb})`;
+}
+
+function upsertFailureHandoffInTx(
+  db: Db,
+  params: {
+    runRow: Row;
+    taskRow: Row;
+    projectMaxRetries: number;
+    trigger: FailureHandoffTrigger;
+    errorText?: string | null;
+    durationMs?: number | null;
+    maxDurationMs?: number | null;
+    exitCode?: number | null;
+    noHandoff?: boolean;
+    missingSections?: string[];
+    now: string;
+    actorRole: string;
+    actorName: string;
+    actorUserId?: string | null;
+    emitEvent?: boolean;
+  },
+): FailureHandoffDTO {
+  const runId = String(params.runRow.id);
+  const taskId = String(params.runRow.task_id);
+  const taskKey = String(params.runRow.task_key);
+  const projectId = String(params.runRow.project_id);
+
+  const startedMs = Date.parse(String(params.runRow.started_at));
+  const nowMs = Date.parse(params.now);
+  const durationMs =
+    params.durationMs !== undefined && params.durationMs !== null
+      ? Math.max(0, Math.floor(params.durationMs))
+      : Number.isFinite(startedMs) && Number.isFinite(nowMs)
+        ? Math.max(0, nowMs - startedMs)
+        : 0;
+
+  const lastActivity = formatRunLastActivity(params.runRow);
+  const fallbackNote =
+    params.runRow.phase_note === null || params.runRow.phase_note === undefined
+      ? null
+      : String(params.runRow.phase_note);
+  const rawError = params.errorText && params.errorText.trim() ? params.errorText : fallbackNote;
+  const failureMode = classifyFailureMode({
+    errorText: rawError,
+    durationMs,
+    maxDurationMs: params.maxDurationMs,
+    exitCode: params.exitCode,
+    noHandoff: params.noHandoff,
+  });
+  const truncatedError = truncateFailureError(rawError);
+  const retryCount = Number(params.taskRow.retry_count ?? 0);
+  const maxRetries =
+    params.taskRow.max_retries === null || params.taskRow.max_retries === undefined
+      ? params.projectMaxRetries
+      : Number(params.taskRow.max_retries);
+  const missingSections = params.missingSections ?? [];
+  const suggestedNextSteps = buildSuggestedNextSteps(failureMode, {
+    retryCount,
+    maxRetries,
+    trigger: params.trigger,
+    missingSections,
+  });
+
+  const existing = db
+    .prepare('SELECT id FROM run_failure_handoffs WHERE run_id = ?')
+    .get(runId) as { id: string } | undefined;
+  const handoffId = existing ? String(existing.id) : crypto.randomUUID();
+
+  db.prepare(
+    `INSERT INTO run_failure_handoffs
+      (id, run_id, task_id, task_key, project_id, trigger, failure_mode, duration_ms,
+       last_activity, truncated_error, suggested_next_steps_json, missing_sections_json,
+       retry_count, max_retries, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(run_id) DO UPDATE SET
+       trigger = excluded.trigger,
+       failure_mode = excluded.failure_mode,
+       duration_ms = excluded.duration_ms,
+       last_activity = excluded.last_activity,
+       truncated_error = excluded.truncated_error,
+       suggested_next_steps_json = excluded.suggested_next_steps_json,
+       missing_sections_json = excluded.missing_sections_json,
+       retry_count = excluded.retry_count,
+       max_retries = excluded.max_retries,
+       created_at = excluded.created_at`,
+  ).run(
+    handoffId,
+    runId,
+    taskId,
+    taskKey,
+    projectId,
+    params.trigger,
+    failureMode,
+    durationMs,
+    lastActivity,
+    truncatedError,
+    JSON.stringify(suggestedNextSteps),
+    JSON.stringify(missingSections),
+    retryCount,
+    maxRetries,
+    params.now,
+  );
+
+  if (params.emitEvent !== false) {
+    recordEvent(db, {
+      project_id: projectId,
+      task_id: taskId,
+      task_key: taskKey,
+      run_id: runId,
+      actor_role: params.actorRole,
+      actor_name: params.actorName,
+      actor_user_id: params.actorUserId ?? null,
+      event_type: 'failure_handoff_synthesized',
+      payload: {
+        handoff_id: handoffId,
+        trigger: params.trigger,
+        failure_mode: failureMode,
+        duration_ms: durationMs,
+        missing_sections: missingSections,
+        suggested_next_steps_count: suggestedNextSteps.length,
+      },
+      created_at: params.now,
+    });
+  }
+
+  const saved = db
+    .prepare('SELECT * FROM run_failure_handoffs WHERE id = ?')
+    .get(handoffId) as Row;
+  return toFailureHandoffDTO(saved);
 }
 
 function toAuditDTO(row: Row): AuditVerdictDTO {
@@ -1050,6 +1247,23 @@ export class AgentPmService {
       .prepare('SELECT * FROM agent_runs WHERE project_id = ? ORDER BY started_at DESC')
       .all(projectId) as Row[];
 
+    const handoffRows = this.db
+      .prepare('SELECT * FROM run_failure_handoffs WHERE project_id = ? ORDER BY created_at DESC')
+      .all(projectId) as Row[];
+    const handoffSummaryByRunId = new Map<string, FailureHandoffSummaryDTO>();
+    const latestHandoffSummaryByTaskId = new Map<string, FailureHandoffSummaryDTO>();
+    for (const hr of handoffRows) {
+      const summary = toFailureHandoffSummaryDTO(toFailureHandoffDTO(hr));
+      const rId = String(hr.run_id);
+      const tId = String(hr.task_id);
+      if (!handoffSummaryByRunId.has(rId)) {
+        handoffSummaryByRunId.set(rId, summary);
+      }
+      if (!latestHandoffSummaryByTaskId.has(tId)) {
+        latestHandoffSummaryByTaskId.set(tId, summary);
+      }
+    }
+
     const runsById = new Map<string, AgentRunDTO>();
     const activeRuns: AgentRunDTO[] = [];
     const staleRuns: AgentRunDTO[] = [];
@@ -1062,6 +1276,10 @@ export class AgentPmService {
       if (isActiveRunStatus(dto.status) && !dto.is_stale) {
         activeRuns.push(dto);
       } else if (dto.is_stale) {
+        const handoffSummary = handoffSummaryByRunId.get(id);
+        if (handoffSummary) {
+          dto.failure_handoff = handoffSummary;
+        }
         staleRuns.push(dto);
       }
     }
@@ -1141,6 +1359,11 @@ export class AgentPmService {
 
     const formatTask = (task: TaskDTO): SnapshotTaskItem =>
       detailLevel === 'full' ? task : toTaskSummaryDTO(task);
+    const formatBlockedTask = (task: TaskDTO): SnapshotTaskItem => {
+      const base = formatTask(task);
+      const latestHandoff = latestHandoffSummaryByTaskId.get(task.id);
+      return latestHandoff ? { ...base, latest_failure_handoff: latestHandoff } : base;
+    };
     const formatPendingAudit = (item: {
       task: TaskDTO;
       run: AgentRunDTO;
@@ -1155,6 +1378,7 @@ export class AgentPmService {
     return {
       generated_at: now,
       project,
+      andon: toSnapshotAndonDTO(this.db, projectId),
       capacity: {
         active_count: activeRuns.length,
         max_concurrency: project.max_concurrency,
@@ -1168,7 +1392,7 @@ export class AgentPmService {
         awaiting_device_test: includeAwaitingDeviceTest
           ? awaitingDeviceTest.map(formatTask)
           : [],
-        blocked: blocked.map(formatTask),
+        blocked: blocked.map(formatBlockedTask),
         draft: draft.map(formatTask),
       },
       counts,
@@ -1176,6 +1400,157 @@ export class AgentPmService {
       context_index: contextIndex,
       ...testHubSnapshot,
     };
+  }
+
+  // --- Andon (Stop-the-line) ---
+
+  getAndonStatus(projectId: string | undefined, actor: AuthActor): AndonStatusDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    if (projectId) {
+      assertProjectAccess(actor, projectId);
+      this.requireProjectRow(projectId);
+    }
+    return buildAndonStatusDTO(this.db, projectId ?? null);
+  }
+
+  raiseAndon(input: unknown, actor: AuthActor): AndonStatusDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
+    const data = parseOrThrow(RaiseAndonSchema, input);
+    assertNoSecrets(data, 'andon');
+
+    const scope: AndonScope = data.scope ?? (data.project_id ? 'project' : 'global');
+    const projectId = scope === 'project' ? (data.project_id as string) : null;
+
+    if (scope === 'project' && projectId) {
+      assertProjectAccess(actor, projectId);
+      this.requireProjectRow(projectId);
+    } else if (!actor.project_ids.includes('*')) {
+      throw new HttpError(
+        403,
+        'PROJECT_SCOPE_DENIED',
+        'Only wildcard-scoped actors are permitted to raise global Andon',
+      );
+    }
+
+    const reason = truncateAndonReason(data.reason);
+    const now = nowIso();
+    const key = andonScopeKey(scope, projectId);
+
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO andon_states
+            (scope_key, scope, project_id, active, reason, raised_by, raised_at,
+             cleared_at, cleared_by, source_run_id, updated_at)
+           VALUES (?, ?, ?, 1, ?, ?, ?, NULL, NULL, ?, ?)
+           ON CONFLICT(scope_key) DO UPDATE SET
+             active = 1,
+             reason = excluded.reason,
+             raised_by = excluded.raised_by,
+             raised_at = excluded.raised_at,
+             cleared_at = NULL,
+             cleared_by = NULL,
+             source_run_id = excluded.source_run_id,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          key,
+          scope,
+          projectId,
+          reason,
+          actor.name,
+          now,
+          data.source_run_id ?? null,
+          now,
+        );
+
+      if (scope === 'project' && projectId) {
+        recordEvent(this.db, {
+          project_id: projectId,
+          run_id: data.source_run_id ?? null,
+          actor_role: actor.role,
+          actor_name: actor.name,
+          actor_user_id: actor.user_id,
+          event_type: 'andon_raised',
+          payload: {
+            scope,
+            reason,
+            source_run_id: data.source_run_id ?? null,
+          },
+          created_at: now,
+        });
+      }
+    });
+
+    return buildAndonStatusDTO(this.db, projectId);
+  }
+
+  clearAndon(input: unknown, actor: AuthActor): AndonStatusDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can clear Andon',
+    );
+    const data = parseOrThrow(ClearAndonSchema, input ?? {});
+    assertNoSecrets(data, 'andon clear');
+
+    const scope: AndonScope = data.scope ?? (data.project_id ? 'project' : 'global');
+    const projectId = scope === 'project' ? (data.project_id as string) : null;
+
+    if (scope === 'project' && projectId) {
+      assertProjectAccess(actor, projectId);
+      this.requireProjectRow(projectId);
+    } else if (!actor.project_ids.includes('*')) {
+      throw new HttpError(
+        403,
+        'PROJECT_SCOPE_DENIED',
+        'Only wildcard-scoped actors are permitted to clear global Andon',
+      );
+    }
+
+    const now = nowIso();
+    const key = andonScopeKey(scope, projectId);
+
+    withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT scope_key FROM andon_states WHERE scope_key = ?')
+        .get(key);
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE andon_states
+             SET active = 0, cleared_at = ?, cleared_by = ?, updated_at = ?
+             WHERE scope_key = ?`,
+          )
+          .run(now, actor.name, now, key);
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO andon_states
+              (scope_key, scope, project_id, active, reason, raised_by, raised_at,
+               cleared_at, cleared_by, source_run_id, updated_at)
+             VALUES (?, ?, ?, 0, NULL, NULL, NULL, ?, ?, NULL, ?)`,
+          )
+          .run(key, scope, projectId, now, actor.name, now);
+      }
+
+      if (scope === 'project' && projectId) {
+        recordEvent(this.db, {
+          project_id: projectId,
+          actor_role: actor.role,
+          actor_name: actor.name,
+          actor_user_id: actor.user_id,
+          event_type: 'andon_cleared',
+          payload: {
+            scope,
+            note: data.note ?? null,
+          },
+          created_at: now,
+        });
+      }
+    });
+
+    return buildAndonStatusDTO(this.db, projectId);
   }
 
   // --- Tasks ---
@@ -1277,6 +1652,14 @@ export class AgentPmService {
       .prepare('SELECT * FROM agent_runs WHERE task_id = ? ORDER BY attempt DESC, started_at DESC')
       .all(baseTask.id) as Row[];
 
+    const handoffRows = this.db
+      .prepare('SELECT * FROM run_failure_handoffs WHERE task_id = ? ORDER BY created_at DESC')
+      .all(baseTask.id) as Row[];
+    const handoffs = handoffRows.map(toFailureHandoffDTO);
+    const handoffByRunId = new Map<string, FailureHandoffDTO>(
+      handoffs.map((h) => [h.run_id, h]),
+    );
+
     const nowMs = Date.now();
     const runs: RunDetailBundle[] = runRows.map((rr) => {
       const run = toRunDTO(rr, nowMs, baseTask.active_run_id === String(rr.id));
@@ -1296,6 +1679,7 @@ export class AgentPmService {
       return {
         run,
         report,
+        failure_handoff: handoffByRunId.get(run.id) ?? null,
         audits: auditRows.map(toAuditDTO),
         artifacts,
         resolved_evidence_refs: resolveRunEvidenceRefs(report?.report, artifacts),
@@ -1353,6 +1737,7 @@ export class AgentPmService {
       blocking_tasks: blockingTasks,
       related_tasks: relatedTasks,
       linked_test_executions: linkedTestExecutions,
+      latest_failure_handoff: handoffs[0] ?? null,
       runs,
       events: eventRows.map((e) => toEventDTO(e, deletedUserIds)),
     };
@@ -1695,70 +2080,116 @@ export class AgentPmService {
         : data.status !== undefined
           ? null
           : current.completed_at;
+    const shouldAbortOrphanRun =
+      current.status === 'in_progress' &&
+      nextStatus !== 'in_progress' &&
+      nextStatus !== 'in_audit' &&
+      current.active_run_id !== null;
 
-    this.db
-      .prepare(
-        `UPDATE tasks SET
-          title = ?,
-          description = ?,
-          type = ?,
-          priority = ?,
-          status = ?,
-          auto_dispatch = ?,
-          acceptance_criteria_json = ?,
-          required_capabilities_json = ?,
-          target_repos_json = ?,
-          blocked_by_json = ?,
-          related_to_json = ?,
-          max_retries = ?,
-          blocked_reason = ?,
-          completed_at = ?,
-          updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        data.title ?? current.title,
-        data.description ?? current.description,
-        data.type ?? current.type,
-        data.priority ?? current.priority,
-        nextStatus,
-        boolToInt(data.auto_dispatch ?? current.auto_dispatch),
-        data.acceptance_criteria !== undefined
-          ? JSON.stringify(data.acceptance_criteria)
-          : JSON.stringify(current.acceptance_criteria),
-        data.required_capabilities !== undefined
-          ? JSON.stringify(data.required_capabilities)
-          : JSON.stringify(current.required_capabilities),
-        data.target_repos !== undefined
-          ? JSON.stringify(data.target_repos)
-          : JSON.stringify(current.target_repos),
-        data.blocked_by !== undefined
-          ? JSON.stringify(data.blocked_by)
-          : JSON.stringify(current.blocked_by),
-        data.related_to !== undefined
-          ? JSON.stringify(data.related_to)
-          : JSON.stringify(current.related_to),
-        data.max_retries === undefined ? current.max_retries : data.max_retries,
-        data.blocked_reason === undefined ? current.blocked_reason : data.blocked_reason,
-        completedAt,
-        now,
-        current.id,
-      );
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE tasks SET
+            title = ?,
+            description = ?,
+            type = ?,
+            priority = ?,
+            status = ?,
+            auto_dispatch = ?,
+            acceptance_criteria_json = ?,
+            required_capabilities_json = ?,
+            target_repos_json = ?,
+            blocked_by_json = ?,
+            related_to_json = ?,
+            active_run_id = ?,
+            max_retries = ?,
+            blocked_reason = ?,
+            completed_at = ?,
+            updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          data.title ?? current.title,
+          data.description ?? current.description,
+          data.type ?? current.type,
+          data.priority ?? current.priority,
+          nextStatus,
+          boolToInt(data.auto_dispatch ?? current.auto_dispatch),
+          data.acceptance_criteria !== undefined
+            ? JSON.stringify(data.acceptance_criteria)
+            : JSON.stringify(current.acceptance_criteria),
+          data.required_capabilities !== undefined
+            ? JSON.stringify(data.required_capabilities)
+            : JSON.stringify(current.required_capabilities),
+          data.target_repos !== undefined
+            ? JSON.stringify(data.target_repos)
+            : JSON.stringify(current.target_repos),
+          data.blocked_by !== undefined
+            ? JSON.stringify(data.blocked_by)
+            : JSON.stringify(current.blocked_by),
+          data.related_to !== undefined
+            ? JSON.stringify(data.related_to)
+            : JSON.stringify(current.related_to),
+          shouldAbortOrphanRun ? null : current.active_run_id,
+          data.max_retries === undefined ? current.max_retries : data.max_retries,
+          data.blocked_reason === undefined ? current.blocked_reason : data.blocked_reason,
+          completedAt,
+          now,
+          current.id,
+        );
 
-    recordEvent(this.db, {
-      project_id: current.project_id,
-      task_id: current.id,
-      task_key: current.key,
-      actor_role: actor.role,
-      actor_name: actor.name,
-      actor_user_id: actor.user_id,
-      event_type: 'task_updated',
-      payload: {
-        from_status: current.status,
-        to_status: nextStatus,
-        fields: Object.keys(data),
-      },
-      created_at: now,
+      if (shouldAbortOrphanRun && current.active_run_id) {
+        const orphanRunRow = this.db
+          .prepare('SELECT * FROM agent_runs WHERE id = ?')
+          .get(current.active_run_id) as Row | undefined;
+        if (orphanRunRow && isActiveRunStatus(String(orphanRunRow.status))) {
+          const hasReport = Boolean(
+            this.db.prepare('SELECT id FROM run_reports WHERE run_id = ?').get(current.active_run_id),
+          );
+          const abortReason =
+            data.blocked_reason && data.blocked_reason.trim()
+              ? data.blocked_reason.trim()
+              : `Task ${current.key} transitioned from in_progress to ${nextStatus} without submitting a run report`;
+          this.db
+            .prepare(
+              "UPDATE agent_runs SET status = 'aborted', phase_note = ?, finished_at = ? WHERE id = ?",
+            )
+            .run(abortReason, now, current.active_run_id);
+
+          if (!hasReport) {
+            const project = toProjectDTO(this.requireProjectRow(current.project_id));
+            const refreshedTaskRow = this.requireTaskRow(current.id);
+            upsertFailureHandoffInTx(this.db, {
+              runRow: orphanRunRow,
+              taskRow: refreshedTaskRow,
+              projectMaxRetries: project.max_retries,
+              trigger: 'run_aborted',
+              errorText: abortReason,
+              noHandoff: true,
+              now,
+              actorRole: actor.role,
+              actorName: actor.name,
+              actorUserId: actor.user_id,
+            });
+          }
+        }
+      }
+
+      recordEvent(this.db, {
+        project_id: current.project_id,
+        task_id: current.id,
+        task_key: current.key,
+        actor_role: actor.role,
+        actor_name: actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'task_updated',
+        payload: {
+          from_status: current.status,
+          to_status: nextStatus,
+          fields: Object.keys(data),
+        },
+        created_at: now,
+      });
     });
 
     const updatedRow = this.requireTaskRow(current.id);
@@ -1801,6 +2232,7 @@ export class AgentPmService {
       taskId = task.id;
 
       const project = toProjectDTO(this.requireProjectRow(task.project_id));
+      assertAndonNotActive(this.db, task.project_id);
 
       if (task.status !== 'ready') {
         throw new HttpError(
@@ -1964,7 +2396,7 @@ export class AgentPmService {
     runId: string,
     input: unknown,
     actor: AuthActor,
-  ): { run: AgentRunDTO; task: TaskDTO } {
+  ): { run: AgentRunDTO; task: TaskDTO; failure_handoff: FailureHandoffDTO } {
     assertRole(
       actor,
       ['admin', 'orchestrator'],
@@ -1975,6 +2407,7 @@ export class AgentPmService {
 
     const now = nowIso();
     let taskId = '';
+    let failureHandoff!: FailureHandoffDTO;
 
     withImmediateTransaction(this.db, () => {
       const runRow = this.requireRunRow(runId);
@@ -2027,6 +2460,31 @@ export class AgentPmService {
           );
       }
 
+      const project = toProjectDTO(this.requireProjectRow(projectId));
+      const hasReport = Boolean(
+        this.db.prepare('SELECT id FROM run_reports WHERE run_id = ?').get(runId),
+      );
+      const combinedError = [data.error_detail, data.reason]
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .join(' | ');
+      const refreshedTaskRow = this.requireTaskRow(taskId);
+
+      failureHandoff = upsertFailureHandoffInTx(this.db, {
+        runRow,
+        taskRow: refreshedTaskRow,
+        projectMaxRetries: project.max_retries,
+        trigger: 'recover_stale_run',
+        errorText: combinedError,
+        durationMs: data.duration_ms,
+        maxDurationMs: data.max_duration_ms,
+        exitCode: data.exit_code,
+        noHandoff: !hasReport,
+        now,
+        actorRole: actor.role,
+        actorName: actor.name,
+        actorUserId: actor.user_id,
+      });
+
       recordEvent(this.db, {
         project_id: projectId,
         task_id: taskId,
@@ -2041,6 +2499,8 @@ export class AgentPmService {
           new_run_status: nextRunStatus,
           next_task_status: data.next_task_status,
           reason: data.reason,
+          failure_mode: failureHandoff.failure_mode,
+          failure_handoff_id: failureHandoff.id,
         },
         created_at: now,
       });
@@ -2049,6 +2509,124 @@ export class AgentPmService {
     return {
       run: toRunDTO(this.requireRunRow(runId), Date.parse(now), false),
       task: toTaskDTO(this.requireTaskRow(taskId)),
+      failure_handoff: failureHandoff,
+    };
+  }
+
+  abortRun(
+    runId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { run: AgentRunDTO; task: TaskDTO; failure_handoff: FailureHandoffDTO } {
+    assertRole(actor, ['admin', 'orchestrator', 'worker']);
+    const data = parseOrThrow(AbortRunSchema, input);
+    assertNoSecrets(data, 'abort run');
+
+    const now = nowIso();
+    let taskId = '';
+    let failureHandoff!: FailureHandoffDTO;
+
+    withImmediateTransaction(this.db, () => {
+      const runRow = this.requireRunRow(runId);
+      const projectId = String(runRow.project_id);
+      assertProjectAccess(actor, projectId);
+      taskId = String(runRow.task_id);
+
+      const currentStatus = String(runRow.status);
+      if (!isActiveRunStatus(currentStatus) && currentStatus !== 'stale') {
+        throw new HttpError(
+          409,
+          'RUN_ALREADY_TERMINAL',
+          `Cannot abort run ${runId} in non-active status "${currentStatus}"`,
+        );
+      }
+
+      const project = toProjectDTO(this.requireProjectRow(projectId));
+      const taskRow = this.requireTaskRow(taskId);
+      const retryCount = Number(taskRow.retry_count ?? 0);
+      const maxRetries =
+        taskRow.max_retries === null || taskRow.max_retries === undefined
+          ? project.max_retries
+          : Number(taskRow.max_retries);
+      const nextTaskStatus: 'ready' | 'blocked' =
+        data.next_task_status ?? (retryCount >= maxRetries ? 'blocked' : 'ready');
+
+      this.db
+        .prepare(
+          `UPDATE agent_runs
+           SET status = 'aborted', phase_note = ?, finished_at = ?
+           WHERE id = ?`,
+        )
+        .run(data.reason, now, runId);
+
+      if (taskRow.active_run_id === runId || taskRow.active_run_id === null) {
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = ?,
+                 active_run_id = NULL,
+                 auto_dispatch = ?,
+                 blocked_reason = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            nextTaskStatus,
+            boolToInt(nextTaskStatus === 'ready'),
+            nextTaskStatus === 'blocked' ? data.reason : null,
+            now,
+            taskId,
+          );
+      }
+
+      const hasReport = Boolean(
+        this.db.prepare('SELECT id FROM run_reports WHERE run_id = ?').get(runId),
+      );
+      const combinedError = [data.error_detail, data.reason]
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .join(' | ');
+      const refreshedTaskRow = this.requireTaskRow(taskId);
+
+      failureHandoff = upsertFailureHandoffInTx(this.db, {
+        runRow,
+        taskRow: refreshedTaskRow,
+        projectMaxRetries: project.max_retries,
+        trigger: 'run_aborted',
+        errorText: combinedError,
+        durationMs: data.duration_ms,
+        maxDurationMs: data.max_duration_ms,
+        exitCode: data.exit_code,
+        noHandoff: !hasReport,
+        now,
+        actorRole: actor.role,
+        actorName: actor.name,
+        actorUserId: actor.user_id,
+      });
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        task_id: taskId,
+        task_key: String(runRow.task_key),
+        run_id: runId,
+        actor_role: actor.role,
+        actor_name: actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'run_aborted',
+        payload: {
+          previous_run_status: currentStatus,
+          next_task_status: nextTaskStatus,
+          reason: data.reason,
+          failure_mode: failureHandoff.failure_mode,
+          failure_handoff_id: failureHandoff.id,
+        },
+        created_at: now,
+      });
+    });
+
+    return {
+      run: toRunDTO(this.requireRunRow(runId), Date.parse(now), false),
+      task: toTaskDTO(this.requireTaskRow(taskId)),
+      failure_handoff: failureHandoff,
     };
   }
 
@@ -2058,9 +2636,74 @@ export class AgentPmService {
     actor: AuthActor,
   ): { run: AgentRunDTO; task: TaskDTO; report: RunReportDTO } {
     assertRole(actor, ['admin', 'orchestrator', 'worker']);
-    const data = parseOrThrow(SubmitRunReportSchema, input);
-    assertNoSecrets(data, 'run report');
+    assertNoSecrets(input, 'run report');
 
+    const parsed = SubmitRunReportSchema.safeParse(input);
+    if (!parsed.success) {
+      const missingSections = Array.from(
+        new Set(
+          parsed.error.issues
+            .map((issue) => (issue.path.length > 0 ? String(issue.path[0]) : 'report'))
+            .filter(Boolean),
+        ),
+      );
+      const issueSummary = parsed.error.issues
+        .slice(0, 6)
+        .map((issue) => `${issue.path.length > 0 ? issue.path.join('.') : 'report'}: ${issue.message}`)
+        .join('; ');
+
+      let synthesizedHandoff: FailureHandoffDTO | null = null;
+      const now = nowIso();
+      const existingRun = this.db
+        .prepare('SELECT * FROM agent_runs WHERE id = ?')
+        .get(runId) as Row | undefined;
+
+      if (existingRun) {
+        const projectId = String(existingRun.project_id);
+        assertProjectAccess(actor, projectId);
+        if (isActiveRunStatus(String(existingRun.status))) {
+          const rawSummary =
+            input && typeof input === 'object' && typeof (input as Row).summary === 'string'
+              ? String((input as Row).summary).trim()
+              : '';
+          const errorText = rawSummary
+            ? `Incomplete structured run report (missing/invalid: ${missingSections.join(', ')}): ${issueSummary} | summary_excerpt=${rawSummary.slice(0, 200)}`
+            : `Incomplete structured run report (missing/invalid: ${missingSections.join(', ')}): ${issueSummary}`;
+
+          synthesizedHandoff = withImmediateTransaction(this.db, () => {
+            const runRow = this.requireRunRow(runId);
+            const taskRow = this.requireTaskRow(String(runRow.task_id));
+            const project = toProjectDTO(this.requireProjectRow(projectId));
+            return upsertFailureHandoffInTx(this.db, {
+              runRow,
+              taskRow,
+              projectMaxRetries: project.max_retries,
+              trigger: 'incomplete_report',
+              errorText,
+              noHandoff: true,
+              missingSections,
+              now,
+              actorRole: actor.role,
+              actorName: actor.name,
+              actorUserId: actor.user_id,
+            });
+          });
+        }
+      }
+
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        'Invalid request payload: missing required structured run report sections',
+        {
+          issues: parsed.error.issues,
+          missing_sections: missingSections,
+          ...(synthesizedHandoff ? { failure_handoff: synthesizedHandoff } : {}),
+        },
+      );
+    }
+
+    const data = parsed.data;
     const now = nowIso();
     let reportId = '';
     let taskId = '';
@@ -2094,6 +2737,11 @@ export class AgentPmService {
            VALUES (?, ?, ?, ?, ?)`,
         )
         .run(reportId, runId, taskId, JSON.stringify(data), now);
+
+      // Clear any earlier incomplete_report fallback handoff now that a complete report succeeded.
+      this.db
+        .prepare("DELETE FROM run_failure_handoffs WHERE run_id = ? AND trigger = 'incomplete_report'")
+        .run(runId);
 
       this.db
         .prepare(
@@ -3764,7 +4412,7 @@ export function markStaleRuns(db: Db): string[] {
     const placeholders = ACTIVE_RUN_STATUSES.map(() => '?').join(',');
     const rows = db
       .prepare(
-        `SELECT id, project_id, task_id, task_key, status, lease_expires_at
+        `SELECT *
          FROM agent_runs
          WHERE status IN (${placeholders}) AND lease_expires_at < ?`,
       )
@@ -3773,11 +4421,38 @@ export function markStaleRuns(db: Db): string[] {
     const updateStmt = db.prepare("UPDATE agent_runs SET status = 'stale' WHERE id = ?");
     for (const r of rows) {
       const id = String(r.id);
+      const projectId = String(r.project_id);
+      const taskId = String(r.task_id);
       updateStmt.run(id);
       expiredIds.push(id);
+
+      const existingHandoff = db
+        .prepare('SELECT id FROM run_failure_handoffs WHERE run_id = ?')
+        .get(id);
+      if (!existingHandoff) {
+        const taskRow = db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as Row | undefined;
+        const projRow = db
+          .prepare('SELECT max_retries FROM projects WHERE id = ?')
+          .get(projectId) as { max_retries?: number } | undefined;
+        if (taskRow) {
+          const noteSuffix = r.phase_note ? `; last_note=${String(r.phase_note)}` : '';
+          upsertFailureHandoffInTx(db, {
+            runRow: r,
+            taskRow,
+            projectMaxRetries: Number(projRow?.max_retries ?? 2),
+            trigger: 'stale_detected',
+            errorText: `Run lease expired in status "${String(r.status)}" without structured report (lease_expires_at=${String(r.lease_expires_at)})${noteSuffix}`,
+            noHandoff: true,
+            now,
+            actorRole: 'system',
+            actorName: 'stale-sweeper',
+          });
+        }
+      }
+
       recordEvent(db, {
-        project_id: String(r.project_id),
-        task_id: String(r.task_id),
+        project_id: projectId,
+        task_id: taskId,
         task_key: String(r.task_key),
         run_id: id,
         actor_role: 'system',

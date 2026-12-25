@@ -1,7 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import {
+  AbortRunSchema,
   AcceptanceCriterionSchema,
+  AndonScopeSchema,
   ArtifactKindSchema,
   BuildResultSchema,
   ClaimTaskSchema,
@@ -277,19 +279,22 @@ export function createMcpServer(
   server.registerTool(
     'submit_run_report',
     {
-      description: 'Submit the strict structured worker run report and move the task to in_audit. Rejects leaked secrets with 422.',
+      description:
+        'Submit the strict structured worker run report and move the task to in_audit. Rejects leaked secrets with 422. If required structured sections are missing, atomically persists a synthetic failure_handoff before returning 400 VALIDATION_ERROR.',
       inputSchema: {
         run_id: z.string().min(1),
-        summary: z.string().min(10).max(5000),
-        conversation_id: z.string().min(1).max(200),
-        requirement_matrix: z.array(RequirementMatrixItemSchema).min(1),
-        implementation_diffs: z.array(ImplementationDiffSchema),
-        no_diff_confirmed: z.boolean(),
-        build_results: z.array(BuildResultSchema).min(1),
-        test_results: z.array(TestResultSchema).min(1),
-        diff_summary: z.object({
-          repos: z.array(RepoDiffSummarySchema),
-        }),
+        summary: z.string().max(5000).optional(),
+        conversation_id: z.string().max(200).optional(),
+        requirement_matrix: z.array(RequirementMatrixItemSchema).optional(),
+        implementation_diffs: z.array(ImplementationDiffSchema).optional(),
+        no_diff_confirmed: z.boolean().optional(),
+        build_results: z.array(BuildResultSchema).optional(),
+        test_results: z.array(TestResultSchema).optional(),
+        diff_summary: z
+          .object({
+            repos: z.array(RepoDiffSummarySchema),
+          })
+          .optional(),
         device_test_checklist: z.array(z.string()).optional(),
       },
     },
@@ -333,7 +338,8 @@ export function createMcpServer(
   server.registerTool(
     'recover_stale_run',
     {
-      description: 'Mark a stale/stuck run as recovered and release the task lock to ready or blocked (admin/orchestrator only).',
+      description:
+        'Mark a stale/stuck run as recovered, atomically persist a synthetic failure_handoff, and release the task lock to ready or blocked (admin/orchestrator only).',
       inputSchema: {
         run_id: z.string().min(1),
         ...RecoverStaleRunSchema.shape,
@@ -341,6 +347,62 @@ export function createMcpServer(
     },
     async ({ run_id, ...input }) =>
       runTool(() => service.recoverStaleRun(run_id, input, actor)),
+  );
+
+  // 12b. abort_run
+  server.registerTool(
+    'abort_run',
+    {
+      description:
+        'Abort an active/stale run that terminated abnormally without a structured report, atomically persisting a synthetic failure_handoff and releasing the task lock.',
+      inputSchema: {
+        run_id: z.string().min(1),
+        ...AbortRunSchema.shape,
+      },
+    },
+    async ({ run_id, ...input }) => runTool(() => service.abortRun(run_id, input, actor)),
+  );
+
+  // 12c. Andon (Stop-the-line) tools
+  server.registerTool(
+    'raise_andon',
+    {
+      description:
+        'Pull the global or project-level Andon stop-the-line cord to halt new task/test claims (409 ANDON_ACTIVE) while allowing running work to finish cleanly. Requires non-empty reason (truncated to <=500 chars).',
+      inputSchema: {
+        scope: AndonScopeSchema.optional(),
+        project_id: z.string().trim().min(1).max(60).optional(),
+        reason: z.string(),
+        source_run_id: z.string().trim().min(1).max(120).optional(),
+      },
+    },
+    async (input) => runTool(() => service.raiseAndon(input, actor)),
+  );
+
+  server.registerTool(
+    'clear_andon',
+    {
+      description:
+        'Clear an active global or project-level Andon cord to resume new task/test claims. Admin/orchestrator only (workers receive 403 FORBIDDEN).',
+      inputSchema: {
+        scope: AndonScopeSchema.optional(),
+        project_id: z.string().trim().min(1).max(60).optional(),
+        note: z.string().max(1000).optional(),
+      },
+    },
+    async (input) => runTool(() => service.clearAndon(input, actor)),
+  );
+
+  server.registerTool(
+    'get_andon_status',
+    {
+      description:
+        'Query current global and optional project-level Andon stop-the-line state.',
+      inputSchema: {
+        project_id: z.string().trim().min(1).max(60).optional(),
+      },
+    },
+    async ({ project_id }) => runTool(() => service.getAndonStatus(project_id, actor)),
   );
 
   // 13. list_submissions

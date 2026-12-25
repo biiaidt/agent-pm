@@ -256,6 +256,51 @@ CREATE INDEX IF NOT EXISTS idx_submissions_submitted_by
 
 CREATE INDEX IF NOT EXISTS idx_submission_attachments_submission_id
   ON submission_attachments(submission_id);
+
+CREATE TABLE IF NOT EXISTS andon_states (
+  scope_key TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  project_id TEXT,
+  active INTEGER NOT NULL DEFAULT 0,
+  reason TEXT,
+  raised_by TEXT,
+  raised_at TEXT,
+  cleared_at TEXT,
+  cleared_by TEXT,
+  source_run_id TEXT,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS run_failure_handoffs (
+  id TEXT PRIMARY KEY,
+  run_id TEXT NOT NULL UNIQUE,
+  task_id TEXT NOT NULL,
+  task_key TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  trigger TEXT NOT NULL,
+  failure_mode TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  last_activity TEXT NOT NULL,
+  truncated_error TEXT,
+  suggested_next_steps_json TEXT NOT NULL DEFAULT '[]',
+  missing_sections_json TEXT NOT NULL DEFAULT '[]',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER NOT NULL DEFAULT 2,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_andon_states_project_active
+  ON andon_states(project_id, active);
+
+CREATE INDEX IF NOT EXISTS idx_run_failure_handoffs_task_created
+  ON run_failure_handoffs(task_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_run_failure_handoffs_project_created
+  ON run_failure_handoffs(project_id, created_at DESC);
 `;
 
 /**

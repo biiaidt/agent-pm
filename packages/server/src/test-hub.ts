@@ -71,6 +71,7 @@ import {
   type UnlinkedFailedExecutionSnapshotDTO,
   type WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
+import { assertAndonNotActive } from './andon.js';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
 import { HttpError } from './errors.js';
@@ -2681,6 +2682,7 @@ export class TestHubService {
     const caps = data.capabilities ? new Set(data.capabilities) : null;
 
     return withImmediateTransaction(this.db, (): ClaimTestCaseResponse => {
+      assertAndonNotActive(this.db, String(initial.project_id));
       const now = nowIso();
       const nowMs = Date.parse(now);
       this.recoverExpiredInTx({ run_id: runId }, now, null);
