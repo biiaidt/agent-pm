@@ -9,8 +9,9 @@ TypeScript npm workspaces monorepo requiring **Node.js >= 24.0.0** (uses native 
 - `packages/shared` (`@agent-pm/shared`) — Zod schemas, state machine, redaction/secret scanner, failure handoff, dedupe, and Test Hub contracts.
 - `packages/server` (`@agent-pm/server`) — Hono REST API, `node:sqlite` WAL store, MCP Streamable HTTP (`/mcp`, 46 tools), static Web UI host, and all automated tests (`packages/server/test/*.test.ts`).
 - `packages/web` (`@agent-pm/web`) — React 19 + Vite + Tailwind v4 dual-workbench SPA.
-- `skills/` — Bundled `agent-pm`, `agent-pm-loop`, and `agent-pm-ticket` skills + `ticket-cli.mjs`.
+- `skills/` — Bundled `agent-pm`, `agent-pm-loop`, `agent-pm-ticket`, and `continual-learning` skills + zero-dependency CLIs (`ticket-cli.mjs`, `continual-learning.mjs`).
 - `scripts/` — Agent-safe local helpers (`run-focused-test.mjs`, `start-isolated.mjs`, `health-check.mjs`).
+- `PROJECT_MEMORY.md` — Controlled long-term memory entry maintained incrementally by `continual-learning` (`## Learned User Preferences` & `## Learned Workspace Facts`, hard-capped at `<= 12` plain bullets each).
 
 **Dependency order**: `packages/server` and `packages/web` import `@agent-pm/shared` via its compiled `dist/index.js` and `dist/index.d.ts`. Always build `@agent-pm/shared` before running server/web typecheck or tests (handled automatically by `npm run typecheck`, `npm test`, `npm run test:file`, and `npm run start:isolated`).
 

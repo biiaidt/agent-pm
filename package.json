@@ -22,6 +22,7 @@
     "start": "npm run -w @agent-pm/server start",
     "start:isolated": "node scripts/start-isolated.mjs",
     "health": "node scripts/health-check.mjs",
+    "continual-learning": "node skills/continual-learning/scripts/continual-learning.mjs",
     "test": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server test",
     "test:file": "node scripts/run-focused-test.mjs",
     "test:coverage": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server test:coverage",

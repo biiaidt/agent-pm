@@ -19,6 +19,7 @@
 - **Andon 止损绳与合成失败交接（APM-19）**：支持全局与项目级紧急停线（拉闸后新 `claim_task` / `claim_next_test_case` 返回 `409 ANDON_ACTIVE`，在跑任务可正常收尾），双工作台顶部实时呈现止损横幅并提供管理员一键拉闸与二次确认解除；任务超时回收、异常中止或缺段报告自动生成持久化 `failure_handoff`（`oom > cap-hit > tool-error > network-drop > no-handoff > unknown` 分类与差异化 `suggested_next_steps[]`）。
 - **脱敏审计、量化基线对账与五级验证门禁（APM-20）**：在 `422 SECRET_LEAK_DETECTED` 硬门禁外提供自动脱敏审计引擎（`redaction_reasons[]`）、任务量化基线声明（`measurements_spec`）与沙盒独立复测对账表（`claimed` vs `measured`、`drift_fraction`），以及五级验证信号（`live-ui-verified` / `unit-test-verified` / `type-check-only` / `verifier-blocked` / `verifier-failed`）反伪装拦截（UI 任务禁止凭 `type-check-only` 放行）。
 - **问题收件箱（Submission）与 Benny 报障分拣闭环（APM-21）**：支持不可变 `source_coordinates`（按 `permalink` 幂等）、四档多维查重（`confident_duplicate` 自动追加来源并递增 `recurrence_count` 阻止重复建单）、`triage_category` / 回执标签、双次独立实证复现门禁（`repro_gate` 7 态状态机 + `repro_attempts[]` 证据附件）及回执失败原子补偿回滚（`compensate_submission`）。
+- **长期记忆增量自动维护引擎（APM-24）**：内置零依赖跨平台 `continual-learning` CLI 与 Skill（`skills/continual-learning/`），支持 0-Token 节流状态机（默认 `min_turns >= 10` / `min_minutes >= 120` / `mtime` 推进 + 24h Trial 自动过期回退）、增量 `mtime` 索引（自动清理已删源文件）、受控合并协议（`## Learned User Preferences` 与 `## Learned Workspace Facts` 各硬顶 `<= 12` 条纯列表、同主题原位更新、语义去重、无净新增精确返回 `No high-signal memory updates.` 不改文档）、APM-20 脱敏与严格 `project_id` 作用域隔离、`--dry-run` 预览及 `upsert_project_context` 更新候选生成。
 - **内置 MCP Streamable HTTP（`/mcp`，46 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
 
 ## 环境要求
@@ -121,16 +122,17 @@ npm run build && npm test   # 完整构建与全量回归（test 自动确保 sh
 
 ## 内置 Skills 与 30 秒长期循环
 
-仓库 `skills/` 目录提供三套可直接跨机复用的 Skill：
+仓库 `skills/` 目录提供四套可直接跨机复用的 Skill：
 - `agent-pm`：`agent-pm` 控制面完整协同协议（双角色 MCP/REST 连接解析、渐进式上下文、问题收件箱 AI 分拣流程、Worker 自编译自测与差异报告模板、无代码审查三轴审计规范、Test Hub AI 跑测 Worker 协议与自动修复循环）。
 - `agent-pm-loop`：基于 `schedule(DurationSeconds=30, TimerCondition="any")` 自续期定时器的 30 秒长期自治巡检与调度循环（子 Agent 完工零延迟唤醒、Test Hub 阻断失败建单与多轮重测推进、落盘 `scratch/loop-state.json` 抗 `/compact`、静默心跳保洁）。
 - `agent-pm-ticket`：面向 **Hermes / 飞书机器人 / 外部提单、分拣与发版测试管理 Agent** 的轻量技能（自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持建单并透传 `source_submission_id` / `source_test_*`、查态势［含 `waiting_human_executions`］、问题收件箱查询/审核回写、Test Hub 用例套件导入导出/Base+Variant 派生预览 `test-suite-preview`/按 `--variant`/`--scope`/`--spec-ref` 发起与重测/查状态与检查点统计/人工挂起与恢复 `test-execution-pause` & `test-execution-resume`/双向关联缺陷单/查版本谱系，以及转达真机反馈；不执行业务代码、不抢研发 Run、不审计）。
+- `continual-learning`：跨项目长期记忆增量自动维护底座（自带零依赖 Node CLI `scripts/continual-learning.mjs` 与 `references/agents-memory-updater.md`，支持 `agentpm` / `scenevoca` / `uninstaller` 按 `project_id` 严格隔离运行、0-Token 节流与 `mtime` 增量索引、24h Trial 自动回退、`<= 12` 条受控合并、APM-20 脱敏拦截与 `upsert_project_context` 提案生成）。
 
 在另一台机器（Mac / Windows）安装到全局技能目录：
 
 ```bash
 # Antigravity
-cp -R skills/agent-pm skills/agent-pm-loop skills/agent-pm-ticket ~/.gemini/config/skills/
+cp -R skills/agent-pm skills/agent-pm-loop skills/agent-pm-ticket skills/continual-learning ~/.gemini/config/skills/
 
 # Hermes（如已部署 Hermes）
 cp -R skills/agent-pm-ticket ~/.hermes/skills/productivity/
