@@ -46,6 +46,34 @@ const VALID_REPRO_GATE_STATES = new Set([
 ]);
 const VALID_COMPENSATE_ROLLBACK_STATUSES = new Set(['pending_review', 'in_review']);
 const VALID_MEASUREMENTS_ACTIONS = new Set(['get', 'check', 'record', 'audit-gate']);
+const VALID_KNOWLEDGE_KINDS = new Set([
+  'redline',
+  'topology',
+  'pitfall',
+  'decision',
+  'playbook',
+  'glossary',
+]);
+const VALID_KNOWLEDGE_CATEGORIES = new Set([
+  'architecture',
+  'requirements',
+  'repo_map',
+  'testing',
+  'redlines',
+  'other',
+]);
+const VALID_KNOWLEDGE_STATUSES = new Set(['active', 'deprecated', 'all']);
+const VALID_KNOWLEDGE_PROPOSAL_ACTIONS = new Set(['create', 'update', 'deprecate']);
+const VALID_KNOWLEDGE_PROPOSAL_STATUSES = new Set([
+  'pending',
+  'approved',
+  'rejected',
+  'withdrawn',
+  'all',
+]);
+const VALID_KNOWLEDGE_DECISIONS = new Set(['approve', 'reject']);
+const VALID_PACK_FORMATS = new Set(['json', 'pretty', 'text']);
+const KNOWLEDGE_SLUG_RE = /^[a-z0-9][a-z0-9-_]{0,63}$/;
 const SUBCOMMAND_VERBS = new Set(['andon', 'repro', 'measurements']);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -86,6 +114,10 @@ function parseArgs(argv) {
     'step',
     'evidence',
     'task-key',
+    'slug',
+    'tag',
+    'module',
+    'source-task-key',
   ]);
   const boolFlags = new Set([
     'json-stdin',
@@ -95,6 +127,7 @@ function parseArgs(argv) {
     'dry-run',
     'yes',
     'force',
+    'pretty',
   ]);
   const optionalBoolFlags = new Set([
     'prune',
@@ -105,6 +138,7 @@ function parseArgs(argv) {
     'reproduced',
     'require-repro-gate',
     'execute',
+    'include-content',
   ]);
 
   for (let i = startIdx; i < argv.length; i++) {
@@ -418,6 +452,138 @@ function parseNonNegIntFlag(val, name, { min = 0, max = Number.MAX_SAFE_INTEGER 
   return n;
 }
 
+function lastFlagValue(val) {
+  if (Array.isArray(val)) {
+    return val.length > 0 ? String(val[val.length - 1]) : undefined;
+  }
+  return val === undefined ? undefined : String(val);
+}
+
+function renderProgressBar(used, allocated, width = 20) {
+  const safeUsed = Math.max(0, Number(used) || 0);
+  const safeAlloc = Math.max(0, Number(allocated) || 0);
+  const ratio = safeAlloc > 0 ? Math.min(1, safeUsed / safeAlloc) : safeUsed > 0 ? 1 : 0;
+  const filled = Math.round(ratio * width);
+  const pct = safeAlloc > 0 ? Math.round((safeUsed / safeAlloc) * 100) : 0;
+  return {
+    bar: `[${'#'.repeat(filled)}${'-'.repeat(Math.max(0, width - filled))}]`,
+    percent: pct,
+    used: safeUsed,
+    allocated: safeAlloc,
+  };
+}
+
+function formatKnowledgePackVisualization(pack) {
+  const budget = pack.budget || {};
+  const maxChars = Number(pack.max_chars || budget.max_chars || 8000);
+  const totalUsed = Number(pack.total_chars ?? budget.total_used ?? 0);
+
+  const totalBar = renderProgressBar(totalUsed, maxChars, 24);
+  const l0Bar = renderProgressBar(budget.l0?.used ?? 0, budget.l0?.allocated ?? 0, 18);
+  const l1Bar = renderProgressBar(budget.l1?.used ?? 0, budget.l1?.allocated ?? 0, 18);
+  const l2Alloc = budget.l2?.effective_allocated ?? budget.l2?.base_allocated ?? 0;
+  const l2Bar = renderProgressBar(budget.l2?.used ?? 0, l2Alloc, 18);
+  const l3Bar = renderProgressBar(budget.l3?.used ?? 0, budget.l3?.allocated ?? 0, 18);
+
+  const l0Entries = Array.isArray(pack.l0_redlines?.entries) ? pack.l0_redlines.entries : [];
+  const projectRedlines = Array.isArray(pack.l0_redlines?.project_redlines)
+    ? pack.l0_redlines.project_redlines
+    : [];
+  const dedupRedlines = Number(pack.l0_redlines?.deduplicated_project_redlines_count ?? 0);
+  const l1Entries = Array.isArray(pack.l1_topology) ? pack.l1_topology : [];
+  const l2Entries = Array.isArray(pack.l2_relevant) ? pack.l2_relevant : [];
+  const l3Cards = Array.isArray(pack.l3_index) ? pack.l3_index : [];
+  const truncatedSlugs = Array.isArray(pack.truncated_slugs) ? pack.truncated_slugs : [];
+  const omittedSlugs = Array.isArray(pack.omitted_slugs) ? pack.omitted_slugs : [];
+  const omittedCount = Number(pack.omitted_count ?? omittedSlugs.length);
+
+  const summaryLine = `Knowledge Pack [${pack.project_id}${pack.task_key ? ` / ${pack.task_key}` : ''}] ${totalBar.bar} ${totalUsed}/${maxChars} chars (${totalBar.percent}%) | mode=${pack.fallback_mode || 'unknown'} | truncated=${truncatedSlugs.length} | omitted=${omittedCount}`;
+
+  const lines = [
+    summaryLine,
+    `Matched Repos: ${Array.isArray(pack.matched_repos) && pack.matched_repos.length > 0 ? pack.matched_repos.join(', ') : '(none -> global relevance fallback)'}`,
+    '',
+    'Layer Budget Breakdown:',
+    `  L0 Redlines : ${l0Bar.bar} ${String(l0Bar.used).padStart(5)} / ${String(l0Bar.allocated).padEnd(5)} chars (${String(l0Bar.percent).padStart(3)}%) | entries=${l0Entries.length}, project_redlines=${projectRedlines.length} (deduped=${dedupRedlines})`,
+    `  L1 Topology : ${l1Bar.bar} ${String(l1Bar.used).padStart(5)} / ${String(l1Bar.allocated).padEnd(5)} chars (${String(l1Bar.percent).padStart(3)}%) | entries=${l1Entries.length}`,
+    `  L2 Relevant : ${l2Bar.bar} ${String(l2Bar.used).padStart(5)} / ${String(l2Bar.allocated).padEnd(5)} chars (${String(l2Bar.percent).padStart(3)}%) | entries=${l2Entries.length} (base=${budget.l2?.base_allocated ?? 0} + rollover=${budget.l2?.rollover ?? 0})`,
+    `  L3 Index    : ${l3Bar.bar} ${String(l3Bar.used).padStart(5)} / ${String(l3Bar.allocated).padEnd(5)} chars (${String(l3Bar.percent).padStart(3)}%) | cards=${l3Cards.length}`,
+  ];
+
+  const appendEntryList = (heading, items) => {
+    if (!items.length) return;
+    lines.push('', heading);
+    for (const item of items) {
+      const truncBadge = item.truncated ? ' [TRUNCATED]' : '';
+      const scoreBadge =
+        typeof item.relevance_score === 'number' && item.relevance_score > 0
+          ? ` score=${item.relevance_score}`
+          : '';
+      lines.push(
+        `  - ${item.slug} (${item.kind}, P${item.priority}, ${item.content_chars}c${scoreBadge})${truncBadge}: ${item.one_liner || item.title}`,
+      );
+    }
+  };
+
+  appendEntryList('L0 Redlines Entries:', l0Entries);
+  appendEntryList('L1 Topology Entries:', l1Entries);
+  appendEntryList('L2 Relevant Entries:', l2Entries);
+  if (l3Cards.length > 0) {
+    lines.push('', 'L3 Index-Only Cards (Hop-2 expandable):');
+    for (const card of l3Cards) {
+      lines.push(
+        `  - ${card.slug} (${card.kind}, P${card.priority}, full=${card.content_chars}c): ${card.one_liner || card.title}`,
+      );
+    }
+  }
+
+  lines.push(
+    '',
+    'Truncation & Omission Summary:',
+    `  Summary   : ${pack.truncation_summary || 'No truncation or omission.'}`,
+    `  Truncated : ${truncatedSlugs.length > 0 ? truncatedSlugs.join(', ') : '(none)'}`,
+    `  Omitted   : ${omittedCount > 0 ? `${omittedCount} (${omittedSlugs.join(', ')})` : '0'}`,
+  );
+
+  const expandableSlugs = [...new Set([...truncatedSlugs, ...omittedSlugs, ...l3Cards.map((c) => c.slug)])];
+  if (expandableSlugs.length > 0) {
+    const sample = expandableSlugs.slice(0, 2).map((s) => `--slug ${s}`).join(' ');
+    lines.push(
+      '',
+      `Hop-2 Expand Hint: node ticket-cli.mjs knowledge-search --project ${pack.project_id} ${sample} --include-content true --json`,
+    );
+  }
+
+  return {
+    summary_line: summaryLine,
+    budget_bars: {
+      total: totalBar,
+      l0: l0Bar,
+      l1: l1Bar,
+      l2: {
+        ...l2Bar,
+        base_allocated: budget.l2?.base_allocated ?? 0,
+        rollover: budget.l2?.rollover ?? 0,
+      },
+      l3: l3Bar,
+    },
+    layers: {
+      l0_slugs: l0Entries.map((e) => e.slug),
+      l1_slugs: l1Entries.map((e) => e.slug),
+      l2_slugs: l2Entries.map((e) => e.slug),
+      l3_slugs: l3Cards.map((e) => e.slug),
+    },
+    truncation_report: {
+      truncated_count: truncatedSlugs.length,
+      truncated_slugs: truncatedSlugs,
+      omitted_count: omittedCount,
+      omitted_slugs: omittedSlugs,
+      truncation_summary: pack.truncation_summary || '',
+    },
+    rendered_text: `${lines.join('\n')}\n`,
+  };
+}
+
 function printUsage() {
   process.stdout.write(`agent-pm ticket-cli.mjs (zero-dependency cross-agent CLI)
 
@@ -484,6 +650,27 @@ Usage:
                                  [--rollback-status pending_review|in_review] [--dry-run] [--json-stdin] [--json]
   node ticket-cli.mjs measurements <get|check|record|audit-gate> --run-id RUN_ID [--cwd DIR]
                                                                  [--file JSON_FILE] [--json-stdin] [--json]
+  node ticket-cli.mjs knowledge-search [--project ID] [--query STR] [--kind KIND] [--category CAT]
+                                       [--status active|deprecated|all] [--slug SLUG]... [--tag TAG]...
+                                       [--repo REPO]... [--module MOD]... [--include-content [true|false]]
+                                       [--limit 1..200] [--json]
+  node ticket-cli.mjs knowledge-pack (--task TASK_KEY | [--project ID]) [--query STR] [--repo REPO]...
+                                     [--module MOD]... [--max-chars N] [--pretty | --format json|pretty|text]
+                                     [--out JSON_FILE] [--json]
+  node ticket-cli.mjs knowledge-propose [--project ID] --action create|update|deprecate --slug SLUG --rationale STR
+                                        [--title STR] [--content STR | --content-file FILE] [--kind KIND]
+                                        [--category CAT] [--priority 0..3|P0..P3] [--one-liner STR] [--summary STR]
+                                        [--tag TAG]... [--repo REPO]... [--module MOD]... [--cap CAP]...
+                                        [--source-task-key KEY]... [--source-run-id RUN_ID] [--superseded-by SLUG]
+                                        [--file JSON_FILE | --json-stdin] [--dry-run] [--json]
+  node ticket-cli.mjs knowledge-proposals [--project ID] [--id PROPOSAL_ID] [--status pending|approved|rejected|withdrawn|all]
+                                          [--slug SLUG] [--limit 1..200] [--offset N] [--json]
+  node ticket-cli.mjs knowledge-review --id PROPOSAL_ID --decision approve|reject [--project ID] [--note STR]
+                                       [--title STR] [--content STR | --content-file FILE] [--kind KIND]
+                                       [--category CAT] [--priority 0..3|P0..P3] [--one-liner STR] [--summary STR]
+                                       [--tag TAG]... [--repo REPO]... [--module MOD]... [--cap CAP]...
+                                       [--source-task-key KEY]... [--superseded-by SLUG]
+                                       [--file JSON_FILE | --json-stdin] [--dry-run] [--json]
 
 Run 'node ticket-cli.mjs <command> --help' for layered subcommand options and concrete examples.
 
@@ -627,6 +814,152 @@ Examples:
   node ticket-cli.mjs measurements record --run-id run-123 --file ./checks.json --json
   node ticket-cli.mjs measurements audit-gate --run-id run-123 --json
 `,
+  'knowledge-search': `Usage:
+  node ticket-cli.mjs knowledge-search [--project <ID>] [options]
+
+Description:
+  Hybrid FTS5 trigram (>=3 code points) + parameterized LIKE (1-2 CJK/short chars)
+  search over project knowledge entries. Defaults to --include-content false (Hop-1
+  lightweight cards + snippets); pass --include-content true for Hop-2 full Markdown.
+
+Options:
+  --project <ID>                  Target project ID (uses default_project if omitted)
+  --query <STR>                   Hybrid EN/CJK search query (max 500 chars)
+  --kind <KIND>                   Filter: redline|topology|pitfall|decision|playbook|glossary
+  --category <CAT>                Filter: architecture|requirements|repo_map|testing|redlines|other
+  --status <STATUS>               Filter: active|deprecated|all (default: active)
+  --slug <SLUG>                   Exact slug filter (repeatable)
+  --tag <TAG>                     Tag filter (repeatable)
+  --repo <REPO>                   applies_to.repos filter (repeatable)
+  --module <MOD>                  applies_to.modules filter (repeatable)
+  --include-content [true|false]  Include full Markdown content (default: false for Hop-1 cards)
+  --limit <1..200>                Max results to return
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs knowledge-search --project agentpm --query "隔离端口 3200" --json
+  node ticket-cli.mjs knowledge-search --project agentpm --kind pitfall --repo agent-pm --json
+  node ticket-cli.mjs knowledge-search --project agentpm --slug isolated-redlines --include-content true --json
+`,
+  'knowledge-pack': `Usage:
+  node ticket-cli.mjs knowledge-pack --task <TASK_KEY> [options]
+  node ticket-cli.mjs knowledge-pack --project <ID> [--query <STR>] [options]
+
+Description:
+  Debug & inspect the strictly budgeted 4-layer task knowledge pack (L0 20% redlines,
+  L1 30% topology/repo core, L2 35%+rollover relevant, L3 15% index-only cards) with
+  budget bar & truncation/omission visualization. Replaces heavy Web Pack Preview dialogs.
+
+Options:
+  --task <TASK_KEY>               Target task key (aliases: --task-key, --key)
+  --project <ID>                  Target project ID (required if --task omitted)
+  --query <STR>                   Optional extra relevance query
+  --repo <REPO>                   Target repo filter (repeatable)
+  --module <MOD>                  Target module filter (repeatable)
+  --max-chars <N>                 Character budget (default 8000, server clamps 1000..16000)
+  --pretty                        Print visual terminal budget bars & truncation summary
+  --format <json|pretty|text>     Output format (default: json)
+  --out <JSON_FILE>               Optionally save raw pack JSON to file
+  --json                          Emit machine-readable JSON with embedded visualization (default)
+
+Examples:
+  node ticket-cli.mjs knowledge-pack --task APM-27 --max-chars 8000 --pretty
+  node ticket-cli.mjs knowledge-pack --project agentpm --query "FTS5 搜索" --repo agent-pm --max-chars 4000 --json
+  node ticket-cli.mjs knowledge-pack --task APM-27 --out /tmp/pack-apm27.json --json
+`,
+  'knowledge-propose': `Usage:
+  node ticket-cli.mjs knowledge-propose --action <create|update|deprecate> --slug <SLUG> --rationale <STR> [options]
+
+Description:
+  Submit an isolated knowledge base proposal into knowledge_proposals (never mutates
+  active project_contexts directly). Allowed for worker/orchestrator/admin; member 403.
+  Enforces APM-20 secret scan (422), (project_id, target_slug) dedupe (409), and quotas.
+
+Options:
+  --project <ID>                  Target project ID (uses default_project if omitted)
+  --action <ACTION>               Required: create | update | deprecate
+  --slug <SLUG>                   Required target slug matching ^[a-z0-9][a-z0-9-_]{0,63}$ (alias: --target-slug)
+  --rationale <STR>               Required rationale explaining why this change is needed
+  --title <STR>                   Entry title (required when --action create)
+  --content <STR>                 Markdown body (required for create/update)
+  --content-file <FILE>           Read Markdown body from a local file
+  --kind <KIND>                   redline|topology|pitfall|decision|playbook|glossary
+  --category <CAT>                architecture|requirements|repo_map|testing|redlines|other
+  --priority <0..3|P0..P3>        Priority 0 (highest) to 3
+  --one-liner <STR>               Concise index one-liner (<=140 chars)
+  --summary <STR>                 Summary (<=500 chars)
+  --tag <TAG>                     Tag (repeatable)
+  --repo <REPO>                   applies_to.repos entry (repeatable)
+  --module <MOD>                  applies_to.modules entry (repeatable)
+  --cap <CAP>                     applies_to.capabilities entry (repeatable)
+  --source-task-key <KEY>         Originating task key (repeatable)
+  --source-run-id <RUN_ID>        Originating agent run UUID (subject to <=5 proposals/run quota)
+  --superseded-by <SLUG>          Replacement slug (useful with --action deprecate)
+  --file <JSON_FILE>              Read base proposal JSON from file (flags override)
+  --json-stdin                    Read base proposal JSON from stdin (flags override)
+  --dry-run                       Preview request payload without mutating server state
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs knowledge-propose --project agentpm --action create --slug fts5-quoting --title "FTS5 Quoting" --kind pitfall --priority P1 --repo agent-pm --rationale "Prevent syntax errors on hyphens" --content "Wrap >=3 char terms in double quotes." --json
+  node ticket-cli.mjs knowledge-propose --project agentpm --action deprecate --slug old-guide --superseded-by new-guide --rationale "Replaced by v2 guide" --dry-run --json
+`,
+  'knowledge-proposals': `Usage:
+  node ticket-cli.mjs knowledge-proposals [--project <ID>] [options]
+
+Description:
+  List project knowledge proposals (or fetch one by --id). Admin/orchestrator see all;
+  workers see only their own proposals; members receive 403.
+
+Options:
+  --project <ID>                  Target project ID (uses default_project if omitted)
+  --id <PROPOSAL_ID>              Optional single proposal UUID to inspect in detail
+  --status <STATUS>               Filter: pending|approved|rejected|withdrawn|all (default: pending)
+  --slug <SLUG>                   Filter by target_slug (alias: --target-slug)
+  --limit <1..200>                Page size (default 50)
+  --offset <N>                    Pagination offset (default 0)
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs knowledge-proposals --project agentpm --status pending --json
+  node ticket-cli.mjs knowledge-proposals --project agentpm --slug fts5-quoting --status all --json
+  node ticket-cli.mjs knowledge-proposals --project agentpm --id <PROPOSAL_UUID> --json
+`,
+  'knowledge-review': `Usage:
+  node ticket-cli.mjs knowledge-review --id <PROPOSAL_ID> --decision <approve|reject> [options]
+
+Description:
+  Approve or reject a pending knowledge proposal (admin/orchestrator ONLY; worker/member 403).
+  On approve, atomically updates project_contexts, records a revision, and syncs FTS5.
+
+Options:
+  --id <PROPOSAL_ID>              Required proposal UUID (alias: --proposal-id)
+  --project <ID>                  Optional project ID (uses project-scoped review endpoint when set)
+  --decision <approve|reject>     Required review decision
+  --note <STR>                    Review note (REQUIRED when --decision reject; alias: --review-note)
+  --title <STR>                   Optional override on approve
+  --content <STR>                 Optional Markdown override on approve
+  --content-file <FILE>           Read Markdown override from file on approve
+  --kind <KIND>                   Optional kind override on approve
+  --category <CAT>                Optional category override on approve
+  --priority <0..3|P0..P3>        Optional priority override on approve
+  --one-liner <STR>               Optional one-liner override on approve
+  --summary <STR>                 Optional summary override on approve
+  --tag <TAG>                     Optional tags override on approve (repeatable)
+  --repo <REPO>                   Optional applies_to.repos override on approve (repeatable)
+  --module <MOD>                  Optional applies_to.modules override on approve (repeatable)
+  --cap <CAP>                     Optional applies_to.capabilities override on approve (repeatable)
+  --source-task-key <KEY>         Optional source_task_keys addition on approve (repeatable)
+  --superseded-by <SLUG>          Optional superseded_by override on approve
+  --file <JSON_FILE>              Read base review JSON from file (flags override)
+  --json-stdin                    Read base review JSON from stdin (flags override)
+  --dry-run                       Preview review payload without mutating server state
+  --json                          Emit machine-readable JSON output (default)
+
+Examples:
+  node ticket-cli.mjs knowledge-review --project agentpm --id <PROPOSAL_UUID> --decision approve --note "Verified against APM-25" --json
+  node ticket-cli.mjs knowledge-review --id <PROPOSAL_UUID> --decision reject --note "Duplicates existing redline entry" --json
+`,
 };
 
 function printSubcommandHelp(command) {
@@ -748,6 +1081,7 @@ async function main() {
       capacity: snap.capacity,
       counts: snap.counts,
       pending_submissions_count: snap.pending_submissions_count ?? 0,
+      pending_knowledge_proposals_count: snap.pending_knowledge_proposals_count ?? 0,
       active_runs: (snap.active_runs || []).map((r) => ({
         run_id: r.id,
         task_key: r.task_key,
@@ -2320,6 +2654,509 @@ async function main() {
       );
       printJson({ ok: true, url: cfg.url, ...result });
     }
+  }
+
+  if (command === 'knowledge-search') {
+    const projectId = await resolveProjectId(cfg, flags.project);
+    const params = new URLSearchParams();
+
+    if (flags.query !== undefined) {
+      params.set('query', String(flags.query));
+    }
+    if (flags.kind !== undefined) {
+      const kind = String(flags.kind).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_KINDS.has(kind)) {
+        fail(
+          'INVALID_KNOWLEDGE_KIND',
+          `Invalid --kind "${flags.kind}". Use redline|topology|pitfall|decision|playbook|glossary.`,
+          { example: 'node ticket-cli.mjs knowledge-search --project agentpm --kind pitfall --json' },
+          2,
+        );
+      }
+      params.set('kind', kind);
+    }
+    if (flags.category !== undefined) {
+      const cat = String(flags.category).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_CATEGORIES.has(cat)) {
+        fail(
+          'INVALID_KNOWLEDGE_CATEGORY',
+          `Invalid --category "${flags.category}". Use architecture|requirements|repo_map|testing|redlines|other.`,
+          { example: 'node ticket-cli.mjs knowledge-search --project agentpm --category redlines --json' },
+          2,
+        );
+      }
+      params.set('category', cat);
+    }
+    if (flags.status !== undefined) {
+      const st = String(flags.status).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_STATUSES.has(st)) {
+        fail(
+          'INVALID_KNOWLEDGE_STATUS',
+          `Invalid --status "${flags.status}". Use active|deprecated|all.`,
+          { example: 'node ticket-cli.mjs knowledge-search --project agentpm --status active --json' },
+          2,
+        );
+      }
+      params.set('status', st);
+    }
+    if (Array.isArray(flags.slug) && flags.slug.length > 0) {
+      params.set('slugs', flags.slug.join(','));
+    }
+    if (Array.isArray(flags.tag) && flags.tag.length > 0) {
+      params.set('tags', flags.tag.join(','));
+    }
+    if (Array.isArray(flags.repo) && flags.repo.length > 0) {
+      params.set('repos', flags.repo.join(','));
+    }
+    if (Array.isArray(flags.module) && flags.module.length > 0) {
+      params.set('modules', flags.module.join(','));
+    }
+    // Default to Hop-1 lightweight cards (include_content=false) unless explicitly requested
+    const includeContent =
+      flags['include-content'] !== undefined
+        ? parseBoolFlag(flags['include-content'], false)
+        : false;
+    params.set('include_content', String(includeContent));
+
+    const limit = parseNonNegIntFlag(flags.limit, 'limit', { min: 1, max: 200 });
+    if (limit !== undefined) {
+      params.set('limit', String(limit));
+    }
+
+    const qs = params.toString();
+    const data = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/contexts${qs ? `?${qs}` : ''}`,
+    );
+    const contexts = Array.isArray(data?.contexts) ? data.contexts : [];
+    printJson({
+      ok: true,
+      url: cfg.url,
+      project_id: projectId,
+      include_content: includeContent,
+      count: contexts.length,
+      contexts,
+    });
+  }
+
+  if (command === 'knowledge-pack') {
+    const taskKey = String(flags.task || flags['task-key'] || flags.key || '').trim();
+    const explicitProject = flags.project ? String(flags.project).trim() : '';
+    let format = String(flags.format || (flags.pretty ? 'pretty' : 'json')).trim().toLowerCase();
+    if (flags.json && !flags.pretty && flags.format === undefined) {
+      format = 'json';
+    }
+    if (!VALID_PACK_FORMATS.has(format)) {
+      fail(
+        'INVALID_FORMAT',
+        `Invalid --format "${flags.format}". Use json|pretty|text.`,
+        { example: 'node ticket-cli.mjs knowledge-pack --task APM-27 --pretty' },
+        2,
+      );
+    }
+
+    const params = new URLSearchParams();
+    if (flags.query !== undefined) {
+      params.set('query', String(flags.query));
+    }
+    if (Array.isArray(flags.repo) && flags.repo.length > 0) {
+      params.set('target_repos', flags.repo.join(','));
+    }
+    if (Array.isArray(flags.module) && flags.module.length > 0) {
+      params.set('modules', flags.module.join(','));
+    }
+    if (flags['max-chars'] !== undefined) {
+      const maxChars = parseNonNegIntFlag(flags['max-chars'], 'max-chars', {
+        min: 1,
+        max: 1_000_000,
+      });
+      params.set('max_chars', String(maxChars));
+    }
+
+    let apiPath;
+    if (taskKey && !explicitProject) {
+      const qs = params.toString();
+      apiPath = `/api/tasks/${encodeURIComponent(taskKey)}/knowledge-pack${qs ? `?${qs}` : ''}`;
+    } else {
+      const projectId = await resolveProjectId(cfg, explicitProject);
+      if (taskKey) {
+        params.set('task_key', taskKey);
+      }
+      const qs = params.toString();
+      apiPath = `/api/projects/${encodeURIComponent(projectId)}/knowledge/pack${qs ? `?${qs}` : ''}`;
+    }
+
+    const pack = await apiRequest(cfg, apiPath);
+    const visualization = formatKnowledgePackVisualization(pack);
+
+    if (flags.out) {
+      const outPath = path.resolve(String(flags.out));
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, `${JSON.stringify(pack, null, 2)}\n`, 'utf8');
+    }
+
+    if (format === 'pretty' || format === 'text') {
+      process.stdout.write(visualization.rendered_text);
+      process.exit(0);
+    }
+
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...(flags.out ? { saved_to: path.resolve(String(flags.out)) } : {}),
+      pack,
+      visualization,
+    });
+  }
+
+  if (command === 'knowledge-propose') {
+    const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+    const basePayload =
+      flags['json-stdin'] || flags.file
+        ? readJsonInputFromFileOrStdin(flags, rawStdin)
+        : {};
+    if (!basePayload || typeof basePayload !== 'object' || Array.isArray(basePayload)) {
+      fail('INVALID_JSON', 'Input JSON must be an object', {}, 2);
+    }
+    const payload = { ...basePayload };
+    const projectId = await resolveProjectId(cfg, flags.project || payload.project_id);
+    delete payload.project_id;
+
+    if (flags.action !== undefined) {
+      payload.action = String(flags.action).trim().toLowerCase();
+    }
+    const slugVal = lastFlagValue(flags.slug) ?? (flags['target-slug'] !== undefined ? String(flags['target-slug']) : undefined);
+    if (slugVal !== undefined) {
+      payload.target_slug = slugVal.trim();
+    }
+    if (flags.rationale !== undefined) {
+      payload.rationale = String(flags.rationale);
+    }
+    if (flags.title !== undefined) {
+      payload.title = String(flags.title);
+    }
+    if (flags['content-file'] !== undefined) {
+      const contentPath = path.resolve(String(flags['content-file']));
+      if (!fs.existsSync(contentPath)) {
+        fail('FILE_NOT_FOUND', `Content file not found: ${contentPath}`, {}, 2);
+      }
+      payload.content = fs.readFileSync(contentPath, 'utf8');
+    }
+    if (flags.content !== undefined) {
+      payload.content = String(flags.content);
+    }
+    if (flags.kind !== undefined) {
+      const kind = String(flags.kind).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_KINDS.has(kind)) {
+        fail(
+          'INVALID_KNOWLEDGE_KIND',
+          `Invalid --kind "${flags.kind}". Use redline|topology|pitfall|decision|playbook|glossary.`,
+          { example: 'node ticket-cli.mjs knowledge-propose --help' },
+          2,
+        );
+      }
+      payload.kind = kind;
+    }
+    if (flags.category !== undefined) {
+      const cat = String(flags.category).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_CATEGORIES.has(cat)) {
+        fail(
+          'INVALID_KNOWLEDGE_CATEGORY',
+          `Invalid --category "${flags.category}". Use architecture|requirements|repo_map|testing|redlines|other.`,
+          { example: 'node ticket-cli.mjs knowledge-propose --help' },
+          2,
+        );
+      }
+      payload.category = cat;
+    }
+    if (flags.priority !== undefined) {
+      payload.priority = parsePriorityFlag(flags.priority);
+    }
+    if (flags['one-liner'] !== undefined) {
+      payload.one_liner = String(flags['one-liner']);
+    }
+    if (flags.summary !== undefined) {
+      payload.summary = String(flags.summary);
+    }
+    if (Array.isArray(flags.tag) && flags.tag.length > 0) {
+      payload.tags = flags.tag;
+    }
+    if (
+      (Array.isArray(flags.repo) && flags.repo.length > 0) ||
+      (Array.isArray(flags.module) && flags.module.length > 0) ||
+      (Array.isArray(flags.cap) && flags.cap.length > 0)
+    ) {
+      const prevApplies =
+        payload.applies_to && typeof payload.applies_to === 'object' ? payload.applies_to : {};
+      payload.applies_to = {
+        ...prevApplies,
+        ...(Array.isArray(flags.repo) && flags.repo.length > 0 ? { repos: flags.repo } : {}),
+        ...(Array.isArray(flags.module) && flags.module.length > 0 ? { modules: flags.module } : {}),
+        ...(Array.isArray(flags.cap) && flags.cap.length > 0 ? { capabilities: flags.cap } : {}),
+      };
+    }
+    if (Array.isArray(flags['source-task-key']) && flags['source-task-key'].length > 0) {
+      payload.source_task_keys = flags['source-task-key'];
+    }
+    if (flags['source-run-id'] !== undefined) {
+      payload.source_run_id = String(flags['source-run-id']).trim();
+    }
+    if (flags['superseded-by'] !== undefined) {
+      const sup = String(flags['superseded-by']).trim();
+      payload.superseded_by = sup === '' || sup.toLowerCase() === 'null' ? null : sup;
+    }
+
+    if (!payload.action || !VALID_KNOWLEDGE_PROPOSAL_ACTIONS.has(payload.action)) {
+      fail(
+        'INVALID_PROPOSAL_ACTION',
+        `--action must be create|update|deprecate, got "${payload.action ?? ''}"`,
+        { example: 'node ticket-cli.mjs knowledge-propose --help' },
+        2,
+      );
+    }
+    if (!payload.target_slug || !KNOWLEDGE_SLUG_RE.test(String(payload.target_slug))) {
+      fail(
+        'INVALID_SLUG',
+        `--slug is required and must match ^[a-z0-9][a-z0-9-_]{0,63}$, got "${payload.target_slug ?? ''}"`,
+        { example: 'node ticket-cli.mjs knowledge-propose --help' },
+        2,
+      );
+    }
+    if (!payload.rationale || !String(payload.rationale).trim()) {
+      fail(
+        'MISSING_RATIONALE',
+        'Non-empty --rationale is required for "knowledge-propose".',
+        { example: 'node ticket-cli.mjs knowledge-propose --help' },
+        2,
+      );
+    }
+    if (payload.action === 'create' && (!payload.title || !String(payload.title).trim())) {
+      fail(
+        'MISSING_TITLE',
+        '--title is required when --action is "create".',
+        { example: 'node ticket-cli.mjs knowledge-propose --help' },
+        2,
+      );
+    }
+    if (
+      (payload.action === 'create' || payload.action === 'update') &&
+      (!payload.content || !String(payload.content).trim())
+    ) {
+      fail(
+        'MISSING_CONTENT',
+        `--content (or --content-file) is required when --action is "${payload.action}".`,
+        { example: 'node ticket-cli.mjs knowledge-propose --help' },
+        2,
+      );
+    }
+
+    const apiPath = `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals`;
+    if (flags['dry-run']) {
+      printJson({
+        ok: true,
+        dry_run: true,
+        method: 'POST',
+        endpoint: `${cfg.url}${apiPath}`,
+        payload,
+      });
+    }
+
+    const proposal = await apiRequest(cfg, apiPath, { method: 'POST', body: payload });
+    printJson({
+      ok: true,
+      url: cfg.url,
+      proposal,
+    });
+  }
+
+  if (command === 'knowledge-proposals') {
+    const projectId = await resolveProjectId(cfg, flags.project);
+    const proposalId = String(flags.id || flags['proposal-id'] || '').trim();
+    if (proposalId) {
+      const proposal = await apiRequest(
+        cfg,
+        `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals/${encodeURIComponent(proposalId)}`,
+      );
+      printJson({
+        ok: true,
+        url: cfg.url,
+        project_id: projectId,
+        proposal,
+      });
+    }
+
+    const params = new URLSearchParams();
+    if (flags.status !== undefined) {
+      const st = String(flags.status).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_PROPOSAL_STATUSES.has(st)) {
+        fail(
+          'INVALID_PROPOSAL_STATUS',
+          `Invalid --status "${flags.status}". Use pending|approved|rejected|withdrawn|all.`,
+          { example: 'node ticket-cli.mjs knowledge-proposals --project agentpm --status pending --json' },
+          2,
+        );
+      }
+      params.set('status', st);
+    }
+    const slugVal = lastFlagValue(flags.slug) ?? (flags['target-slug'] !== undefined ? String(flags['target-slug']) : undefined);
+    if (slugVal) {
+      params.set('target_slug', slugVal.trim());
+    }
+    const limit = parseNonNegIntFlag(flags.limit, 'limit', { min: 1, max: 200 });
+    if (limit !== undefined) params.set('limit', String(limit));
+    const offset = parseNonNegIntFlag(flags.offset, 'offset', { min: 0 });
+    if (offset !== undefined) params.set('offset', String(offset));
+
+    const qs = params.toString();
+    const data = await apiRequest(
+      cfg,
+      `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals${qs ? `?${qs}` : ''}`,
+    );
+    const proposals = Array.isArray(data?.proposals) ? data.proposals : [];
+    printJson({
+      ok: true,
+      url: cfg.url,
+      project_id: projectId,
+      total: data?.total ?? proposals.length,
+      limit: data?.limit ?? limit ?? 50,
+      offset: data?.offset ?? offset ?? 0,
+      proposals,
+    });
+  }
+
+  if (command === 'knowledge-review') {
+    const rawStdin = flags['json-stdin'] ? await readStdinText() : undefined;
+    const basePayload =
+      flags['json-stdin'] || flags.file
+        ? readJsonInputFromFileOrStdin(flags, rawStdin)
+        : {};
+    if (!basePayload || typeof basePayload !== 'object' || Array.isArray(basePayload)) {
+      fail('INVALID_JSON', 'Input JSON must be an object', {}, 2);
+    }
+    const payload = { ...basePayload };
+    const proposalId = String(flags.id || flags['proposal-id'] || payload.proposal_id || '').trim();
+    delete payload.proposal_id;
+    const explicitProject = flags.project
+      ? String(flags.project).trim()
+      : payload.project_id
+        ? String(payload.project_id).trim()
+        : '';
+    delete payload.project_id;
+
+    if (!proposalId) {
+      fail(
+        'MISSING_PROPOSAL_ID',
+        'Pass --id <PROPOSAL_ID> (or proposal_id in JSON input).',
+        { example: 'node ticket-cli.mjs knowledge-review --id <PROPOSAL_ID> --decision approve --json' },
+        2,
+      );
+    }
+
+    if (flags.decision !== undefined) {
+      payload.decision = String(flags.decision).trim().toLowerCase();
+    }
+    const noteVal = flags.note ?? flags['review-note'];
+    if (noteVal !== undefined) {
+      payload.review_note = String(noteVal);
+    }
+    if (flags.title !== undefined) payload.title = String(flags.title);
+    if (flags['content-file'] !== undefined) {
+      const contentPath = path.resolve(String(flags['content-file']));
+      if (!fs.existsSync(contentPath)) {
+        fail('FILE_NOT_FOUND', `Content file not found: ${contentPath}`, {}, 2);
+      }
+      payload.content = fs.readFileSync(contentPath, 'utf8');
+    }
+    if (flags.content !== undefined) payload.content = String(flags.content);
+    if (flags.kind !== undefined) {
+      const kind = String(flags.kind).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_KINDS.has(kind)) {
+        fail(
+          'INVALID_KNOWLEDGE_KIND',
+          `Invalid --kind "${flags.kind}". Use redline|topology|pitfall|decision|playbook|glossary.`,
+          { example: 'node ticket-cli.mjs knowledge-review --help' },
+          2,
+        );
+      }
+      payload.kind = kind;
+    }
+    if (flags.category !== undefined) {
+      const cat = String(flags.category).trim().toLowerCase();
+      if (!VALID_KNOWLEDGE_CATEGORIES.has(cat)) {
+        fail(
+          'INVALID_KNOWLEDGE_CATEGORY',
+          `Invalid --category "${flags.category}". Use architecture|requirements|repo_map|testing|redlines|other.`,
+          { example: 'node ticket-cli.mjs knowledge-review --help' },
+          2,
+        );
+      }
+      payload.category = cat;
+    }
+    if (flags.priority !== undefined) {
+      payload.priority = parsePriorityFlag(flags.priority);
+    }
+    if (flags['one-liner'] !== undefined) payload.one_liner = String(flags['one-liner']);
+    if (flags.summary !== undefined) payload.summary = String(flags.summary);
+    if (Array.isArray(flags.tag) && flags.tag.length > 0) payload.tags = flags.tag;
+    if (
+      (Array.isArray(flags.repo) && flags.repo.length > 0) ||
+      (Array.isArray(flags.module) && flags.module.length > 0) ||
+      (Array.isArray(flags.cap) && flags.cap.length > 0)
+    ) {
+      const prevApplies =
+        payload.applies_to && typeof payload.applies_to === 'object' ? payload.applies_to : {};
+      payload.applies_to = {
+        ...prevApplies,
+        ...(Array.isArray(flags.repo) && flags.repo.length > 0 ? { repos: flags.repo } : {}),
+        ...(Array.isArray(flags.module) && flags.module.length > 0 ? { modules: flags.module } : {}),
+        ...(Array.isArray(flags.cap) && flags.cap.length > 0 ? { capabilities: flags.cap } : {}),
+      };
+    }
+    if (Array.isArray(flags['source-task-key']) && flags['source-task-key'].length > 0) {
+      payload.source_task_keys = flags['source-task-key'];
+    }
+    if (flags['superseded-by'] !== undefined) {
+      const sup = String(flags['superseded-by']).trim();
+      payload.superseded_by = sup === '' || sup.toLowerCase() === 'null' ? null : sup;
+    }
+
+    if (!payload.decision || !VALID_KNOWLEDGE_DECISIONS.has(payload.decision)) {
+      fail(
+        'INVALID_DECISION',
+        `--decision must be approve|reject, got "${payload.decision ?? ''}"`,
+        { example: 'node ticket-cli.mjs knowledge-review --id <PROPOSAL_ID> --decision approve --json' },
+        2,
+      );
+    }
+    if (payload.decision === 'reject' && (!payload.review_note || !String(payload.review_note).trim())) {
+      fail(
+        'MISSING_REVIEW_NOTE',
+        'Non-empty --note (review_note) is required when --decision is "reject".',
+        { example: 'node ticket-cli.mjs knowledge-review --id <PROPOSAL_ID> --decision reject --note "Reason..." --json' },
+        2,
+      );
+    }
+
+    const apiPath = explicitProject
+      ? `/api/projects/${encodeURIComponent(explicitProject)}/knowledge/proposals/${encodeURIComponent(proposalId)}/review`
+      : `/api/knowledge/proposals/${encodeURIComponent(proposalId)}/review`;
+
+    if (flags['dry-run']) {
+      printJson({
+        ok: true,
+        dry_run: true,
+        method: 'POST',
+        endpoint: `${cfg.url}${apiPath}`,
+        payload,
+      });
+    }
+
+    const reviewed = await apiRequest(cfg, apiPath, { method: 'POST', body: payload });
+    printJson({
+      ok: true,
+      url: cfg.url,
+      ...reviewed,
+    });
   }
 
   fail(

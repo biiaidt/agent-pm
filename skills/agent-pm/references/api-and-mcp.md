@@ -48,25 +48,25 @@
 
 | # | 工具名 | 推荐调用 `ServerName` | 服务端允许角色 | 关键参数 | 返回值与用途 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| 17 | `list_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id` | 返回 `{ suites: TestSuiteDTO[] }`（含 `variants[]`、`stage_count`、`case_count`） |
-| 18 | `get_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回完整 `TestSuiteDTO`（含 `variants[]`、按 `stage_order` 排序的 `stages[]`［含 `smoke`］与按 `case_order` 排序的 `cases[]`［含 `smoke`、`checkpoints[]`］） |
-| 19 | `import_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suites`（`1..50` 个套件树，含 `variants[]`、`stages[].smoke`、`cases[].smoke` 与 `cases[].checkpoints[]`）, `prune?`（默认 `false`） | 返回 `{ project_id, prune, suites: [{ suite_id, suite_key, created, stages: {created,updated,pruned}, cases: {created,updated,pruned} }] }`；按 `suite_key/stage_key/case_key` 幂等 Upsert，校验 `failure_policy`、`depends_on` DAG、`variants[]` 继承环/父节点存在性、`when` 表达式与敏感扫描（`400`/`422`） |
-| 20 | `export_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`） | 返回 `{ format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`（完整保留 `variants[]`、`smoke` 与 `checkpoints[]`），可直接回传 `import_test_suites` |
-| 21 | `delete_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回 `{ deleted: true, id }`；删除模板不影响既有 Test Run 已冻结的快照 |
-| 22 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?` | 返回 `TestRunStatusResponse`；执行 Base+Variant Derive（渲染 `{{params.*}}`、评估 `when`、按 `scope` 裁剪）并冻结 100% 确定值检查点快照，原子分配唯一 `test_task_id`（`TR-<KEY_PREFIX>-<SEQ>`）；变体不存在返 `404 VARIANT_NOT_FOUND`，未解析参数返 `422 UNRESOLVED_TEMPLATE_PARAM`，禁用套件返 `409 TEST_SUITE_DISABLED`，无适用用例返 `422 TEST_SUITE_EMPTY` |
-| 23 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，含 `variant_key`/`spec_ref`/`scope` 与 `counts`） |
-| 24 | `get_test_run_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`（`TR-<PREFIX>-<SEQ>` 或 Run UUID，大小写不敏感） | 返回 `TestRunStatusResponse`：包含 `run`（含 `variant_key`/`spec_ref`/`scope`）、`release_qualified`、`warnings_summary`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`、`waiting_human_executions[]`、`progress`、`current_stage_key`、分组 `stages[].executions[]`、`warnings`、`failures`、`pending_block`、`blocked`、`stale_executions`、`artifacts` |
-| 25 | `claim_next_test_case` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`, `agent_name`, `host`, `capabilities?` (`string[]`), `lease_minutes?` (`1..240`) | 返回 `ClaimTestCaseResponse`：`status` 为 `assigned`（附带 `execution`［`snapshot.checkpoints[]` 全部为已渲染确定值］与 `artifact`）\| `wait_dependencies`（含 `reason`: `waiting_for_human` / `serial_in_progress` / `depends_on_pending` / `capability_mismatch` / `parallel_stage_converging` / `stage_converging_to_block`）\| `pipeline_blocked` \| `run_completed` |
-| 26 | `heartbeat_test_execution` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `phase_note?`, `extend_minutes?` (`1..240`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, should_abort: boolean }`；非 `running` 状态（含 `waiting_for_human`）返 `409 EXECUTION_NOT_RUNNING`；当 `run_status === "blocked"` 时 `should_abort: true` |
-| 27 | `report_test_result` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `result` (`passed\|warning\|failed`), `summary`, `error_detail?`, `metrics?`, `artifact_ids?` (`string[]`), `checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run: TestRunDTO, blocked: TestRunBlockedDetail \| null }`；有适用冻结检查点时强制执行 422 防漏测/防敷衍/防假通过硬门禁（并自动合并 `manual_checkpoint_results[]`）；敏感信息返 `422 SECRET_LEAK_DETECTED`，非法 `artifact_ids` 返 `400 INVALID_ARTIFACT_IDS` |
-| 28 | `recover_stale_test_execution` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id?`, `test_task_id?`（二选一）, `action?` (`requeue\|fail`, 默认 `requeue`), `force?`（默认 `false`）, `reason` | 返回 `{ recovered: TestExecutionDTO[], run: TestRunDTO \| null }`；**严格跳过 `waiting_for_human` 执行项**（按 `execution_id` 定向调用返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**）；未过期且 `force=false` 返 `409 LEASE_NOT_EXPIRED`；`attempt >= 3` 或 `action="fail"` 自动记为 `failed` |
-| 29 | `upload_test_artifact` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `filename`, `mime_type?`, `kind?` (`screenshot\|storyboard\|video\|log\|report_json\|other`), `content_base64` | 返回 `{ artifact: TestArtifactDTO }`（含 `id`、`sha256`、`download_url`）；单文件上限 **25MB**（`413`），空文件 `400 EMPTY_ARTIFACT`，非法扩展名 `415 UNSUPPORTED_ARTIFACT_TYPE`，文本类自动敏感扫描（`422`） |
-| 30 | `link_test_execution_task` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id`, `task_key`, `note?` | 返回 `{ execution, task_key, linked_task_keys, already_linked }`；将已有修复 Ticket 双向绑定到 `failed` 执行项（非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消单返 `409 TASK_CANCELED`） |
-| 31 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?` | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`（均可显式覆写）、`round = parent.round + 1`；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
-| 32 | `get_test_run_lineage` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `root_run_id?`（Run UUID 或任意轮次 `TR-KEY`）, `version?`, `suite_id?`（`root_run_id` 与 `version` 至少传一个） | 返回 `TestRunLineageResponse`：串联 R1 失败项、关联修复 Ticket 实时状态（`status`、`human_verification`）、R2..RN 重测结果、`warnings_summary` 与 `release_qualified` 门禁结论 |
-| 33 | `preview_derived_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（REST 含 `member`；`worker` `403`） | `suite_id`（套件 UUID）, `variant_key?`, `scope?` (`full\|delta_plus_smoke`) | 返回 `DerivedSuitePreviewDTO`（只读预览）：解析多层 `inheritance_chain`、合并 `effective_params`、计算 `changed_params`、渲染 `{{params.*}}`、评估 `when`、应用 `overrides` 并输出 `pruned_stage_keys`、`summary` 与每个检查点的 `applicable` / `derivation_source` / `matched_by` |
-| 34 | `pause_test_execution_for_human` | `agent-pm-worker`（或 `orchestrator`） | `admin` / `orchestrator` / **`worker`**（`member` `403`） | `execution_id`, `checkpoint_key?`, `instruction_for_human`（必填）, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus }`；将 `running` 执行项置为 **`waiting_for_human`**，记录 `paused_at` 与 `remaining_lease_seconds`，将 **`lease_expires_at` 冻结为 `null`**（僵死回收自动跳过）；非 `running` 返 `409 EXECUTION_NOT_RUNNING`，非法 `checkpoint_key` 返 `422 CHECKPOINT_INVALID_KEY` |
-| 35 | `resume_test_execution_from_human` | `agent-pm-orchestrator` | **`admin` / `orchestrator` ONLY**（`worker` 与 `member` 均 `403`） | `execution_id`, `human_response_note?`, `manual_checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, restored_lease_seconds: number }`；将 `waiting_for_human` 恢复为 `running`（`human_resumed: true`），租约按 `now + max(remaining_lease_seconds, 600)s` 恢复；可选校验并持久化 `manual_checkpoint_results[]` 供最终上报自动合并；非挂起态返 `409 EXECUTION_NOT_WAITING_FOR_HUMAN` |
+| 31 | `list_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id` | 返回 `{ suites: TestSuiteDTO[] }`（含 `variants[]`、`stage_count`、`case_count`） |
+| 32 | `get_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回完整 `TestSuiteDTO`（含 `variants[]`、按 `stage_order` 排序的 `stages[]`［含 `smoke`］与按 `case_order` 排序的 `cases[]`［含 `smoke`、`checkpoints[]`］） |
+| 33 | `import_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suites`（`1..50` 个套件树，含 `variants[]`、`stages[].smoke`、`cases[].smoke` 与 `cases[].checkpoints[]`）, `prune?`（默认 `false`） | 返回 `{ project_id, prune, suites: [{ suite_id, suite_key, created, stages: {created,updated,pruned}, cases: {created,updated,pruned} }] }`；按 `suite_key/stage_key/case_key` 幂等 Upsert，校验 `failure_policy`、`depends_on` DAG、`variants[]` 继承环/父节点存在性、`when` 表达式与敏感扫描（`400`/`422`） |
+| 34 | `export_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`） | 返回 `{ format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`（完整保留 `variants[]`、`smoke` 与 `checkpoints[]`），可直接回传 `import_test_suites` |
+| 35 | `delete_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回 `{ deleted: true, id }`；删除模板不影响既有 Test Run 已冻结的快照 |
+| 36 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?` | 返回 `TestRunStatusResponse`；执行 Base+Variant Derive（渲染 `{{params.*}}`、评估 `when`、按 `scope` 裁剪）并冻结 100% 确定值检查点快照，原子分配唯一 `test_task_id`（`TR-<KEY_PREFIX>-<SEQ>`）；变体不存在返 `404 VARIANT_NOT_FOUND`，未解析参数返 `422 UNRESOLVED_TEMPLATE_PARAM`，禁用套件返 `409 TEST_SUITE_DISABLED`，无适用用例返 `422 TEST_SUITE_EMPTY` |
+| 37 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，含 `variant_key`/`spec_ref`/`scope` 与 `counts`） |
+| 38 | `get_test_run_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`（`TR-<PREFIX>-<SEQ>` 或 Run UUID，大小写不敏感） | 返回 `TestRunStatusResponse`：包含 `run`（含 `variant_key`/`spec_ref`/`scope`）、`release_qualified`、`warnings_summary`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`、`waiting_human_executions[]`、`progress`、`current_stage_key`、分组 `stages[].executions[]`、`warnings`、`failures`、`pending_block`、`blocked`、`stale_executions`、`artifacts` |
+| 39 | `claim_next_test_case` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`, `agent_name`, `host`, `capabilities?` (`string[]`), `lease_minutes?` (`1..240`) | 返回 `ClaimTestCaseResponse`：`status` 为 `assigned`（附带 `execution`［`snapshot.checkpoints[]` 全部为已渲染确定值］与 `artifact`）\| `wait_dependencies`（含 `reason`: `waiting_for_human` / `serial_in_progress` / `depends_on_pending` / `capability_mismatch` / `parallel_stage_converging` / `stage_converging_to_block`）\| `pipeline_blocked` \| `run_completed` |
+| 40 | `heartbeat_test_execution` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `phase_note?`, `extend_minutes?` (`1..240`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, should_abort: boolean }`；非 `running` 状态（含 `waiting_for_human`）返 `409 EXECUTION_NOT_RUNNING`；当 `run_status === "blocked"` 时 `should_abort: true` |
+| 41 | `report_test_result` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `result` (`passed\|warning\|failed`), `summary`, `error_detail?`, `metrics?`, `artifact_ids?` (`string[]`), `checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run: TestRunDTO, blocked: TestRunBlockedDetail \| null }`；有适用冻结检查点时强制执行 422 防漏测/防敷衍/防假通过硬门禁（并自动合并 `manual_checkpoint_results[]`）；敏感信息返 `422 SECRET_LEAK_DETECTED`，非法 `artifact_ids` 返 `400 INVALID_ARTIFACT_IDS` |
+| 42 | `recover_stale_test_execution` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id?`, `test_task_id?`（二选一）, `action?` (`requeue\|fail`, 默认 `requeue`), `force?`（默认 `false`）, `reason` | 返回 `{ recovered: TestExecutionDTO[], run: TestRunDTO \| null }`；**严格跳过 `waiting_for_human` 执行项**（按 `execution_id` 定向调用返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**）；未过期且 `force=false` 返 `409 LEASE_NOT_EXPIRED`；`attempt >= 3` 或 `action="fail"` 自动记为 `failed` |
+| 43 | `upload_test_artifact` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `filename`, `mime_type?`, `kind?` (`screenshot\|storyboard\|video\|log\|report_json\|other`), `content_base64` | 返回 `{ artifact: TestArtifactDTO }`（含 `id`、`sha256`、`download_url`）；单文件上限 **25MB**（`413`），空文件 `400 EMPTY_ARTIFACT`，非法扩展名 `415 UNSUPPORTED_ARTIFACT_TYPE`，文本类自动敏感扫描（`422`） |
+| 44 | `link_test_execution_task` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id`, `task_key`, `note?` | 返回 `{ execution, task_key, linked_task_keys, already_linked }`；将已有修复 Ticket 双向绑定到 `failed` 执行项（非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消单返 `409 TASK_CANCELED`） |
+| 45 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?` | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`（均可显式覆写）、`round = parent.round + 1`；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
+| 46 | `get_test_run_lineage` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `root_run_id?`（Run UUID 或任意轮次 `TR-KEY`）, `version?`, `suite_id?`（`root_run_id` 与 `version` 至少传一个） | 返回 `TestRunLineageResponse`：串联 R1 失败项、关联修复 Ticket 实时状态（`status`、`human_verification`）、R2..RN 重测结果、`warnings_summary` 与 `release_qualified` 门禁结论 |
+| 47 | `preview_derived_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（REST 含 `member`；`worker` `403`） | `suite_id`（套件 UUID）, `variant_key?`, `scope?` (`full\|delta_plus_smoke`) | 返回 `DerivedSuitePreviewDTO`（只读预览）：解析多层 `inheritance_chain`、合并 `effective_params`、计算 `changed_params`、渲染 `{{params.*}}`、评估 `when`、应用 `overrides` 并输出 `pruned_stage_keys`、`summary` 与每个检查点的 `applicable` / `derivation_source` / `matched_by` |
+| 48 | `pause_test_execution_for_human` | `agent-pm-worker`（或 `orchestrator`） | `admin` / `orchestrator` / **`worker`**（`member` `403`） | `execution_id`, `checkpoint_key?`, `instruction_for_human`（必填）, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus }`；将 `running` 执行项置为 **`waiting_for_human`**，记录 `paused_at` 与 `remaining_lease_seconds`，将 **`lease_expires_at` 冻结为 `null`**（僵死回收自动跳过）；非 `running` 返 `409 EXECUTION_NOT_RUNNING`，非法 `checkpoint_key` 返 `422 CHECKPOINT_INVALID_KEY` |
+| 49 | `resume_test_execution_from_human` | `agent-pm-orchestrator` | **`admin` / `orchestrator` ONLY**（`worker` 与 `member` 均 `403`） | `execution_id`, `human_response_note?`, `manual_checkpoint_results?` (`TestCheckpointResultDTO[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, restored_lease_seconds: number }`；将 `waiting_for_human` 恢复为 `running`（`human_resumed: true`），租约按 `now + max(remaining_lease_seconds, 600)s` 恢复；可选校验并持久化 `manual_checkpoint_results[]` 供最终上报自动合并；非挂起态返 `409 EXECUTION_NOT_WAITING_FOR_HUMAN` |
 
 ### 1.3 `get_project_snapshot` 瘦身参数与扩展字段详解
 
@@ -82,6 +82,8 @@
 除上述 `queues`、`capacity`、`counts`、`context_index` 外，快照同时包含以下高价值感知字段（`summary` 与 `full` 模式均完整保留）：
 
 - **`pending_submissions_count`（`number`）**：处于 `pending_review` 状态的问题收件箱条目数。
+- **`pending_knowledge_proposals_count`（`number`）**：当前项目处于 `pending` 状态的知识库变更提案数（`> 0` 时主控通过 `GET /api/projects/:id/knowledge/proposals?status=pending` 与 `review_knowledge_candidate` 审核）。
+- **`context_index`（`ContextIndexItemDTO[]`）**：仅包含 `status = "active"` 条目；在 `detail_level="summary"` 瘦身模式下自动限制最多 **20 条**（按 `priority ASC, updated_at DESC, slug ASC` 排序），且 `summary` 严格复用 `<= 140` 字符的 `one_liner` 避免字段膨胀；`detail_level="full"` 返回全量活跃目录。
 - **`active_runs` / `stale_runs` 轻量任务预览字段**：`task_title`、`task_type`、`task_priority`、`task_summary`、`task_reporter_name`。
 - **`active_test_runs`（`ActiveTestRunSnapshotDTO[]`）**：当前项目所有处于 `queued` 或 `running` 状态的 Test Run，每项含 `test_run_id`、`test_task_id`、`root_run_id`、`suite_id`、`suite_key`、`suite_name`、**`variant_key`、`spec_ref`、`scope`**、`status`、`round`、`rerun_mode`、`version`、`build_number`、`channel`、`current_stage`、`current_stage_name`、`progress`（`total`/`finished`/`percent`/`counts`）、**`checkpoint_stats`**、**`waiting_human_count`**、`stale_executions_count`、`pending_block`。
 - **`blocked_test_runs`（`BlockedTestRunSnapshotDTO[]`）**：当前处于 `blocked` **且尚未发起任何子轮次重测**（`child_test_task_ids` 为空）的阻断测试单，含 `test_task_id`、`round`、`version`、**`variant_key`、`spec_ref`、`scope`**、`blocked_stage_key`、`mode`、`failure_policy`、`blocked_reason`、`failed_count`、`unlinked_failed_count`、`failed_case_keys`、`linked_task_keys`、**`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`**、`blocked_at`。
@@ -114,7 +116,11 @@
 | 用户与 Token 治理 | `GET/POST /api/users`、`PATCH/DELETE /api/users/:id`、`POST /api/users/:id/reset-password`、`GET/POST /api/tokens`、`POST /api/tokens/:id/revoke` | 仅 `admin` |
 | 项目 CRUD | `GET /api/projects`、`POST /api/projects`、`GET /api/projects/:id`、`PATCH /api/projects/:id`、`DELETE /api/projects/:id` | 读按 `project_ids` 过滤；新建/修改限 `admin`/`orchestrator`；删除仅限 `admin` |
 | 项目态势快照 | `GET /api/projects/:id/snapshot?capabilities=web,ios&host=...&detail_level=summary\|full&include_awaiting_device_test=false\|true` | `admin` / `orchestrator` / `member` / `worker`（受 `project_ids` 约束；默认 `detail_level=summary` + `include_awaiting_device_test=false` 瘦身返回，`counts.awaiting_device_test` 保持准确总数；完整保留 `pending_submissions_count`、`active_runs`/`stale_runs` 轻量预览字段与 Test Hub 态势；非法参数返 `400 VALIDATION_ERROR`） |
-| 上下文块读 / 写 / 删 | `GET /api/projects/:id/contexts?slugs=...&tags=...&category=...`、`PUT /api/projects/:id/contexts/:slug`、`DELETE /api/projects/:id/contexts/:slug` | 读全角色；写/删限 `admin`/`orchestrator` |
+| 知识/上下文块读 / 混合搜索 / 写 / 删 | `GET /api/projects/:id/contexts?slugs=...&tags=...&category=...&query=...&kind=...&status=active\|deprecated\|all&repos=...&modules=...&include_content=true\|false&limit=1..200`、`PUT /api/projects/:id/contexts/:slug`、`DELETE /api/projects/:id/contexts/:slug` | 读全角色（默认 `status=active`、`include_content=true`；`include_content=false` 返回轻量卡片 `ContextCardDTO[]` + 片段）；写/删限 `admin`/`orchestrator`（写操作原子写修订与同步 FTS5，支持 `kind`/`status`/`priority`/`applies_to`/`one_liner`/`source_task_keys`/`superseded_by`） |
+| 分层任务知识速查包（按项目 / 按任务） | `GET /api/projects/:id/knowledge/pack?task_key=...&query=...&target_repos=...&modules=...&max_chars=8000`、`GET /api/tasks/:key/knowledge-pack?query=...&target_repos=...&modules=...&max_chars=8000` | 全角色（`admin`/`orchestrator`/`worker`/`member`，受 `project_ids` 约束）；仅读 `active` 条目，按 L0 20% / L1 30% / L2 35%+结转 / L3 15% 严格打包，返回 `TaskKnowledgePackDTO` |
+| 知识提案列表 / 单条详情 / 提交 / 撤回 | `GET /api/projects/:id/knowledge/proposals?status=pending\|approved\|rejected\|withdrawn\|all&target_slug=...&limit=50&offset=0`、`GET /api/projects/:id/knowledge/proposals/:proposalId`、`POST /api/projects/:id/knowledge/proposals`、`POST /api/projects/:id/knowledge/proposals/:proposalId/withdraw` | `admin`/`orchestrator`/`worker`（**`member` 全部返回 `403`**）；**Worker 强隔离**：列表仅返回本人提案、查/撤回他人提案返 `403`；提交新建返 `201`，同人同 slug 幂等覆盖返 `200`（`overwritten: true`），异人待审冲突返 `409 DUPLICATE_PENDING_PROPOSAL` |
+| 知识提案审核（双路由别名） | `POST /api/projects/:id/knowledge/proposals/:proposalId/review`、`POST /api/knowledge/proposals/:proposalId/review` | **仅限 `admin` / `orchestrator`**（`worker`/`member` 均返 `403`）；`decision="reject"` 时 `review_note` 必填（`400`）；`decision="approve"` 单事务原子更新 `project_contexts`、追加 `project_context_revisions` 并同步 `project_contexts_fts` |
+| 知识条目修订历史 | `GET /api/projects/:id/knowledge/:slug/revisions` | 全角色（受 `project_ids` 约束）；按 `version DESC` 返回 `{ project_id, slug, revisions: ContextRevisionDTO[] }`；不存在返 `404 CONTEXT_NOT_FOUND` |
 | 查询 / 创建任务 | `GET /api/projects/:id/tasks?status=...&human_verification=...&type=...&reporter=...&search=...`、`POST /api/projects/:id/tasks` | 读全角色；创建限 `admin`/`orchestrator`（支持 `source_submission_id`、`reporter_name` 与 `source_test_*`，返回 `201`） |
 | 任务详情 / 更新 / 删除 | `GET /api/tasks/:key`、`PATCH /api/tasks/:key`、`DELETE /api/tasks/:key` | 详情含 `linked_test_executions`、完整 `artifacts` 及 `resolved_evidence_refs`；更新限 `admin`/`orchestrator`；删除仅限 `admin` |
 | 原子领单 / 真机反馈 | `POST /api/tasks/:key/claim`、`POST /api/tasks/:key/feedback` | 领单限 `admin`/`orchestrator`/`worker`（`201`）；真机反馈仅限 `admin`（`action`: `verified` / `reopen` / `file_bug`） |
@@ -181,6 +187,116 @@
 | 上传跑测证据附件 | `POST /api/test-executions/:executionId/artifacts` | `admin` / `orchestrator` / **`worker`** | 支持 `multipart/form-data`（`file` + 可选 `kind`、`filename`）或 `application/json`（`{ filename, mime_type?, kind?, content_base64 }`）。`kind`：`screenshot\|storyboard\|video\|log\|report_json\|other`；单文件上限 **25MB**（`413 ARTIFACT_TOO_LARGE`）；仅允许图片（`.png/.jpg/.jpeg/.webp/.gif/.bmp`）、视频（`.mp4/.webm/.mov/.mkv`）与文本/日志/报告（`.log/.txt/.md/.json/.csv/.xml/.yaml/.yml/.har/.crash/.ips/.trace/.html`），其余返 `415 UNSUPPORTED_ARTIFACT_TYPE`；`pending`/`skipped`/`inherited` 禁止挂载（`409 EXECUTION_NOT_ATTACHABLE`）；文本类自动敏感扫描（`422`）。返回 `201 { artifact: TestArtifactDTO }`。 |
 | 流式分页读取跑测文本/日志证据 | `GET /api/test-artifacts/:id/content?page=1&page_size=200&tail=true&q=...` | `admin` / `orchestrator` / `member` / **`worker`** | 校验 `project_ids`（越权 `403 PROJECT_SCOPE_DENIED`）；支持 `page`（1-based）、`page_size`（默认 `200`，最大自动裁剪 `1000`）、`tail=true\|1`、`q`（≤500 字符关键词过滤并保留原始 `line_number`）；对非文本或二进制附件返回 `415 UNSUPPORTED_ARTIFACT_CONTENT_TYPE`。返回 `200 ArtifactContentResponse`。 |
 | 下载跑测证据附件 | `GET /api/test-artifacts/:id` | `admin` / `orchestrator` / `member` / **`worker`** | 校验所属项目 `project_ids`（越权 `403 PROJECT_SCOPE_DENIED`）。图片与视频返回 `Content-Disposition: inline`，文本/日志返回 `attachment`（所有文本强制以纯文本/JSON MIME 返回，杜绝主动 HTML 执行），附带 `X-Content-Type-Options: nosniff` 与 `X-Content-SHA256`。 |
+
+### 2.4 AI-First 分层速查知识库协议、4 层预算分工、RBAC 矩阵与脱敏示例（APM-25 / APM-27）
+
+#### A. 4 层知识预算分工与 0-Token 两跳速查协议
+
+`get_task_knowledge_pack`（MCP）与 `GET /api/tasks/:key/knowledge-pack` / `GET /api/projects/:id/knowledge/pack`（REST）仅检索 `status = "active"` 条目，总字符预算默认 **`max_chars = 8000`**（服务端自动 clamp 至 **`1000..16000`**），严格按 4 层切分并永不向主上下文倒灌长历史正文：
+
+| 层级 | 预算配额 | 纳入范围与排序规则 | 结转 / 截断行为 |
+| :--- | :--- | :--- | :--- |
+| **L0 红线层** (`l0_redlines`) | **20%** | 合并 `projects.redlines_json` 与 `kind="redline"` 条目（归一化去重，返回 `deduplicated_project_redlines_count`），按 `priority ASC` 优先纳入 | 未用预算自动结转给 **L2**；超限时按条目截断并记入 `truncated_slugs` / `omitted_slugs` |
+| **L1 拓扑核心层** (`l1_topology`) | **30%** | `kind="topology"` 或 `applies_to.repos` 命中任务 `target_repos` 的核心条目（架构地形、依赖顺序、构建与运行边界） | 未用预算自动结转给 **L2**；空 `target_repos` 时切换 `fallback_mode: "global_relevance_fallback"` |
+| **L2 任务相关层** (`l2_relevant`) | **35% + L0/L1 结转** | `pitfall` / `decision` / `playbook` / 其余条目，按中英文混合词元 + CJK bigram 相关度与 `priority` 评分排序 | `budget.l2` 明确区分 `base_allocated`、`rollover`、`effective_allocated` 与 `used` |
+| **L3 目录索引层** (`l3_index`) | **15%** | 其余未展开条目的轻量索引卡（仅含 `slug`/`title`/`kind`/`priority`/`one_liner`/`tags`/`applies_to`/`version`/`content_chars`） | **绝不返回正文**；超出 L3 预算的条目集中列出 `omitted_count`、`omitted_slugs[]` 与人类可读 `truncation_summary` |
+
+**标准化 0-Token 两跳速查 + 提案回流工作流**：
+1. **Hop 1（领单开工先调 1 次）**：调用 `get_task_knowledge_pack(task_key="<KEY>", max_chars=8000)` 一次拿齐 L0 红线 + L1 目标仓拓扑 + L2 相关避坑/手册 + L3 索引目录；无任务单时传 `project_id` + `query`/`target_repos`/`modules`。
+2. **Hop 2（按需精准展开）**：若 `l3_index`、`omitted_slugs`、`truncated_slugs` 中存在强相关条目，或需按词检索，先调用 `get_project_context(project_id, query="...", include_content=false)` 查轻量卡片（`>=3` 码点词走双引号安全转义 FTS5 `trigram`，`1-2` 字符短词走参数化 `LIKE ESCAPE '\'`），再按精确 `slugs` 调用 `get_project_context(project_id, slugs=["<slug>"], include_content=true)` 读取完整正文（修订历史查 `GET /api/projects/:id/knowledge/:slug/revisions`）。
+3. **排查踩坑提案隔离回流**：Worker 发现跨仓高价值踩坑/决策/手册时，调用 `propose_knowledge_entry` 写入独立 `knowledge_proposals` 表（绝不污染 `active` 知识库；全字段经过 `assertNoSecrets` `422` + `redactBody` 自动脱敏；同 `(project_id, target_slug)` 同人幂等覆盖返回 `200 overwritten: true`，与 `active` 同 `content_sha256` 返 `409 NO_EFFECTIVE_CHANGE`，异人待审冲突返 `409 DUPLICATE_PENDING_PROPOSAL`，项目待审上限 `<= 50` 返 `409 PROJECT_PROPOSAL_LIMIT_EXCEEDED`，单 Run 上限 `<= 5` 返 `409 RUN_PROPOSAL_LIMIT_EXCEEDED`）。
+4. **治理审核与单事务原子入库**：`admin` / `orchestrator` 调用 `review_knowledge_candidate(proposal_id, decision="approve"|"reject", review_note?)`；`approve` 在 SQLite `BEGIN IMMEDIATE` 单事务内原子更新 `project_contexts`、写入 `project_context_revisions` 快照并同步 `project_contexts_fts`。
+
+#### B. 知识库 RBAC 权限矩阵
+
+| 操作类别 | MCP 工具 / REST 端点 | `admin` | `orchestrator` | `worker` | `member`（Web 会话） | 越权项目（不在 `project_ids`） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **混合搜索、正文读取、速查包与修订历史** | `get_project_context`, `get_task_knowledge_pack`, `GET /contexts`, `GET /knowledge/pack`, `GET /tasks/:key/knowledge-pack`, `GET /knowledge/:slug/revisions` | 允许 | 允许 | 允许 | 允许（仅 REST） | **`403 PROJECT_SCOPE_DENIED`** |
+| **提交知识提案（隔离队列）** | `propose_knowledge_entry`, `POST /api/projects/:id/knowledge/proposals` | 允许 | 允许 | **允许**（受配额/防重约束） | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
+| **查看与撤回待审提案** | `GET /proposals`, `GET /proposals/:proposalId`, `POST /proposals/:proposalId/withdraw` | 全量 | 全量 | **仅限本人提案**（他人返 `403`） | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
+| **审核提案与直接维护知识库** | `review_knowledge_candidate`, `upsert_project_context`, `POST .../review`, `PUT/DELETE /contexts/:slug` | 允许 | 允许 | **`403 FORBIDDEN`** | **`403 FORBIDDEN`** | **`403 PROJECT_SCOPE_DENIED`** |
+
+#### C. 知识库脱敏 `curl` 与 MCP JSON-RPC 调用示例
+
+```bash
+export AGENT_PM_URL="http://127.0.0.1:3200"
+export AGENT_PM_WORKER_TOKEN="<WORKER_TOKEN>"
+export AGENT_PM_ORCH_TOKEN="<ORCHESTRATOR_TOKEN>"
+
+# 1. Hop 1：Worker 领单后先调 1 次 get_task_knowledge_pack（默认 8000 字符分层预算）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 31,
+    "method": "tools/call",
+    "params": {
+      "name": "get_task_knowledge_pack",
+      "arguments": {
+        "task_key": "<TASK_KEY>",
+        "max_chars": 8000
+      }
+    }
+  }'
+
+# 2a. Hop 2（首跳轻量检索）：get_project_context(include_content=false) 支持 FTS5 trigram + 1-2 字中文短词
+curl -fsS "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/contexts?query=FTS5%20%E9%9A%94%E7%A6%BB&kind=pitfall&include_content=false&limit=10" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}"
+
+# 2b. Hop 2（按精确 slug 展开全文）与查看修订历史
+curl -fsS "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/contexts?slugs=fts5-trigram-escaping&include_content=true" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}"
+curl -fsS "${AGENT_PM_URL}/api/projects/<PROJECT_ID>/knowledge/fts5-trigram-escaping/revisions" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}"
+
+# 3. Worker 提交踩坑提案至隔离队列（MCP JSON-RPC: propose_knowledge_entry）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_WORKER_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 32,
+    "method": "tools/call",
+    "params": {
+      "name": "propose_knowledge_entry",
+      "arguments": {
+        "project_id": "<PROJECT_ID>",
+        "action": "create",
+        "target_slug": "fts5-trigram-escaping",
+        "title": "FTS5 trigram 特殊字符双引号转义规范",
+        "kind": "pitfall",
+        "priority": 1,
+        "one_liner": "FTS5 trigram 检索词含连字符/冒号时须用双引号包裹并转义内部引号",
+        "content": "对 >=3 码点的检索词使用双引号短语包裹，避免 - / : / OR 触发 FTS5 语法错误。",
+        "applies_to": { "repos": ["agent-pm"], "modules": ["packages/server/src/knowledge.ts"] },
+        "source_task_keys": ["APM-25"],
+        "rationale": "实测发现未转义连字符会抛出 SQLite FTS5 syntax error"
+      }
+    }
+  }'
+
+# 4. Orchestrator / Admin 审核通过（MCP JSON-RPC: review_knowledge_candidate；Worker 调用返回 403）
+curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
+  -H "Authorization: Bearer ${AGENT_PM_ORCH_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 33,
+    "method": "tools/call",
+    "params": {
+      "name": "review_knowledge_candidate",
+      "arguments": {
+        "proposal_id": "<PROPOSAL_ID>",
+        "decision": "approve",
+        "review_note": "已复核实测结论，批准合入项目 L2 知识库"
+      }
+    }
+  }'
+```
 
 ---
 
@@ -1130,6 +1246,12 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **五级验证信号 `VerificationTier`**：`live-ui-verified | unit-test-verified | type-check-only | verifier-blocked | verifier-failed`
 - **脱敏审计原因 `RedactionReason`**：`sensitive_kv_redacted | host_path_redacted | bare_sha_redacted | log_flood_detected | body_too_long`
 - **量化基线对账结论 `MeasurementCheckOutcome`**：`match | claim-missing | value-mismatch | command-failed | parse-failed`
+- **Knowledge Base `KnowledgeKind`（6 类）**：`redline | topology | pitfall | decision | playbook | glossary`
+- **Knowledge Base `KnowledgeStatus`**：`active | deprecated`（查询过滤支持 `active | deprecated | all`，默认 `active`）
+- **Knowledge Base `KnowledgeProposalAction`**：`create | update | deprecate`
+- **Knowledge Base `KnowledgeProposalStatus`（4 态）**：`pending | approved | rejected | withdrawn`
+- **Knowledge Base `KnowledgeProposalDecision`**：`approve | reject`（`reject` 必填非空 `review_note`）
+- **Knowledge Base `TaskKnowledgePack.fallback_mode`**：`repo_targeted | global_relevance_fallback`
 - **Submission `category`**：`bug | feature | improvement | question`
 - **Submission `status`（7 态）**：`pending_review | in_review | approved | rejected | already_resolved | duplicate | withdrawn`
 - **Submission `triage_category`（5 类）**：`bug | performance | feature | question | reroute`
@@ -1162,11 +1284,12 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   - `SUBMISSION_PROJECT_MISMATCH` / `TEST_EXECUTION_PROJECT_MISMATCH` / `TEST_RUN_PROJECT_MISMATCH` / `TASK_PROJECT_MISMATCH` / `SOURCE_TEST_MISMATCH`（关联实体跨项目或归属不一致）
 - **`401`**：`UNAUTHORIZED` / `INVALID_CREDENTIALS`（缺失或无效的 Bearer Token / Session Cookie）
 - **`403`**：
-  - `FORBIDDEN`（角色越权，如 `worker` 访问模板/`preview_derived_suite`/`resume_test_execution_from_human`/收件箱/谱系/审计，或 `member` 执行写操作/领单/挂起/恢复）
+  - `FORBIDDEN`（角色越权，如 `worker` 访问 `review_knowledge_candidate`/`upsert_project_context`/他人知识提案/模板/`preview_derived_suite`/`resume_test_execution_from_human`/收件箱/谱系/审计，或 `member` 访问知识提案队列/执行写操作/领单/挂起/恢复）
   - `PROJECT_SCOPE_DENIED`（Token 或用户的 `project_ids` 未授权目标项目）
-- **`404`**：`PROJECT_NOT_FOUND` / `TASK_NOT_FOUND` / `SUBMISSION_NOT_FOUND` / `ATTACHMENT_NOT_FOUND` / `TEST_SUITE_NOT_FOUND` / `TEST_STAGE_NOT_FOUND` / `TEST_CASE_NOT_FOUND` / `TEST_RUN_NOT_FOUND` / `TEST_EXECUTION_NOT_FOUND` / `TEST_ARTIFACT_NOT_FOUND` / `VARIANT_NOT_FOUND` / `ARTIFACT_FILE_MISSING`
+- **`404`**：`PROJECT_NOT_FOUND` / `TASK_NOT_FOUND` / `RUN_NOT_FOUND` / `CONTEXT_NOT_FOUND` / `PROPOSAL_NOT_FOUND` / `SUBMISSION_NOT_FOUND` / `ATTACHMENT_NOT_FOUND` / `TEST_SUITE_NOT_FOUND` / `TEST_STAGE_NOT_FOUND` / `TEST_CASE_NOT_FOUND` / `TEST_RUN_NOT_FOUND` / `TEST_EXECUTION_NOT_FOUND` / `TEST_ARTIFACT_NOT_FOUND` / `VARIANT_NOT_FOUND` / `ARTIFACT_FILE_MISSING`
 - **`405`**：`/mcp` 收到非 `POST` 请求（返回 `Allow: POST`）
 - **`409`**（状态机或并发/防重冲突）：
+  - 知识库提案防重与配额：**`NO_EFFECTIVE_CHANGE`**（提案内容 `content_sha256` 与当前 active 条目完全一致，或已为 `deprecated`）、**`SLUG_ALREADY_EXISTS`**（`action="create"` 但目标 slug 已存在 active 条目）、**`DUPLICATE_PENDING_PROPOSAL`**（其他提案人已对同一 `(project_id, target_slug)` 提交待审提案，同人重复提交则幂等覆盖返 `200`）、**`PROJECT_PROPOSAL_LIMIT_EXCEEDED`**（项目待审提案达到上限 `50`）、**`RUN_PROPOSAL_LIMIT_EXCEEDED`**（单 Run 提案达到上限 `5`）、**`PROPOSAL_NOT_PENDING`**（试图审核或撤回非 `pending` 提案）
   - 研发任务、止损绳与收件箱：并发领单冲突、槽位已满、**`ANDON_ACTIVE`**（全局或项目级止损绳已拉响，阻断新领单）、**`CONFIDENT_DUPLICATE_BLOCKED`**（命中高置信重复阻断新建重复单）、**`REPRO_GATE_NOT_SATISFIED`**（强制复现门禁下未达 2 次独立复现）、`SUBMISSION_ALREADY_IN_REVIEW`、`SUBMISSION_WITHDRAWN`、`SUBMISSION_NOT_EDITABLE`、`SUBMISSION_NOT_WITHDRAWABLE`、`INVALID_SUBMISSION_TRANSITION`
   - Test Hub：`TEST_SUITE_EXISTS`、`TEST_STAGE_EXISTS`、`TEST_CASE_EXISTS`、`TEST_SUITE_DISABLED`、`PARENT_SUITE_MISMATCH`、`PARENT_NOT_BLOCKED`（对非 `blocked` 父轮次请求 `from_failed`）、`CLAIM_CONFLICT`、`EXECUTION_NOT_RUNNING`、**`EXECUTION_WAITING_FOR_HUMAN`**（定向回收处于 `waiting_for_human` 的执行项被拒）、**`EXECUTION_NOT_WAITING_FOR_HUMAN`**（对非 `waiting_for_human` 执行项调用 `resume`）、`LEASE_NOT_EXPIRED`（未过期且 `force=false`）、`EXECUTION_NOT_ATTACHABLE`（对 `pending`/`skipped`/`inherited` 传证据）、`EXECUTION_NOT_FAILED`（对非 `failed` 执行项建修复单或绑单）、`TASK_CANCELED`（试图绑定已取消 Ticket）、**`DUPLICATE_TEST_FIX_TASK`**（失败执行项已关联活跃修复单，防重拦截）
 - **`413`**：`ATTACHMENT_TOO_LARGE`（问题收件箱附件 > 10MB）| `ARTIFACT_TOO_LARGE`（研发 Run 或 Test Hub 跑测证据附件 > 25MB）

@@ -7,11 +7,11 @@ description: >-
   pipelines & multi-round reruns, linking failed test executions to fix tickets,
   and relaying real-device verification feedback. Does NOT execute repo code,
   claim agent coding runs, or audit worker reports.
-version: 1.3.0
+version: 1.4.0
 platforms: [macos, windows, linux]
 metadata:
   hermes:
-    tags: [agent-pm, ticket, issue, test-hub, release-gate, project-management, tracking, status]
+    tags: [agent-pm, ticket, issue, knowledge-base, test-hub, release-gate, project-management, tracking, status]
     category: productivity
 prerequisites:
   commands: [node]
@@ -21,7 +21,8 @@ prerequisites:
 
 面向 **Hermes（飞书/聊天机器人）、Antigravity、Claude Code、Codex、打包/发版机器人与 AI 分拣 Agent** 的轻量单据与测试管理入口技能。自带零依赖 Node CLI `scripts/ticket-cli.mjs`，支持：
 - 结构化提单（含 `--source-submission-id` 问题溯源与 `--source-test-*` 失败用例双向关联及 `409` 防重）；
-- 项目态势查询（含 Andon 止损绳状态 `andon`、待审问题数 `pending_submissions_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联失败项 `unlinked_failed_executions` 与等待人工配合 `waiting_human_executions`）；
+- 项目态势查询（含 Andon 止损绳状态 `andon`、待审问题数 `pending_submissions_count`、待审知识提案数 `pending_knowledge_proposals_count`、活跃测试 `active_test_runs`、阻断测试 `blocked_test_runs`、未关联失败项 `unlinked_failed_executions` 与等待人工配合 `waiting_human_executions`）；
+- **项目知识库速查、预算打包可视化与提案审核（`knowledge-search` / `knowledge-pack` / `knowledge-propose` / `knowledge-proposals` / `knowledge-review`）**，提供终端预算/截断可视化调试，替代重型 Web Pack Preview 弹窗；
 - **Andon 止损绳控制（`andon status|raise|clear`）与量化基线对账/五级验证门禁（`measurements get|check|record|audit-gate`）**；
 - **问题收件箱 Benny 报障分拣闭环**：查询、附件读取、7 态审核回写、四档多维查重（`dedupe-check`）、双次实证复现记录与门禁更新（`repro attempt|gate`）及原子补偿回滚（`compensate`）；
 - **Test Hub 流水线套件查询/导入/导出、Base+Variant 派生预览（`test-suite-preview`）、按 `--variant`/`--scope`/`--spec-ref` 发起与重测、实时状态与检查点统计导出、人工配合挂起与恢复（`test-execution-pause` / `test-execution-resume`）、同根因失败手动绑单、多轮重测（`full` / `from_failed`）与版本测试谱系（`lineage`）查询**；
@@ -35,7 +36,7 @@ prerequisites:
   1. 在指定项目中创建结构化 Ticket（需求 / 优化 / Bug / 杂项），支持通过 `--source-submission-id` / `--reporter-name` 透传原始提交人，或通过 `--source-test-execution-id`（或 `--source-test-run-id` + `--source-test-case-key`）绑定失败测试用例；
   2. 查询项目整体队列、运行中 Agent、Test Hub 活跃/阻断/未关联失败态势，以及单条 Ticket 详情（含 `linked_test_executions`、实现差异与待真机清单）；
   3. 按 Token 的 `project_ids` 权限查询问题收件箱（`submissions` / `submission-get` / `submission-attachment`）、执行四档多维查重（`dedupe-check`）、记录双次独立复现与更新复现门禁（`repro attempt|gate`）、回写审核结论（`submission-review`）及触发原子补偿回滚（`compensate`）；
-  4. 查询或触发 Andon 止损绳（`andon status|raise|clear`）以及查询/执行量化基线复测对账与五级验证门禁（`measurements get|check|record|audit-gate`）；
+  4. 查询或触发 Andon 止损绳（`andon status|raise|clear`）、查询/执行量化基线复测对账与五级验证门禁（`measurements get|check|record|audit-gate`），以及执行项目知识库混合搜索、分层任务速查包调试与提案治理（`knowledge-search` / `knowledge-pack` / `knowledge-propose` / `knowledge-proposals` / `knowledge-review`）；
   5. 按 Token 的 `project_ids` 权限管理与查询 Test Hub（`test-suites` / `test-suite-get` / `test-suite-preview`［别名 `preview-derived`］ / `test-suite-import` / `test-suite-export` / `test-runs` / `test-run-create` / `test-run-status` / `test-run-rerun` / `test-run-lineage` / `test-link-task` / `test-execution-pause` / `test-execution-resume`）；
   6. 仅在人类明确表态后，转达真机验收反馈（`verified` / `reopen` / `file_bug`）。
 - **严格禁止的事**：
@@ -61,8 +62,8 @@ prerequisites:
 3. 项目目录兜底：`./.local/agent-pm.json`。
 
 **推荐 Token 最小权限**：
-- **提单 + 查进度 + 问题收件箱分拣 + Test Hub 套件管理/派生预览/发起测试/重测/人工恢复放行（`test-execution-resume`）/绑单/查谱系**：签发 **`orchestrator`** 角色 Token（强烈建议限定目标 `project_ids`；越权访问其他项目服务端直接返回 `403 PROJECT_SCOPE_DENIED`）；
-- **单轮跑测状态查询（`test-run-status`）与人工配合挂起（`test-execution-pause`）**：`worker` / `orchestrator` / `admin` 均可；但 `worker` 调用 `test-suites`、`test-suite-preview`、`test-runs`、`test-run-lineage`、`test-execution-resume`、重测或收件箱接口均会返回 `403 FORBIDDEN`；
+- **提单 + 查进度 + 知识库速查/打包/提案审核 + 问题收件箱分拣 + Test Hub 套件管理/派生预览/发起测试/重测/人工恢复放行（`test-execution-resume`）/绑单/查谱系**：签发 **`orchestrator`** 角色 Token（强烈建议限定目标 `project_ids`；越权访问其他项目服务端直接返回 `403 PROJECT_SCOPE_DENIED`）；
+- **单轮跑测状态查询（`test-run-status`）、人工配合挂起（`test-execution-pause`）与知识库只读速查/提案提交（`knowledge-search` / `knowledge-pack` / `knowledge-propose` / `knowledge-proposals`［仅可见本人提案］）**：`worker` / `orchestrator` / `admin` 均可；但 `worker` 调用 `knowledge-review`、`test-suites`、`test-suite-preview`、`test-runs`、`test-run-lineage`、`test-execution-resume`、重测或收件箱接口均会返回 `403 FORBIDDEN`；`member` 对 `knowledge-propose` / `knowledge-proposals` / `knowledge-review` 均返回 `403 FORBIDDEN`；
 - **代为转达真机反馈（`feedback` 子命令）**：服务端限制仅 **`admin`** 角色可调用。
 
 ---
@@ -221,6 +222,65 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" measurements audit-gate --run-id <RUN_
 
 ---
 
+## 5.6 项目知识库速查、预算打包可视化与提案审核（CLI 封装）
+
+遵循 **0-Token 两跳速查协议**（领单先调 1 次 `knowledge-pack` 默认 `8000` 字符分层预算 → 按 `omitted_slugs` / `l3_index` 二跳 `knowledge-search --slug ... --include-content true` 精准展开 → 排查踩坑经 `knowledge-propose` 提交隔离提案 → `admin`/`orchestrator` 经 `knowledge-review` 审核入库）：
+
+```bash
+# 1. 混合搜索知识条目（默认 include_content=false 返回首跳轻量卡片与高亮片段；支持中英文 FTS5 trigram + 1-2 字短词）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-search \
+  --project <PROJECT_ID> \
+  --query "隔离端口 3200" \
+  --kind redline \
+  --repo agent-pm \
+  --json
+
+# 二跳按精确 slug 拉取完整 Markdown 正文（--include-content true）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-search \
+  --project <PROJECT_ID> \
+  --slug isolated-verification-redlines \
+  --include-content true \
+  --json
+
+# 2. 调试任务分层知识速查包（按 --task <KEY> 或 --project <ID> --query ...；--pretty 输出 L0-L3 预算条与截断/遗漏可视化）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-pack --task APM-27 --max-chars 8000 --pretty
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-pack \
+  --project <PROJECT_ID> \
+  --query "FTS5 混合搜索" \
+  --repo agent-pm \
+  --max-chars 4000 \
+  --out /tmp/pack-debug.json \
+  --json
+
+# 3. 提交隔离知识提案（create | update | deprecate；worker/orchestrator/admin 可调，member 403；支持 --dry-run）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-propose \
+  --project <PROJECT_ID> \
+  --action create \
+  --slug fts5-trigram-escaping \
+  --title "FTS5 trigram 特殊字符转义规范" \
+  --kind pitfall \
+  --priority P1 \
+  --repo agent-pm \
+  --source-task-key APM-25 \
+  --rationale "连字符和冒号未双引号包裹会触发 FTS5 语法错误" \
+  --content "所有 >=3 字符的 FTS5 trigram 检索词必须双引号包裹并转义内部引号。" \
+  --json
+
+# 4. 查看项目知识提案列表（默认 status=pending；worker 仅可见本人提案；传 --id 查单条详情）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-proposals --project <PROJECT_ID> --status pending --json
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-proposals --project <PROJECT_ID> --id <PROPOSAL_ID> --json
+
+# 5. 审核知识提案（仅 admin/orchestrator 可调，worker/member 403；reject 必填 --note；approve 原子更新正文、修订与 FTS5）
+node "<SKILL_DIR>/scripts/ticket-cli.mjs" knowledge-review \
+  --project <PROJECT_ID> \
+  --id <PROPOSAL_ID> \
+  --decision approve \
+  --note "核对准确，合入项目 L2 避坑知识库" \
+  --json
+```
+
+---
+
 ## 6. Test Hub 流水线管理、发起测试、多轮重测与谱系查询（CLI 封装）
 
 ### A. 查询、导入与导出测试流水线套件（Suites）
@@ -334,7 +394,7 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" feedback --key SV-12 --action file_bug
 - `MISSING_TOKEN` / 参数缺失或非法枚举（退出码 `2`）：按返回的 `error` 与 `message` 补齐配置或修正参数，**不要编造结果**。
 - `NETWORK_ERROR`（退出码 `3`）：明确告知 `agent-pm` 服务当前不可达及目标 URL。
 - `400`：参数或跨项目校验失败（如 `INVALID_FAILURE_POLICY`、`INVALID_DEPENDENCY`、`DUPLICATE_KEY`、`PARENT_RUN_REQUIRED`、`SUBMISSION_PROJECT_MISMATCH`、`TEST_EXECUTION_PROJECT_MISMATCH`、`TASK_PROJECT_MISMATCH`、`SOURCE_TEST_MISMATCH`）。
-- `403`：角色或项目作用域不足（`FORBIDDEN` 如 `worker` 调用 `test-suite-preview`/`test-execution-resume`，或 `PROJECT_SCOPE_DENIED`）。
-- `404`：目标实体不存在（含 `VARIANT_NOT_FOUND` 等）。
-- `409`：状态或防重冲突（如 **`ANDON_ACTIVE`** 止损绳已拉响暂停新领单、**`CONFIDENT_DUPLICATE_BLOCKED`** 高置信重复阻断新建单、**`REPRO_GATE_NOT_SATISFIED`** 未达成双次独立复现门禁、`DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
+- `403`：角色或项目作用域不足（`FORBIDDEN` 如 `worker` 调用 `knowledge-review`/`test-suite-preview`/`test-execution-resume`，或 `member` 调用知识提案接口，`PROJECT_SCOPE_DENIED` 项目越权）。
+- `404`：目标实体不存在（含 `CONTEXT_NOT_FOUND`、`PROPOSAL_NOT_FOUND`、`RUN_NOT_FOUND`、`VARIANT_NOT_FOUND` 等）。
+- `409`：状态或防重冲突（如 **`ANDON_ACTIVE`** 止损绳已拉响暂停新领单、**`NO_EFFECTIVE_CHANGE`** 提案内容与当前 active 知识无实质差异、**`SLUG_ALREADY_EXISTS`** 新建 slug 与 active 条目冲突、**`DUPLICATE_PENDING_PROPOSAL`** 其他人已对该 slug 提交待审提案、**`PROJECT_PROPOSAL_LIMIT_EXCEEDED`** 项目待审超 50 条、**`RUN_PROPOSAL_LIMIT_EXCEEDED`** 单 Run 提案超 5 条、**`PROPOSAL_NOT_PENDING`** 提案已非待审态、**`CONFIDENT_DUPLICATE_BLOCKED`** 高置信重复阻断新建单、**`REPRO_GATE_NOT_SATISFIED`** 未达成双次独立复现门禁、`DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
 - `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）、五级验证/基线对账放行拦截（`VERIFICATION_GATE_BLOCKED`）、不可变来源坐标篡改或非独立复现（`IMMUTABLE_SOURCE_COORDINATES` / `REPRO_ATTEMPT_NOT_INDEPENDENT`）、套件模板/派生错误（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID` / `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `UNRESOLVED_TEMPLATE_PARAM` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`）或检查点防漏测门禁（`CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`），按返回 `details` 修正后再重试。

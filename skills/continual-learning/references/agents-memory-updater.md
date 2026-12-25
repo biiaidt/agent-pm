@@ -45,14 +45,21 @@
 No high-signal memory updates.
 ```
 
-## 4. 推荐调用方式（通过 CLI 强制落地护栏）
+## 4. 与 AgentPM 知识库（L0-L3 SSOT）的单向边界
+
+- **职责分离**：Git `PROJECT_MEMORY.md` 仅承载单仓库的高频习惯与环境事实（硬顶 `<= 12 + 12`）；跨仓红线、架构拓扑、跨仓踩坑/决策与修订历史由 AgentPM 知识库（L0-L3 SSOT）承载。
+- **单向防漂移**：仅当本次合并存在净变更（`changed === true`）时，通过 `--repo <repo> --emit-knowledge-proposals` 单向产出对齐 `propose_knowledge_entry` 的原子 L2 候选（或按仓隔离汇总 `continual-learning-memory-<repo>`）进入待审队列；**严禁反向把 AgentPM 知识库拉回写入 Git `PROJECT_MEMORY.md`**。
+
+## 5. 推荐调用方式（通过 CLI 强制落地护栏）
 
 将提炼后的结构化 JSON 候选交由 `continual-learning.mjs` 执行受控合并（先 `--dry-run` 预览，再落盘）：
 
 ```bash
 node skills/continual-learning/scripts/continual-learning.mjs merge \
   --project agentpm \
+  --repo agent-pm \
   --target PROJECT_MEMORY.md \
   --candidates-file .local/candidates.json \
+  --emit-knowledge-proposals \
   --dry-run --json
 ```

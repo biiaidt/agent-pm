@@ -22,9 +22,9 @@ description: >-
 
 首次启动循环时，必须按顺序完成以下步骤：
 
-1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md` 及 `references/api-and-mcp.md`），遵循其中的双角色 MCP 映射、渐进式上下文、角色隔离与脱敏红线：
-   - **主控循环自身固定调用 `ServerName: "agent-pm-orchestrator"`**（读取态势、录单、领单、审计、回收锁、维护上下文、Test Hub 派生预览/人工恢复放行 `resume_test_execution_from_human`/建修复单/关联/发起重测/查谱系）；
-   - **派发出的所有 Worker 子 Agent（含研发 Worker 与跑测 Worker）严格限定只能调用 `ServerName: "agent-pm-worker"`**（跑测 Worker 遇真机人工步骤可调 `pause_test_execution_for_human`，但严禁调用 `agent-pm-orchestrator` 或 `resume_test_execution_from_human`）。
+1. **先加载基础协议**：读取全局 `agent-pm` 技能（`~/.gemini/config/skills/agent-pm/SKILL.md` 及 `references/api-and-mcp.md`），遵循其中的双角色 MCP 映射、渐进式上下文与 0-Token 两跳速查协议、角色隔离与脱敏红线：
+   - **主控循环自身固定调用 `ServerName: "agent-pm-orchestrator"`**（读取态势、录单、领单、审计、回收锁、知识库速查/维护与提案审核 `get_task_knowledge_pack` / `upsert_project_context` / `review_knowledge_candidate`、Test Hub 派生预览/人工恢复放行 `resume_test_execution_from_human`/建修复单/关联/发起重测/查谱系）；
+   - **派发出的所有 Worker 子 Agent（含研发 Worker 与跑测 Worker）严格限定只能调用 `ServerName: "agent-pm-worker"`**（研发 Worker 领单先调 1 次 `get_task_knowledge_pack` → 按需二跳 `get_project_context` → 踩坑经 `propose_knowledge_entry` 提交待审提案；跑测 Worker 遇真机人工步骤可调 `pause_test_execution_for_human`；严禁调用 `agent-pm-orchestrator`、`review_knowledge_candidate`、`upsert_project_context` 或 `resume_test_execution_from_human`）。
 2. **解析运行参数**：
    - `project_id`：用户指定；未指定时调用 `list_projects`——若仅 1 个项目直接使用，若有多个则询问用户；
    - `interval_seconds`：默认 **`30`**；
@@ -49,6 +49,7 @@ description: >-
        "fabricated": 0,
        "blocked": 0,
        "recovered": 0,
+       "knowledge_proposals_reviewed": 0,
        "test_fix_tickets_created": 0,
        "test_reruns_triggered": 0
      }
@@ -112,8 +113,8 @@ description: >-
    - 若某活跃 Test Run 的 `stale_executions_count > 0`，且对应跑测 Worker 已失联，调用 `recover_stale_test_execution(test_task_id=..., action="requeue", reason="...")` 回收过期租约（服务端超过最大尝试次数 `3` 次会自动记为 `failed` 并按阶段 `failure_policy` 收敛）。
    - **严禁回收人工挂起项**：处于 `waiting_for_human` 状态的执行项其 `lease_expires_at` 已冻结为 `null`，服务端批量回收会自动严格跳过，定向调用 `recover_stale_test_execution(execution_id=...)` 也会返回 `409 EXECUTION_WAITING_FOR_HUMAN`；此类执行项由 P2.5 的人工介入流程处理。
 
-### P2.5 — Test Hub 人工配合呼叫（`waiting_human_executions`）、阻断失败精准建单与多轮重测推进
-对照 `snapshot.waiting_human_executions`、`snapshot.unlinked_failed_executions` 与 `snapshot.blocked_test_runs`：
+### P2.5 — Test Hub 人工配合呼叫（`waiting_human_executions`）、阻断失败精准建单、多轮重测推进与知识提案巡检
+对照 `snapshot.waiting_human_executions`、`snapshot.unlinked_failed_executions`、`snapshot.blocked_test_runs` 与 `snapshot.pending_knowledge_proposals_count`：
 1. **最高优先：呼叫老板处理人工挂起测试（`waiting_human_executions[]`）**：
    - 当 `snapshot.waiting_human_executions` 非空时，对尚未提醒过的新挂起 `execution_id` **第一时间输出醒目的人工配合通知卡片**，列出：`test_task_id`、`execution_id`、`stage_key`/`case_key`、`checkpoint_key`、`variant_key`/`spec_ref`、`instruction_for_human`、二维码/指引截图 `artifact_urls`、`paused_at` 与已冻结的 `remaining_lease_seconds`；
    - 在 `scratch/loop-state.json` 中记录已提醒的 `execution_id`（避免每 30 秒刷屏重复告警）；
@@ -126,10 +127,12 @@ description: >-
    - 对 `snapshot.blocked_test_runs` 中 `unlinked_failed_count === 0`（全部失败项均已关联修复单）的阻断测试单，调用 `get_test_run_lineage(project_id, root_run_id)` 检查 `all_linked_tasks_resolved`；
    - 当关联修复单均已 `done`，且新构建产物（新 `build_number` / `version` / `installer_url` / `commits`）已就绪（或用户/打包流水线已提供新包信息）时，调用 `rerun_test_run(parent_run_id="<TR-KEY>", rerun_mode="full"|"from_failed", variant_key?, spec_ref?, scope?, ...)` 发起 Round N+1（自动继承父轮次的 `variant_key`/`spec_ref`/`scope`；快速验证阻断阶段可用 `from_failed`；最终封板签收用默认 `full`），`stats.test_reruns_triggered += 1`；若尚未出新包，则在状态卡片中简要提示等待重打包，**严禁拿未含修复代码的旧包盲目空跑重测**。
    - 当最新轮次跑测完成并达成 `release_qualified === true`（`passed` 或 `passed_with_warnings`）时，输出发版门禁达成通知，并醒目列出 `warnings_summary` 与 `warning_checkpoints[]` 供人工发版前最终确认。
+4. **待审知识提案巡检（`pending_knowledge_proposals_count > 0`）**：
+   - 当 `snapshot.pending_knowledge_proposals_count > 0` 时，通过 `GET /api/projects/:id/knowledge/proposals?status=pending`（或 `ticket-cli.mjs knowledge-proposals --project <ID>`）读取待审提案队列，核对其 `action`、`target_slug`、`kind`、`applies_to`、`rationale` 与脱敏状态后调用 `review_knowledge_candidate(proposal_id, decision="approve"|"reject", review_note=...)` 审核（`approve` 原子写入 `project_contexts`、`project_context_revisions` 与 FTS5；`reject` 须填写具体 `review_note`），并累加 `stats.knowledge_proposals_reviewed += 1`。
 
 ### P3 — 领单与派发新研发子 Agent（仅当 `capacity.available_slots > 0`）
 当 `snapshot.capacity.available_slots > 0` 且 `snapshot.queues.dispatchable` 非空时（包含常规任务与 P2.5 自动创建的测试修复单，按优先级依次派发直至满槽位）：
-1. 取最高优先级的任务 `task_key`，调用 `get_task_detail(task_key)`（若含 `linked_test_executions`，将失败用例复现摘要、报错堆栈与证据链接一并注入 Worker 指令）与按需调用 `get_project_context`；
+1. 取最高优先级的任务 `task_key`，调用 `get_task_detail(task_key)`（若含 `linked_test_executions`，将失败用例复现摘要、报错堆栈与证据链接一并注入 Worker 指令），并遵循 **0-Token 两跳速查协议**：主控可预调 1 次 `get_task_knowledge_pack(task_key)`（默认 8000 字符 L0-L3 分层包）注入核心摘要，或直接要求 Worker 领单后先调 1 次 `get_task_knowledge_pack(task_key)` 再按 `omitted_slugs`/`l3_index` 按需二跳 `get_project_context(slugs=..., include_content=true)`；
 2. **派发前可执行性预检**：若需求含糊或缺少可验证验收标准 → `update_task(task_key, status="blocked", blocked_reason="...")` 并通知用户；
 3. **原子抢锁 + 异步派发（绝不阻塞等待）**：
    - 调用 `claim_task(task_key, host, agent_name="worker-" + task_key.toLowerCase(), conversation_id=<当前会话ID>, branch="agent/" + task_key)`（若 `409` 跳过）；
@@ -139,9 +142,9 @@ description: >-
 ### P4 — 静默保洁输出 + 持久化状态 + 续挂下一轮
 1. 将最新状态写回 `<appDataDir>/brain/<conversation-id>/scratch/loop-state.json`。
 2. **静默心跳纪律（Quiet-Tick Rule，防爆上下文）**：
-   - 若本轮**无任何状态变化**（未审计、未派发、未回收、无新人工挂起告警、未建测试修复单/未触发重测、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表（其中 `test_active` / `test_blocked` / `test_unlinked` / `waiting_human` 分别取自 `snapshot.active_test_runs.length`、`snapshot.blocked_test_runs.length`、`snapshot.unlinked_failed_executions.length`、`snapshot.waiting_human_executions.length`）：
+   - 若本轮**无任何状态变化**（未审计、未派发、未回收、无待审知识提案处理、无新人工挂起告警、未建测试修复单/未触发重测、无报错）：`consecutive_idle_ticks += 1`，**只输出严格 1 行精简心跳**，绝不重复展开整张任务表（其中 `kb_proposals` 取自 `snapshot.pending_knowledge_proposals_count`，`test_active` / `test_blocked` / `test_unlinked` / `waiting_human` 分别取自 `snapshot.active_test_runs.length`、`snapshot.blocked_test_runs.length`、`snapshot.unlinked_failed_executions.length`、`snapshot.waiting_human_executions.length`）：
      ```text
-     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H> | pending_submissions=<S> | test_runs=<TA>active/<TB>blocked(unlinked=<TU>,waiting_human=<WH>)
+     [tick #<N> HH:MM:SS] idle | active=<A>(<keys>) | dispatchable=<D> | pending_audit=<P> | device_pending=<H> | pending_submissions=<S> | kb_proposals=<KP> | test_runs=<TA>active/<TB>blocked(unlinked=<TU>,waiting_human=<WH>)
      ```
    - 若本轮**有动作**（审计结论、派发新单、回收锁、测试失败自动建单/重测、发版门禁达成、告警）：`consecutive_idle_ticks = 0`，输出简洁的动作摘要卡片。
    - 每当 `consecutive_idle_ticks` 达到 `60` 的整数倍（约 30 分钟连续空转）时，附带一行提示：“已连续空转较久，如需释放上下文可使用 `/compact`，循环状态已持久化在 `scratch/loop-state.json`。”

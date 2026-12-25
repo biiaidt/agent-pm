@@ -14,7 +14,7 @@
 - 建议分支 / Worktree: `{BRANCH}`
 - 目标仓库: `{TARGET_REPOS}`
 - 所需能力: `{REQUIRED_CAPABILITIES}`
-- `agent-pm` MCP 连接方式：**仅允许使用 `ServerName: "agent-pm-worker"`**（可调用 `get_task_detail`、`get_project_context`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`）
+- `agent-pm` MCP 连接方式：**仅允许使用 `ServerName: "agent-pm-worker"`**（可调用 `get_task_detail`、`get_task_knowledge_pack`、`get_project_context`、`propose_knowledge_entry`、`get_andon_status`、`raise_andon`、`heartbeat_run`、`upload_run_artifact`、`submit_run_report`）
 
 ## 2. 需求描述与验收条款（Acceptance Criteria）
 {TASK_DESCRIPTION}
@@ -32,7 +32,10 @@
 {PREVIOUS_RETRY_INSTRUCTIONS_OR_HUMAN_FEEDBACK}
 
 ## 4. 执行铁律（必须严格遵守）
-1. **严格 MCP 角色隔离（最高红线）**：
+1. **开工两跳速查与知识提案（0-Token 协议）**：
+   - 动手前先调 1 次 `get_task_knowledge_pack(task_key="{TASK_KEY}")`（默认 8000 字符 L0-L3 预算包），若 `omitted_slugs` 或 `l3_index` 含强相关条目再二跳调 `get_project_context(project_id="{PROJECT_ID}", slugs=[...], include_content=true)` 按需展开；
+   - 排查出高价值跨仓踩坑/决策时，可通过 `propose_knowledge_entry`（携带 `source_run_id="{RUN_ID}"` 与 `source_task_keys=["{TASK_KEY}"]`）提交隔离提案（严禁调用 `upsert_project_context` 或 `review_knowledge_candidate`）。
+2. **严格 MCP 角色隔离（最高红线）**：
    - **只能调用 `ServerName: "agent-pm-worker"`**；
    - **严禁调用 `ServerName: "agent-pm-orchestrator"`**（主控审计时会核查你的 `transcript.jsonl`，一旦发现任何调用 `agent-pm-orchestrator` 的记录，直接按越权/造假一票否决并熔断）。
 2. **代码与工作区安全**：

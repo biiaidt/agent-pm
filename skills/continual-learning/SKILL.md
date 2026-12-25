@@ -4,9 +4,10 @@ description: >-
   Cross-project incremental long-term memory maintenance engine with 0-Token
   throttling, mtime source indexing, controlled <=12-bullet merging
   (agents-memory-updater protocol), APM-20 secret/redaction filtering, strict
-  project_id scope isolation, and optional agent-pm upsert_project_context
-  candidate generation. Use when maintaining PROJECT_MEMORY.md or AGENTS.md
-  learned sections across agentpm, scenevoca, uninstaller, or other repos.
+  project_id scope isolation, and one-way drift-free bridge to AgentPM
+  propose_knowledge_entry (repo-scoped slug & --emit-knowledge-proposals). Use
+  when maintaining PROJECT_MEMORY.md or AGENTS.md learned sections across
+  agentpm, scenevoca, uninstaller, or other repos.
 ---
 
 # `continual-learning` — 跨项目长期记忆增量自动维护引擎
@@ -36,7 +37,15 @@ description: >-
 4. **安全脱敏与项目作用域隔离护栏**：
    - 内置同步自 `APM-20` 的 8 类密钥正则、`key=value` 凭据拦截、本机隐私路径（`/Users/`、`C:\Users\`、`/workspace/`、`.pnpm/`）拦截、日志刷屏拦截与一次性临时指令过滤；
    - 强制绑定单一 `--project <project_id>`，拦截跨项目污染（如把 `scenevoca`/`SV-*` 或 `uninstaller`/`UNINST-*` 的规则/模型指定写入 `agentpm`）及跨项目全局模型覆盖；
-   - 支持 `--dry-run` 零副作用预览与 `--emit-context-candidate` 生成可直接用于 `agent-pm` `upsert_project_context` 的脱敏提案 JSON。
+   - 支持 `--dry-run` 零副作用预览，以及与 AgentPM 知识库底座（APM-25）的**单向防漂移桥接**。
+5. **Git `PROJECT_MEMORY.md` vs AgentPM 知识库（L0-L3 SSOT）职责边界与单向防漂移桥接（APM-27）**：
+   - **Git `PROJECT_MEMORY.md`**（单仓局部记忆）：严格限于当前单仓库的稳定习惯与环境事实（`<= 12` 条用户偏好 + `<= 12` 条仓库事实），随代码库演进，由本地 `continual-learning.mjs` 增量维护；
+   - **AgentPM 知识库**（跨仓 L0-L3 SSOT）：项目级红线、多仓拓扑、跨仓踩坑/决策/手册与版本修订历史，由 AgentPM `knowledge_proposals` 隔离审核流治理；
+   - **严格单向桥接，绝不反向回写**：
+     - 仅当本次合并确有净变更（**`mergeResult.changed === true`**）时，才生成对齐 `propose_knowledge_entry` 的提案负载（无净新增时零输出，避免触发 `409 NO_EFFECTIVE_CHANGE` 或噪音刷屏）；
+     - 仓库级汇总提案采用按仓隔离 slug **`continual-learning-memory-<repo>`**（通过 `--repo <name>` 指定或自动推导），彻底消除同一项目多仓库（如 `word-atlas` vs `scenevoca-ios`）互相覆盖隐患；
+     - 启用 **`--emit-knowledge-proposals`** 时，仅将本次净新增/更新的条目提炼为原子 **L2 候选**（默认上限 `<= 5` 条对齐单 Run 配额，严格符合 `propose_knowledge_entry` Schema 与 `applies_to.repos: [<repo>]`），供 Worker / Orchestrator 提交待审；
+     - **严禁双向回写**：本工具绝不从 AgentPM 知识库反向拉取并写回 Git `PROJECT_MEMORY.md`，防止多仓 SSOT 倒灌撑爆单仓 `<= 12+12` 预算。
 
 ---
 
@@ -65,9 +74,19 @@ node skills/continual-learning/scripts/continual-learning.mjs maintain \
   --target PROJECT_MEMORY.md \
   --dry-run --json
 
-# 4. 实际执行增量维护并生成 agent-pm Project Context 更新候选
+# 4. 实际执行增量维护并在有净变更时单向输出对齐 propose_knowledge_entry 的按仓隔离提案 / 原子 L2 候选
 node skills/continual-learning/scripts/continual-learning.mjs maintain \
   --project agentpm \
+  --repo agent-pm \
+  --source /tmp/agent-runs \
+  --target PROJECT_MEMORY.md \
+  --emit-knowledge-proposals \
+  --json
+
+# 兼容旧版：仅在 changed === true 时同时输出按仓隔离 contextCandidate 与 knowledgeProposal（target_slug=continual-learning-memory-<repo>）
+node skills/continual-learning/scripts/continual-learning.mjs maintain \
+  --project agentpm \
+  --repo agent-pm \
   --source /tmp/agent-runs \
   --target PROJECT_MEMORY.md \
   --emit-context-candidate --json
@@ -92,5 +111,5 @@ node skills/continual-learning/scripts/continual-learning.mjs status \
    - 将 `skills/continual-learning/` 安装至目标环境（或直接引用 `agent-pm` 仓库内脚本）；
    - 绑定本项目 `--project <project_id>`（例如 `scenevoca` 或 `uninstaller`）；
    - 先执行 `--dry-run --json` 审查候选更新与拦截清单，确认无误后正式落盘至 `PROJECT_MEMORY.md`（或 `AGENTS.md`）；
-   - 如需同步至 `agent-pm` 控制台项目上下文，运行 `context-candidate --project <id> --target PROJECT_MEMORY.md --json` 生成脱敏提案后，由主控调用 `upsert_project_context` 写入。
+   - 如需将单仓净新增知识单向上报至 `agent-pm` 知识库提案队列，在 `maintain` / `merge` 加上 `--repo <repo-name> --emit-knowledge-proposals`（仅在 `changed === true` 时产出对齐 `propose_knowledge_entry` 的原子 L2 提案），或运行 `context-candidate --project <id> --repo <repo-name> --format proposal --target PROJECT_MEMORY.md --json` 生成按仓隔离 slug（`continual-learning-memory-<repo>`）提案后提交 `propose_knowledge_entry` 审核入库；严禁将 AgentPM 跨仓知识反向回写进 `PROJECT_MEMORY.md`。
 3. **二次空跑幂等验收**：在源日志未变更的情况下立即重跑相同命令，必须命中 0-Token 快速退出（`triggered: false`）或 `No high-signal memory updates.`，且目标记忆文件 `mtime` 与内容零变更。

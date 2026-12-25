@@ -39,6 +39,17 @@ const VALID_CONTEXT_CATEGORIES = new Set([
   'redlines',
   'other',
 ]);
+const VALID_KNOWLEDGE_KINDS = new Set([
+  'redline',
+  'topology',
+  'pitfall',
+  'decision',
+  'playbook',
+  'glossary',
+]);
+const VALID_PROPOSAL_ACTIONS = new Set(['create', 'update']);
+const DEFAULT_MAX_KNOWLEDGE_PROPOSALS = 5;
+const KNOWLEDGE_ONE_LINER_MAX_CHARS = 140;
 const SOURCE_EXTENSIONS = new Set(['.jsonl', '.json', '.md', '.txt', '.log']);
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', '.next', '.turbo', 'coverage']);
 
@@ -1084,11 +1095,133 @@ function extractCandidatesFromSources(changedSources, expectedProjectId) {
   return candidates;
 }
 
-function buildProjectContextCandidate({ projectId, sections, slug, title, category, tags }) {
+function sanitizeRepoSlug(raw) {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@[^/]+\//, '')
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^[-_]+|[-_]+$/g, '');
+  if (!cleaned) return '';
+  const safeStart = /^[a-z0-9]/.test(cleaned) ? cleaned : `r-${cleaned}`;
+  return safeStart.slice(0, 38).replace(/[-_]+$/g, '') || 'repo';
+}
+
+function buildRepoScopedMemorySlug(repoSlug) {
+  const safeRepo = sanitizeRepoSlug(repoSlug);
+  if (!safeRepo) return 'continual-learning-memory';
+  return `continual-learning-memory-${safeRepo}`.slice(0, 64).replace(/[-_]+$/g, '');
+}
+
+function resolveRepoIdentity({ explicitRepo, targetFile, projectId }) {
+  if (explicitRepo && String(explicitRepo).trim()) {
+    const repoName = String(explicitRepo).trim();
+    return {
+      repoName,
+      repoSlug: sanitizeRepoSlug(repoName) || sanitizeRepoSlug(projectId) || 'repo',
+      explicit: true,
+    };
+  }
+  const targetDir = targetFile ? path.dirname(path.resolve(targetFile)) : '';
+  if (targetDir) {
+    const pkgPath = path.join(targetDir, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg && typeof pkg.name === 'string' && pkg.name.trim()) {
+          const rawName = pkg.name.trim().replace(/^@[^/]+\//, '');
+          const slug = sanitizeRepoSlug(rawName);
+          if (slug) {
+            return { repoName: rawName, repoSlug: slug, explicit: false };
+          }
+        }
+      } catch {
+        // ignore invalid package.json
+      }
+    }
+    if (fs.existsSync(path.join(targetDir, '.git'))) {
+      const base = path.basename(targetDir);
+      const slug = sanitizeRepoSlug(base);
+      if (slug && !/^(?:tmp|temp|var|folders|apm\d+-)/.test(slug)) {
+        return { repoName: base, repoSlug: slug, explicit: false };
+      }
+    }
+  }
+  const fallback = String(projectId || 'repo').trim();
+  return {
+    repoName: fallback,
+    repoSlug: sanitizeRepoSlug(fallback) || 'repo',
+    explicit: false,
+  };
+}
+
+function deriveKnowledgeOneLiner(raw, fallback = '') {
+  const src = String(raw || fallback || '').replace(/\s+/g, ' ').trim();
+  if (!src) return '';
+  const chars = Array.from(src);
+  if (chars.length <= KNOWLEDGE_ONE_LINER_MAX_CHARS) return src;
+  return `${chars.slice(0, KNOWLEDGE_ONE_LINER_MAX_CHARS - 1).join('').trimEnd()}…`;
+}
+
+function inferAtomicKnowledgeKind(text) {
+  if (
+    /\b(?:never|avoid|do\s+not|don't|pitfall|bug|crash|error|broken|regression|corrupt|leak|fail|forbid|prohibit)\b/i.test(
+      text,
+    ) ||
+    /(?:踩坑|避坑|严禁|禁止|不要|切忌|报错|崩溃|故障|泄漏|污染|死锁|冲突)/.test(text)
+  ) {
+    return 'pitfall';
+  }
+  return 'playbook';
+}
+
+function inferAtomicKnowledgeCategory(text, kind) {
+  if (/\b(?:test|vitest|pytest|smoke|e2e|assert|coverage)\b/i.test(text) || /(?:单测|测试|回归|冒烟)/.test(text)) {
+    return 'testing';
+  }
+  if (/\b(?:build|compile|monorepo|workspace|dependency|architecture|sqlite|fts5)\b/i.test(text) || /(?:架构|编译|构建|依赖顺序)/.test(text)) {
+    return 'architecture';
+  }
+  return kind === 'pitfall' ? 'other' : 'other';
+}
+
+function buildAtomicProposalSlug(repoSlug, text) {
+  const hash = crypto.createHash('sha256').update(`${repoSlug}\n${text.toLowerCase().trim()}`).digest('hex').slice(0, 8);
+  const topicMatch = /^([A-Za-z0-9][A-Za-z0-9 _/-]{1,30}):\s+/.exec(text.trim());
+  const rawTopic = topicMatch ? topicMatch[1] : text.slice(0, 28);
+  const topicPart = rawTopic
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 20);
+  const shortRepo = sanitizeRepoSlug(repoSlug).slice(0, 18) || 'repo';
+  const slug = topicPart ? `cl-${shortRepo}-${topicPart}-${hash}` : `cl-${shortRepo}-${hash}`;
+  return slug.slice(0, 64).replace(/[-_]+$/g, '');
+}
+
+function dedupeTagList(tags) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of tags || []) {
+    const t = String(raw || '').trim().slice(0, 40);
+    if (!t) continue;
+    const key = t.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+function buildProjectContextCandidate({ projectId, sections, slug, repo, title, category, tags }) {
   if (!PROJECT_ID_RE.test(projectId)) {
     throw new CliError('INVALID_PROJECT_ID', `Invalid project id "${projectId}".`, '', 2);
   }
-  const resolvedSlug = slug || 'continual-learning-memory';
+  const explicitRepo = repo && String(repo).trim() ? String(repo).trim() : null;
+  const resolvedSlug =
+    slug || (explicitRepo ? buildRepoScopedMemorySlug(explicitRepo) : 'continual-learning-memory');
   if (!SLUG_RE.test(resolvedSlug)) {
     throw new CliError('INVALID_SLUG', `Invalid context slug "${resolvedSlug}".`, '', 2);
   }
@@ -1116,15 +1249,258 @@ function buildProjectContextCandidate({ projectId, sections, slug, title, catego
   const redacted = redactBody(contentRaw, { maxLength: 190_000 });
   const prefCount = sections.learned_user_preferences.length;
   const factCount = sections.learned_workspace_facts.length;
-  return {
+  const defaultTags = explicitRepo
+    ? dedupeTagList(['continual-learning', 'memory', projectId, sanitizeRepoSlug(explicitRepo)])
+    : ['continual-learning', 'memory', projectId];
+
+  const payload = {
     project_id: projectId,
     slug: resolvedSlug,
-    title: title || `Long-Term Memory (${projectId})`,
+    title:
+      title ||
+      (explicitRepo
+        ? `Long-Term Memory (${projectId} / ${explicitRepo})`
+        : `Long-Term Memory (${projectId})`),
     category: resolvedCategory,
-    summary: `Auto-maintained high-signal memory for ${projectId}: ${prefCount} preferences, ${factCount} workspace facts (capped at <=${MAX_LEARNED_ITEMS_PER_SECTION} per section).`,
+    summary: `Auto-maintained high-signal memory for ${explicitRepo ? `${projectId}/${explicitRepo}` : projectId}: ${prefCount} preferences, ${factCount} workspace facts (capped at <=${MAX_LEARNED_ITEMS_PER_SECTION} per section).`,
     content: redacted.text,
-    tags: tags && tags.length > 0 ? tags : ['continual-learning', 'memory', projectId],
+    tags: tags && tags.length > 0 ? dedupeTagList(tags) : defaultTags,
   };
+  if (explicitRepo) {
+    payload.applies_to = { repos: [explicitRepo], modules: [], capabilities: [] };
+  }
+  return payload;
+}
+
+function buildRepoKnowledgeProposal({
+  projectId,
+  sections,
+  mergeResult,
+  repoIdentity,
+  slug,
+  title,
+  kind,
+  category,
+  action,
+  tags,
+  sourceRunId,
+  sourceTaskKeys,
+}) {
+  if (!PROJECT_ID_RE.test(projectId)) {
+    throw new CliError('INVALID_PROJECT_ID', `Invalid project id "${projectId}".`, '', 2);
+  }
+  const resolvedAction = action || 'create';
+  if (!VALID_PROPOSAL_ACTIONS.has(resolvedAction)) {
+    throw new CliError(
+      'INVALID_PROPOSAL_ACTION',
+      `Invalid --proposal-action "${resolvedAction}". Expected create or update.`,
+      '',
+      2,
+    );
+  }
+  const resolvedSlug = slug || buildRepoScopedMemorySlug(repoIdentity.repoSlug);
+  if (!SLUG_RE.test(resolvedSlug)) {
+    throw new CliError('INVALID_SLUG', `Invalid knowledge proposal slug "${resolvedSlug}".`, '', 2);
+  }
+  const resolvedKind = kind || 'playbook';
+  if (!VALID_KNOWLEDGE_KINDS.has(resolvedKind)) {
+    throw new CliError(
+      'INVALID_KNOWLEDGE_KIND',
+      `Invalid knowledge kind "${resolvedKind}". Expected one of: ${Array.from(VALID_KNOWLEDGE_KINDS).join(', ')}.`,
+      '',
+      2,
+    );
+  }
+  const resolvedCategory = category || 'other';
+  if (!VALID_CONTEXT_CATEGORIES.has(resolvedCategory)) {
+    throw new CliError(
+      'INVALID_CATEGORY',
+      `Invalid category "${resolvedCategory}". Expected one of: ${Array.from(VALID_CONTEXT_CATEGORIES).join(', ')}.`,
+      '',
+      2,
+    );
+  }
+
+  const contentRaw = renderMemoryDocument(sections, { projectId });
+  const secretHits = scanForSecrets(contentRaw);
+  if (secretHits.length > 0) {
+    throw new CliError(
+      'SECRET_LEAK_DETECTED',
+      `Refusing to emit knowledge proposal: secret detected (${secretHits.join(', ')}).`,
+      'Remove secret-bearing lines from the memory document before proposing to AgentPM.',
+      2,
+    );
+  }
+
+  const redacted = redactBody(contentRaw, { maxLength: 190_000 });
+  const prefCount = sections.learned_user_preferences.length;
+  const factCount = sections.learned_workspace_facts.length;
+  const addedCount = mergeResult ? mergeResult.added.length : 0;
+  const updatedCount = mergeResult ? mergeResult.updated.length : 0;
+  const resolvedTitle = title || `Repo Memory (${repoIdentity.repoName})`;
+  const summary = `Repo-isolated long-term memory for ${repoIdentity.repoName} (${projectId}): ${prefCount} preferences, ${factCount} workspace facts (one-way bridge; <=${MAX_LEARNED_ITEMS_PER_SECTION} per section).`;
+  const rationale = mergeResult
+    ? `One-way bridge from ${repoIdentity.repoName} PROJECT_MEMORY.md after net changes (+${addedCount} added, ~${updatedCount} updated).`
+    : `One-way repo-isolated memory proposal exported from ${repoIdentity.repoName} PROJECT_MEMORY.md.`;
+
+  const proposal = {
+    project_id: projectId,
+    action: resolvedAction,
+    target_slug: resolvedSlug,
+    title: resolvedTitle.slice(0, 160),
+    kind: resolvedKind,
+    category: resolvedCategory,
+    priority: 2,
+    one_liner: deriveKnowledgeOneLiner(summary, resolvedTitle),
+    summary: summary.slice(0, 500),
+    content: redacted.text,
+    tags:
+      tags && tags.length > 0
+        ? dedupeTagList(tags)
+        : dedupeTagList(['continual-learning', 'memory', projectId, repoIdentity.repoSlug]),
+    applies_to: {
+      repos: [repoIdentity.repoName],
+      modules: [],
+      capabilities: [],
+    },
+    rationale: rationale.slice(0, 2000),
+  };
+
+  if (Array.isArray(sourceTaskKeys) && sourceTaskKeys.length > 0) {
+    proposal.source_task_keys = dedupeTagList(sourceTaskKeys.map((k) => String(k).toUpperCase()));
+  }
+  if (sourceRunId) {
+    proposal.source_run_id = String(sourceRunId).trim();
+  }
+  return proposal;
+}
+
+function buildAtomicKnowledgeProposals({
+  projectId,
+  mergeResult,
+  repoIdentity,
+  action,
+  maxProposals = DEFAULT_MAX_KNOWLEDGE_PROPOSALS,
+  tags,
+  sourceRunId,
+  sourceTaskKeys,
+}) {
+  if (!mergeResult || !mergeResult.changed) {
+    return { proposals: [], cappedCount: 0 };
+  }
+  const resolvedAction = action || 'create';
+  if (!VALID_PROPOSAL_ACTIONS.has(resolvedAction)) {
+    throw new CliError(
+      'INVALID_PROPOSAL_ACTION',
+      `Invalid --proposal-action "${resolvedAction}". Expected create or update.`,
+      '',
+      2,
+    );
+  }
+
+  const netChanges = [
+    ...mergeResult.added.map((entry) => ({
+      changeType: 'added',
+      section: entry.section,
+      text: entry.text,
+      previous: null,
+    })),
+    ...mergeResult.updated.map((entry) => ({
+      changeType: 'updated',
+      section: entry.section,
+      text: entry.next,
+      previous: entry.previous,
+    })),
+  ];
+
+  const cap = Math.max(1, Math.min(20, Number(maxProposals) || DEFAULT_MAX_KNOWLEDGE_PROPOSALS));
+  const selected = netChanges.slice(0, cap);
+  const cappedCount = Math.max(0, netChanges.length - selected.length);
+  const seenSlugs = new Set();
+  const proposals = [];
+
+  for (const item of selected) {
+    const secretHits = scanForSecrets(item.text);
+    if (secretHits.length > 0) {
+      throw new CliError(
+        'SECRET_LEAK_DETECTED',
+        `Refusing to emit atomic knowledge proposal: secret detected (${secretHits.join(', ')}).`,
+        'Sanitize candidate text before emitting proposals.',
+        2,
+      );
+    }
+
+    const kind = inferAtomicKnowledgeKind(item.text);
+    const category = inferAtomicKnowledgeCategory(item.text, kind);
+    let slug = buildAtomicProposalSlug(repoIdentity.repoSlug, item.text);
+    let suffix = 2;
+    while (seenSlugs.has(slug)) {
+      slug = `${slug.slice(0, 60)}-${suffix++}`;
+    }
+    seenSlugs.add(slug);
+
+    const sectionLabel =
+      item.section === 'learned_user_preferences'
+        ? 'Learned User Preferences'
+        : 'Learned Workspace Facts';
+    const sectionTag =
+      item.section === 'learned_user_preferences' ? 'user-preference' : 'workspace-fact';
+
+    const topicPrefix = /^([^:：]{2,48})[:：]\s+(.+)$/.exec(item.text.trim());
+    const baseTitle = topicPrefix
+      ? `${topicPrefix[1].trim()} (${repoIdentity.repoName})`
+      : `${deriveKnowledgeOneLiner(item.text, 'Learned Rule').slice(0, 80)} (${repoIdentity.repoName})`;
+    const contentLines = [
+      `# ${baseTitle}`,
+      '',
+      `- Repo: \`${repoIdentity.repoName}\``,
+      `- Source Section: ${sectionLabel}`,
+      `- Change Type: ${item.changeType}`,
+      '',
+      item.text,
+    ];
+    if (item.previous) {
+      contentLines.push('', `> Previous wording: ${item.previous}`);
+    }
+    const redactedContent = redactBody(contentLines.join('\n'), { maxLength: 190_000 });
+    const redactedText = redactBody(item.text, { maxLength: 500 }).text;
+
+    const proposal = {
+      project_id: projectId,
+      action: resolvedAction,
+      target_slug: slug,
+      title: baseTitle.slice(0, 160),
+      kind,
+      category,
+      priority: 2,
+      one_liner: deriveKnowledgeOneLiner(redactedText, baseTitle),
+      summary: `${sectionLabel} (${repoIdentity.repoName}): ${redactedText}`.slice(0, 500),
+      content: redactedContent.text,
+      tags: dedupeTagList([
+        'continual-learning',
+        'l2-atomic',
+        repoIdentity.repoSlug,
+        sectionTag,
+        ...(tags || []),
+      ]),
+      applies_to: {
+        repos: [repoIdentity.repoName],
+        modules: [],
+        capabilities: [],
+      },
+      rationale: `Net-${item.changeType} atomic L2 learning from ${repoIdentity.repoName} PROJECT_MEMORY.md (${sectionLabel}); one-way bridge without writing back to Git memory.`,
+    };
+
+    if (Array.isArray(sourceTaskKeys) && sourceTaskKeys.length > 0) {
+      proposal.source_task_keys = dedupeTagList(sourceTaskKeys.map((k) => String(k).toUpperCase()));
+    }
+    if (sourceRunId) {
+      proposal.source_run_id = String(sourceRunId).trim();
+    }
+    proposals.push(proposal);
+  }
+
+  return { proposals, cappedCount };
 }
 
 // --- Help Texts (Layered, cli-for-agents compliant) ---
@@ -1205,36 +1581,51 @@ Options:
   --now-ms <epochMs>            Override clock in ms
   --dry-run                     Preview changes without modifying target, state, or index files
   --force                       Bypass throttle gate (useful for manual bootstrap/verification)
-  --emit-context-candidate      Include agent-pm upsert_project_context JSON proposal
-  --context-slug <slug>         Slug for upsert_project_context (default: continual-learning-memory)
-  --context-category <cat>      Category for upsert_project_context (default: other)
-  --context-candidate-out <p>   Optional path to write context candidate JSON
+  --repo <name>                 Repo name for isolated slug continual-learning-memory-<repo> & applies_to.repos
+  --emit-context-candidate      When changed===true, emit contextCandidate & repo-isolated knowledgeProposal
+  --emit-knowledge-proposals    When changed===true, emit atomic L2 propose_knowledge_entry payloads (net changes only)
+  --knowledge-proposals-out <p> Optional path to write atomic knowledge proposals JSON (only when changed===true)
+  --max-proposals <N>           Cap atomic L2 proposals per emission (default: 5, aligned with <=5/run quota)
+  --proposal-action <a|u>       Proposal action: create|update (default: create)
+  --source-run-id <RUN_ID>      Optional originating run ID attached to emitted knowledge proposals
+  --source-task-key <KEY>       Optional originating task key attached to proposals (repeatable)
+  --context-slug <slug>         Override context/proposal slug (default: continual-learning-memory-<repo>)
+  --context-category <cat>      Category for context/proposal (default: other)
+  --context-candidate-out <p>   Optional path to write context candidate JSON (only when changed===true)
   --json                        Emit machine-readable JSON on stdout
 
 Examples:
-  node continual-learning.mjs maintain --project agentpm --source /tmp/runs --target PROJECT_MEMORY.md --dry-run --json
-  node continual-learning.mjs maintain --project agentpm --source /tmp/runs --target PROJECT_MEMORY.md --force --emit-context-candidate --json`,
+  node continual-learning.mjs maintain --project agentpm --repo agent-pm --source /tmp/runs --target PROJECT_MEMORY.md --dry-run --json
+  node continual-learning.mjs maintain --project agentpm --repo agent-pm --source /tmp/runs --target PROJECT_MEMORY.md --force --emit-knowledge-proposals --json`,
 
     merge: `Usage: node continual-learning.mjs merge --project <id> [options]
 
 Apply controlled memory merge protocol directly to PROJECT_MEMORY.md or AGENTS.md.
 Maintains only "## Learned User Preferences" and "## Learned Workspace Facts" (<=12 bullets each).
+Strictly one-way: never writes AgentPM KB entries back into Git PROJECT_MEMORY.md.
 
 Options:
   --project <id>                Required project_id
+  --repo <name>                 Repo name for isolated slug continual-learning-memory-<repo> & applies_to.repos
   --target <path>               Target memory doc (default: PROJECT_MEMORY.md)
   --candidates-file <path>      JSON file with candidates
   --json-stdin                  Read candidates JSON from stdin
   --known-projects <csv>        Comma-separated project IDs for cross-project isolation
   --dry-run                     Preview without touching target file
-  --emit-context-candidate      Include agent-pm upsert_project_context JSON proposal
-  --context-slug <slug>         Slug for upsert_project_context (default: continual-learning-memory)
-  --context-category <cat>      Category for upsert_project_context (default: other)
+  --emit-context-candidate      When changed===true, emit contextCandidate & repo-isolated knowledgeProposal
+  --emit-knowledge-proposals    When changed===true, emit atomic L2 propose_knowledge_entry payloads (net changes only)
+  --knowledge-proposals-out <p> Optional path to write atomic knowledge proposals JSON (only when changed===true)
+  --max-proposals <N>           Cap atomic L2 proposals per emission (default: 5)
+  --proposal-action <a|u>       Proposal action: create|update (default: create)
+  --source-run-id <RUN_ID>      Optional originating run ID attached to emitted knowledge proposals
+  --source-task-key <KEY>       Optional originating task key attached to proposals (repeatable)
+  --context-slug <slug>         Override context/proposal slug (default: continual-learning-memory-<repo>)
+  --context-category <cat>      Category for context/proposal (default: other)
   --json                        Emit machine-readable JSON on stdout
 
 Examples:
-  node continual-learning.mjs merge --project agentpm --target PROJECT_MEMORY.md --candidates-file ./updates.json --dry-run --json
-  cat ./updates.json | node continual-learning.mjs merge --project agentpm --target AGENTS.md --json-stdin`,
+  node continual-learning.mjs merge --project agentpm --repo agent-pm --target PROJECT_MEMORY.md --candidates-file ./updates.json --emit-knowledge-proposals --dry-run --json
+  cat ./updates.json | node continual-learning.mjs merge --project agentpm --repo agent-pm --target AGENTS.md --json-stdin`,
 
     trial: `Usage: node continual-learning.mjs trial <enable|status|disable> --project <id> [options]
 
@@ -1272,19 +1663,26 @@ Examples:
 
     'context-candidate': `Usage: node continual-learning.mjs context-candidate --project <id> [options]
 
-Generate an APM-20 secret-checked agent-pm upsert_project_context JSON proposal from target memory doc.
+Generate an APM-20 secret-checked agent-pm context or propose_knowledge_entry JSON payload
+from target memory doc (one-way bridge; never writes back to Git PROJECT_MEMORY.md).
 
 Options:
   --project <id>          Required project_id
+  --repo <name>           Repo name for isolated slug continual-learning-memory-<repo> & applies_to.repos
+  --format <fmt>          Output payload format: upsert|proposal (default: upsert; proposal aligns with propose_knowledge_entry)
+  --proposal-action <a>   Action when --format proposal: create|update (default: create)
+  --source-run-id <id>    Optional source_run_id when --format proposal
+  --source-task-key <k>   Optional source_task_keys entry when --format proposal (repeatable)
   --target <path>         Target memory doc (default: PROJECT_MEMORY.md)
-  --context-slug <slug>   Slug (default: continual-learning-memory)
+  --context-slug <slug>   Slug override (default: continual-learning-memory-<repo> when --repo or --format proposal)
   --context-title <title> Optional title override
   --context-category <c>  Category: architecture|requirements|repo_map|testing|redlines|other (default: other)
-  --out <path>            Optional file path to write JSON proposal
+  --out <path>            Optional file path to write JSON payload
   --json                  Emit machine-readable JSON on stdout (default)
 
 Examples:
-  node continual-learning.mjs context-candidate --project agentpm --target PROJECT_MEMORY.md --json`,
+  node continual-learning.mjs context-candidate --project agentpm --repo agent-pm --format proposal --target PROJECT_MEMORY.md --json
+  node continual-learning.mjs context-candidate --project agentpm --repo agent-pm --target PROJECT_MEMORY.md --json`,
   };
   console.log(helps[cmd] || '');
 }
@@ -1310,10 +1708,11 @@ function parseArgs(argv) {
     'json-stdin',
     'candidates-stdin',
     'emit-context-candidate',
+    'emit-knowledge-proposals',
     'no-prune',
   ]);
-  const multiFlags = new Set(['source', 'tag']);
-  const flags = { source: [], tag: [] };
+  const multiFlags = new Set(['source', 'tag', 'source-task-key']);
+  const flags = { source: [], tag: [], 'source-task-key': [] };
 
   for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1662,21 +2061,83 @@ function runMaintainCommand(flags, cwd) {
     atomicWriteFileSync(indexFile, `${JSON.stringify(indexUpdate.nextIndex, null, 2)}\n`);
   }
 
+  const repoIdentity = resolveRepoIdentity({
+    explicitRepo: flags.repo,
+    targetFile,
+    projectId,
+  });
+
   let contextCandidate = null;
+  let knowledgeProposal = null;
+  let bridgeSkippedReason = null;
   if (flags['emit-context-candidate']) {
-    contextCandidate = buildProjectContextCandidate({
-      projectId,
-      sections: mergeResult.sections,
-      slug: flags['context-slug'],
-      title: flags['context-title'],
-      category: flags['context-category'],
-      tags: flags.tag,
-    });
-    if (flags['context-candidate-out'] && !dryRun) {
-      const outPath = path.isAbsolute(flags['context-candidate-out'])
-        ? flags['context-candidate-out']
-        : path.resolve(cwd, flags['context-candidate-out']);
-      atomicWriteFileSync(outPath, `${JSON.stringify(contextCandidate, null, 2)}\n`);
+    if (mergeResult.changed) {
+      contextCandidate = buildProjectContextCandidate({
+        projectId,
+        sections: mergeResult.sections,
+        slug: flags['context-slug'],
+        repo: flags.repo,
+        title: flags['context-title'],
+        category: flags['context-category'],
+        tags: flags.tag,
+      });
+      knowledgeProposal = buildRepoKnowledgeProposal({
+        projectId,
+        sections: mergeResult.sections,
+        mergeResult,
+        repoIdentity,
+        slug: flags['context-slug'],
+        title: flags['context-title'],
+        kind: flags['proposal-kind'],
+        category: flags['context-category'],
+        action: flags['proposal-action'],
+        tags: flags.tag,
+        sourceRunId: flags['source-run-id'],
+        sourceTaskKeys: flags['source-task-key'],
+      });
+      if (flags['context-candidate-out'] && !dryRun) {
+        const outPath = path.isAbsolute(flags['context-candidate-out'])
+          ? flags['context-candidate-out']
+          : path.resolve(cwd, flags['context-candidate-out']);
+        atomicWriteFileSync(outPath, `${JSON.stringify(contextCandidate, null, 2)}\n`);
+      }
+    } else {
+      bridgeSkippedReason = 'no_effective_change';
+    }
+  }
+
+  let knowledgeProposals = null;
+  let knowledgeProposalsCapped = 0;
+  let knowledgeProposalsSkippedReason = null;
+  if (flags['emit-knowledge-proposals']) {
+    if (mergeResult.changed) {
+      const maxProposals = parseIntFlag(
+        flags,
+        'max-proposals',
+        DEFAULT_MAX_KNOWLEDGE_PROPOSALS,
+        1,
+      );
+      const built = buildAtomicKnowledgeProposals({
+        projectId,
+        mergeResult,
+        repoIdentity,
+        action: flags['proposal-action'],
+        maxProposals,
+        tags: flags.tag,
+        sourceRunId: flags['source-run-id'],
+        sourceTaskKeys: flags['source-task-key'],
+      });
+      knowledgeProposals = built.proposals;
+      knowledgeProposalsCapped = built.cappedCount;
+      if (flags['knowledge-proposals-out'] && !dryRun && knowledgeProposals.length > 0) {
+        const outPath = path.isAbsolute(flags['knowledge-proposals-out'])
+          ? flags['knowledge-proposals-out']
+          : path.resolve(cwd, flags['knowledge-proposals-out']);
+        atomicWriteFileSync(outPath, `${JSON.stringify(knowledgeProposals, null, 2)}\n`);
+      }
+    } else {
+      knowledgeProposals = [];
+      knowledgeProposalsSkippedReason = 'no_effective_change';
     }
   }
 
@@ -1684,6 +2145,7 @@ function runMaintainCommand(flags, cwd) {
     ok: true,
     command: 'maintain',
     projectId,
+    repo: repoIdentity.repoName,
     dryRun,
     triggered: true,
     gateReason: gate.reason,
@@ -1713,6 +2175,16 @@ function runMaintainCommand(flags, cwd) {
     rejected: mergeResult.rejected,
     ...(dryRun ? { previewDocument: mergeResult.renderedDocument } : {}),
     ...(contextCandidate ? { contextCandidate } : {}),
+    ...(knowledgeProposal ? { knowledgeProposal } : {}),
+    ...(bridgeSkippedReason ? { bridgeSkippedReason } : {}),
+    ...(knowledgeProposals !== null
+      ? {
+          knowledgeProposals,
+          knowledgeProposalsCount: knowledgeProposals.length,
+          knowledgeProposalsCapped,
+          ...(knowledgeProposalsSkippedReason ? { knowledgeProposalsSkippedReason } : {}),
+        }
+      : {}),
   };
 
   emitOutput(output, Boolean(flags.json), mergeResult.message);
@@ -1746,22 +2218,91 @@ function runMergeCommand(flags, cwd) {
     targetModified = true;
   }
 
+  const repoIdentity = resolveRepoIdentity({
+    explicitRepo: flags.repo,
+    targetFile,
+    projectId,
+  });
+
   let contextCandidate = null;
+  let knowledgeProposal = null;
+  let bridgeSkippedReason = null;
   if (flags['emit-context-candidate']) {
-    contextCandidate = buildProjectContextCandidate({
-      projectId,
-      sections: mergeResult.sections,
-      slug: flags['context-slug'],
-      title: flags['context-title'],
-      category: flags['context-category'],
-      tags: flags.tag,
-    });
+    if (mergeResult.changed) {
+      contextCandidate = buildProjectContextCandidate({
+        projectId,
+        sections: mergeResult.sections,
+        slug: flags['context-slug'],
+        repo: flags.repo,
+        title: flags['context-title'],
+        category: flags['context-category'],
+        tags: flags.tag,
+      });
+      knowledgeProposal = buildRepoKnowledgeProposal({
+        projectId,
+        sections: mergeResult.sections,
+        mergeResult,
+        repoIdentity,
+        slug: flags['context-slug'],
+        title: flags['context-title'],
+        kind: flags['proposal-kind'],
+        category: flags['context-category'],
+        action: flags['proposal-action'],
+        tags: flags.tag,
+        sourceRunId: flags['source-run-id'],
+        sourceTaskKeys: flags['source-task-key'],
+      });
+      if (flags['context-candidate-out'] && !dryRun) {
+        const outPath = path.isAbsolute(flags['context-candidate-out'])
+          ? flags['context-candidate-out']
+          : path.resolve(cwd, flags['context-candidate-out']);
+        atomicWriteFileSync(outPath, `${JSON.stringify(contextCandidate, null, 2)}\n`);
+      }
+    } else {
+      bridgeSkippedReason = 'no_effective_change';
+    }
+  }
+
+  let knowledgeProposals = null;
+  let knowledgeProposalsCapped = 0;
+  let knowledgeProposalsSkippedReason = null;
+  if (flags['emit-knowledge-proposals']) {
+    if (mergeResult.changed) {
+      const maxProposals = parseIntFlag(
+        flags,
+        'max-proposals',
+        DEFAULT_MAX_KNOWLEDGE_PROPOSALS,
+        1,
+      );
+      const built = buildAtomicKnowledgeProposals({
+        projectId,
+        mergeResult,
+        repoIdentity,
+        action: flags['proposal-action'],
+        maxProposals,
+        tags: flags.tag,
+        sourceRunId: flags['source-run-id'],
+        sourceTaskKeys: flags['source-task-key'],
+      });
+      knowledgeProposals = built.proposals;
+      knowledgeProposalsCapped = built.cappedCount;
+      if (flags['knowledge-proposals-out'] && !dryRun && knowledgeProposals.length > 0) {
+        const outPath = path.isAbsolute(flags['knowledge-proposals-out'])
+          ? flags['knowledge-proposals-out']
+          : path.resolve(cwd, flags['knowledge-proposals-out']);
+        atomicWriteFileSync(outPath, `${JSON.stringify(knowledgeProposals, null, 2)}\n`);
+      }
+    } else {
+      knowledgeProposals = [];
+      knowledgeProposalsSkippedReason = 'no_effective_change';
+    }
   }
 
   const output = {
     ok: true,
     command: 'merge',
     projectId,
+    repo: repoIdentity.repoName,
     dryRun,
     changed: mergeResult.changed,
     targetModified,
@@ -1782,6 +2323,16 @@ function runMergeCommand(flags, cwd) {
     rejected: mergeResult.rejected,
     ...(dryRun ? { previewDocument: mergeResult.renderedDocument } : {}),
     ...(contextCandidate ? { contextCandidate } : {}),
+    ...(knowledgeProposal ? { knowledgeProposal } : {}),
+    ...(bridgeSkippedReason ? { bridgeSkippedReason } : {}),
+    ...(knowledgeProposals !== null
+      ? {
+          knowledgeProposals,
+          knowledgeProposalsCount: knowledgeProposals.length,
+          knowledgeProposalsCapped,
+          ...(knowledgeProposalsSkippedReason ? { knowledgeProposalsSkippedReason } : {}),
+        }
+      : {}),
   };
 
   emitOutput(output, Boolean(flags.json), mergeResult.message);
@@ -1954,11 +2505,52 @@ function runContextCandidateCommand(flags, cwd) {
       2,
     );
   }
+  const format = String(flags.format || 'upsert').trim().toLowerCase();
+  if (format !== 'upsert' && format !== 'proposal') {
+    throw new CliError(
+      'INVALID_FORMAT',
+      `Invalid --format "${flags.format}". Expected upsert or proposal.`,
+      'Example: node continual-learning.mjs context-candidate --project agentpm --repo agent-pm --format proposal --json',
+      2,
+    );
+  }
   const parsedDoc = parseMemoryDocument(fs.readFileSync(targetFile, 'utf8'));
+  const repoIdentity = resolveRepoIdentity({
+    explicitRepo: flags.repo,
+    targetFile,
+    projectId,
+  });
+
+  if (format === 'proposal') {
+    const proposal = buildRepoKnowledgeProposal({
+      projectId,
+      sections: parsedDoc.sections,
+      mergeResult: null,
+      repoIdentity,
+      slug: flags['context-slug'],
+      title: flags['context-title'],
+      kind: flags['proposal-kind'],
+      category: flags['context-category'],
+      action: flags['proposal-action'],
+      tags: flags.tag,
+      sourceRunId: flags['source-run-id'],
+      sourceTaskKeys: flags['source-task-key'],
+    });
+    if (flags.out) {
+      const outPath = path.isAbsolute(flags.out) ? flags.out : path.resolve(cwd, flags.out);
+      atomicWriteFileSync(outPath, `${JSON.stringify(proposal, null, 2)}\n`);
+    }
+    process.stdout.write(
+      `${JSON.stringify({ ok: true, command: 'context-candidate', format: 'proposal', repo: repoIdentity.repoName, proposal }, null, 2)}\n`,
+    );
+    return;
+  }
+
   const candidate = buildProjectContextCandidate({
     projectId,
     sections: parsedDoc.sections,
     slug: flags['context-slug'],
+    repo: flags.repo,
     title: flags['context-title'],
     category: flags['context-category'],
     tags: flags.tag,
@@ -1969,7 +2561,9 @@ function runContextCandidateCommand(flags, cwd) {
     atomicWriteFileSync(outPath, `${JSON.stringify(candidate, null, 2)}\n`);
   }
 
-  process.stdout.write(`${JSON.stringify({ ok: true, command: 'context-candidate', candidate }, null, 2)}\n`);
+  process.stdout.write(
+    `${JSON.stringify({ ok: true, command: 'context-candidate', format: 'upsert', repo: repoIdentity.repoName, candidate }, null, 2)}\n`,
+  );
 }
 
 // --- Entrypoint ---
