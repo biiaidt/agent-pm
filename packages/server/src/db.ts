@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Role } from '@agent-pm/shared';
+import {
+  categoryToDefaultKind,
+  defaultPriorityForKind,
+  deriveOneLiner,
+  normalizeAppliesTo,
+  type Role,
+} from '@agent-pm/shared';
 
 export type Db = DatabaseSync;
 
@@ -31,6 +37,15 @@ CREATE TABLE IF NOT EXISTS project_contexts (
   summary TEXT NOT NULL,
   content TEXT NOT NULL,
   tags_json TEXT NOT NULL DEFAULT '[]',
+  kind TEXT NOT NULL DEFAULT 'playbook',
+  status TEXT NOT NULL DEFAULT 'active',
+  priority INTEGER NOT NULL DEFAULT 2,
+  applies_to_json TEXT NOT NULL DEFAULT '{}',
+  one_liner TEXT NOT NULL DEFAULT '',
+  source_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 1,
+  superseded_by TEXT,
+  verified_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(project_id, slug),
@@ -528,11 +543,311 @@ CREATE INDEX IF NOT EXISTS idx_test_artifacts_run ON test_artifacts(run_id);
 CREATE INDEX IF NOT EXISTS idx_test_artifacts_execution ON test_artifacts(execution_id);
 `;
 
-function ensureColumn(db: Db, table: string, column: string, columnSql: string): void {
+/**
+ * APM-25 AI-First Knowledge Base tables & standalone content-bearing FTS5 trigram index.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ * No external-content FTS5 triggers: FTS5 is synchronized explicitly inside withImmediateTransaction.
+ */
+const KNOWLEDGE_BASE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS knowledge_proposals (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_slug TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'playbook',
+  category TEXT NOT NULL DEFAULT 'other',
+  priority INTEGER NOT NULL DEFAULT 2,
+  one_liner TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL DEFAULT '',
+  content_sha256 TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  applies_to_json TEXT NOT NULL DEFAULT '{}',
+  source_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  superseded_by TEXT,
+  rationale TEXT NOT NULL DEFAULT '',
+  proposed_by_role TEXT NOT NULL,
+  proposed_by_name TEXT NOT NULL,
+  proposed_by_user_id TEXT,
+  proposed_by_token_id TEXT,
+  source_run_id TEXT,
+  reviewed_by_role TEXT,
+  reviewed_by_name TEXT,
+  reviewed_by_user_id TEXT,
+  reviewed_at TEXT,
+  review_note TEXT,
+  applied_context_id TEXT,
+  applied_version INTEGER,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_context_revisions (
+  id TEXT PRIMARY KEY,
+  context_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  category TEXT NOT NULL,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  one_liner TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  applies_to_json TEXT NOT NULL DEFAULT '{}',
+  source_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  superseded_by TEXT,
+  change_type TEXT NOT NULL,
+  change_note TEXT,
+  proposal_id TEXT,
+  actor_role TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  actor_user_id TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(context_id, version),
+  FOREIGN KEY (context_id) REFERENCES project_contexts(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS project_contexts_fts USING fts5(
+  context_id UNINDEXED,
+  project_id UNINDEXED,
+  slug,
+  title,
+  one_liner,
+  tags_text,
+  applies_to_text,
+  content,
+  tokenize='trigram'
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_contexts_project_status_priority
+  ON project_contexts(project_id, status, priority, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_project_status
+  ON knowledge_proposals(project_id, status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_project_slug_status
+  ON knowledge_proposals(project_id, target_slug, status);
+
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_source_run
+  ON knowledge_proposals(source_run_id, status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_proposals_pending_unique
+  ON knowledge_proposals(project_id, target_slug)
+  WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS idx_context_revisions_project_slug
+  ON project_context_revisions(project_id, slug, version DESC);
+
+CREATE INDEX IF NOT EXISTS idx_context_revisions_context
+  ON project_context_revisions(context_id, version DESC);
+`;
+
+function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === column)) {
+  return cols.some((c) => c.name === column);
+}
+
+function ensureColumn(db: Db, table: string, column: string, columnSql: string): void {
+  if (!hasColumn(db, table, column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${columnSql};`);
   }
+}
+
+function formatAppliesToText(appliesToJson: unknown): string {
+  const normalized = normalizeAppliesTo(parseJson(appliesToJson, {}));
+  return [...normalized.repos, ...normalized.modules, ...normalized.capabilities].join(' ');
+}
+
+function formatTagsText(tagsJson: unknown): string {
+  const tags = parseJson<string[]>(tagsJson, []);
+  return Array.isArray(tags) ? tags.join(' ') : '';
+}
+
+function backfillProjectContextsAndFts(db: Db, isLegacyMigration: boolean): void {
+  withImmediateTransaction(db, () => {
+    const rows = db
+      .prepare('SELECT * FROM project_contexts')
+      .all() as Array<Record<string, unknown>>;
+
+    const updateCtxStmt = db.prepare(
+      `UPDATE project_contexts SET
+        kind = ?, status = ?, priority = ?, one_liner = ?, verified_at = ?,
+        applies_to_json = ?, source_task_keys_json = ?, version = ?
+       WHERE id = ?`,
+    );
+    const hasRevStmt = db.prepare(
+      'SELECT 1 AS ok FROM project_context_revisions WHERE context_id = ? LIMIT 1',
+    );
+    const insertRevStmt = db.prepare(
+      `INSERT OR IGNORE INTO project_context_revisions
+        (id, context_id, project_id, slug, version, title, kind, category, status, priority,
+         one_liner, summary, content, tags_json, applies_to_json, source_task_keys_json,
+         superseded_by, change_type, change_note, proposal_id, actor_role, actor_name,
+         actor_user_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    const activeRows = new Map<string, Record<string, unknown>>();
+
+    for (const row of rows) {
+      const id = String(row.id);
+      const category = String(row.category ?? 'other');
+      const title = String(row.title ?? '');
+      const summary = String(row.summary ?? '');
+      const updatedAt = String(row.updated_at ?? new Date().toISOString());
+
+      const rawKind = typeof row.kind === 'string' && row.kind.trim() ? row.kind.trim() : '';
+      const nextKind = isLegacyMigration || !rawKind ? categoryToDefaultKind(category) : rawKind;
+      const rawStatus =
+        typeof row.status === 'string' && (row.status === 'active' || row.status === 'deprecated')
+          ? row.status
+          : 'active';
+      const rawPriority = Number(row.priority);
+      const nextPriority = isLegacyMigration
+        ? defaultPriorityForKind(nextKind as ReturnType<typeof categoryToDefaultKind>)
+        : Number.isInteger(rawPriority) && rawPriority >= 0 && rawPriority <= 3
+          ? rawPriority
+          : defaultPriorityForKind(nextKind as ReturnType<typeof categoryToDefaultKind>);
+      const rawOneLiner = typeof row.one_liner === 'string' ? row.one_liner.trim() : '';
+      const nextOneLiner = rawOneLiner || deriveOneLiner(summary, title);
+      const nextVerifiedAt =
+        row.verified_at !== null && row.verified_at !== undefined && String(row.verified_at).trim()
+          ? String(row.verified_at)
+          : updatedAt;
+      const nextAppliesToJson =
+        typeof row.applies_to_json === 'string' && row.applies_to_json.trim()
+          ? row.applies_to_json
+          : '{}';
+      const nextSourceTaskKeysJson =
+        typeof row.source_task_keys_json === 'string' && row.source_task_keys_json.trim()
+          ? row.source_task_keys_json
+          : '[]';
+      const rawVersion = Number(row.version);
+      const nextVersion = Number.isInteger(rawVersion) && rawVersion >= 1 ? rawVersion : 1;
+
+      const needsUpdate =
+        isLegacyMigration ||
+        rawKind !== nextKind ||
+        row.status !== rawStatus ||
+        rawPriority !== nextPriority ||
+        rawOneLiner !== nextOneLiner ||
+        row.verified_at !== nextVerifiedAt ||
+        row.applies_to_json !== nextAppliesToJson ||
+        row.source_task_keys_json !== nextSourceTaskKeysJson ||
+        rawVersion !== nextVersion;
+
+      if (needsUpdate) {
+        updateCtxStmt.run(
+          nextKind,
+          rawStatus,
+          nextPriority,
+          nextOneLiner,
+          nextVerifiedAt,
+          nextAppliesToJson,
+          nextSourceTaskKeysJson,
+          nextVersion,
+          id,
+        );
+      }
+
+      const normalizedRow: Record<string, unknown> = {
+        ...row,
+        kind: nextKind,
+        status: rawStatus,
+        priority: nextPriority,
+        one_liner: nextOneLiner,
+        verified_at: nextVerifiedAt,
+        applies_to_json: nextAppliesToJson,
+        source_task_keys_json: nextSourceTaskKeysJson,
+        version: nextVersion,
+      };
+
+      if (rawStatus === 'active') {
+        activeRows.set(id, normalizedRow);
+      }
+
+      const revExists = hasRevStmt.get(id) as { ok: number } | undefined;
+      if (!revExists) {
+        insertRevStmt.run(
+          crypto.randomUUID(),
+          id,
+          String(row.project_id),
+          String(row.slug),
+          nextVersion,
+          title,
+          nextKind,
+          category,
+          rawStatus,
+          nextPriority,
+          nextOneLiner,
+          summary,
+          String(row.content ?? ''),
+          String(row.tags_json ?? '[]'),
+          nextAppliesToJson,
+          nextSourceTaskKeysJson,
+          row.superseded_by === null || row.superseded_by === undefined
+            ? null
+            : String(row.superseded_by),
+          'migration_backfill',
+          'Initial snapshot captured during APM-25 migration',
+          null,
+          'admin',
+          'system-migration',
+          null,
+          updatedAt,
+        );
+      }
+    }
+
+    // Reconcile standalone FTS5 table with active project_contexts rows
+    const ftsRows = db
+      .prepare('SELECT context_id FROM project_contexts_fts')
+      .all() as Array<{ context_id: string }>;
+    const ftsIds = new Set(ftsRows.map((r) => String(r.context_id)));
+
+    const delFtsStmt = db.prepare('DELETE FROM project_contexts_fts WHERE context_id = ?');
+    const insFtsStmt = db.prepare(
+      `INSERT INTO project_contexts_fts
+        (context_id, project_id, slug, title, one_liner, tags_text, applies_to_text, content)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    if (isLegacyMigration) {
+      db.exec('DELETE FROM project_contexts_fts;');
+      ftsIds.clear();
+    } else {
+      for (const ftsId of ftsIds) {
+        if (!activeRows.has(ftsId)) {
+          delFtsStmt.run(ftsId);
+          ftsIds.delete(ftsId);
+        }
+      }
+    }
+
+    for (const [id, row] of activeRows) {
+      if (!ftsIds.has(id)) {
+        insFtsStmt.run(
+          id,
+          String(row.project_id),
+          String(row.slug),
+          String(row.title ?? ''),
+          String(row.one_liner ?? ''),
+          formatTagsText(row.tags_json),
+          formatAppliesToText(row.applies_to_json),
+          String(row.content ?? ''),
+        );
+      }
+    }
+  });
 }
 
 function backfillLegacyTestRuns(db: Db): void {
@@ -763,6 +1078,30 @@ function runAdditiveMigrations(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_submissions_project_permalink ON submissions(project_id, source_permalink);
   `);
   backfillLegacyTestRuns(db);
+
+  // APM-25: AI-First Project Knowledge Base (strictly additive, DQS=0 single-quoted literals)
+  const hadKnowledgeKindBefore = hasColumn(db, 'project_contexts', 'kind');
+  ensureColumn(db, 'project_contexts', 'kind', "kind TEXT NOT NULL DEFAULT 'playbook'");
+  ensureColumn(db, 'project_contexts', 'status', "status TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, 'project_contexts', 'priority', 'priority INTEGER NOT NULL DEFAULT 2');
+  ensureColumn(
+    db,
+    'project_contexts',
+    'applies_to_json',
+    "applies_to_json TEXT NOT NULL DEFAULT '{}'",
+  );
+  ensureColumn(db, 'project_contexts', 'one_liner', "one_liner TEXT NOT NULL DEFAULT ''");
+  ensureColumn(
+    db,
+    'project_contexts',
+    'source_task_keys_json',
+    "source_task_keys_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'project_contexts', 'version', 'version INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'project_contexts', 'superseded_by', 'superseded_by TEXT');
+  ensureColumn(db, 'project_contexts', 'verified_at', 'verified_at TEXT');
+  db.exec(KNOWLEDGE_BASE_SCHEMA_SQL);
+  backfillProjectContextsAndFts(db, !hadKnowledgeKindBefore);
 }
 
 export function openDatabase(dbPath: string): Db {

@@ -13,6 +13,14 @@ import {
   DedupeClassificationSchema,
   HeartbeatRunSchema,
   ImplementationDiffSchema,
+  KNOWLEDGE_ONE_LINER_MAX_CHARS,
+  KnowledgeAppliesToSchema,
+  KnowledgeKindSchema,
+  KnowledgePrioritySchema,
+  KnowledgeProposalActionSchema,
+  KnowledgeProposalDecisionSchema,
+  KnowledgeSlugSchema,
+  KnowledgeStatusFilterSchema,
   MeasurementCheckSchema,
   MeasurementClaimSchema,
   MeasurementSpecSchema,
@@ -138,18 +146,115 @@ export function createMcpServer(
     'get_project_context',
     {
       description:
-        'Progressive disclosure read of full project context markdown blocks filtered by slugs, tags, or category.',
+        'Progressive disclosure read & hybrid FTS5 trigram + CJK short-term search of project knowledge/context blocks filtered by slugs, tags, category, query, kind, status (default "active"), repos, modules, and include_content (default true for full content; false returns first-hop lightweight cards with snippets).',
       inputSchema: {
         project_id: z.string().min(1),
         slugs: z.array(z.string()).optional(),
         tags: z.array(z.string()).optional(),
         category: ContextCategorySchema.optional(),
+        query: z.string().max(500).optional(),
+        kind: KnowledgeKindSchema.optional(),
+        status: KnowledgeStatusFilterSchema.optional(),
+        repos: z.array(z.string()).optional(),
+        modules: z.array(z.string()).optional(),
+        include_content: z.boolean().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
       },
     },
-    async ({ project_id, slugs, tags, category }) =>
+    async ({
+      project_id,
+      slugs,
+      tags,
+      category,
+      query,
+      kind,
+      status,
+      repos,
+      modules,
+      include_content,
+      limit,
+    }) =>
       runTool(() => ({
-        blocks: service.getContextBlocks(project_id, { slugs, tags, category }, actor),
+        blocks: service.getContextBlocks(
+          project_id,
+          { slugs, tags, category, query, kind, status, repos, modules, include_content, limit },
+          actor,
+        ),
       })),
+  );
+
+  // 3b. get_task_knowledge_pack (APM-25 #1)
+  server.registerTool(
+    'get_task_knowledge_pack',
+    {
+      description:
+        'Assemble a strictly budgeted, active-only layered task knowledge pack (default max_chars=8000, clamped 1000..16000): L0 20% redlines (merged & deduped with projects.redlines_json), L1 30% topology/repo-targeted core context, L2 35% + unused rollover task-relevant entries (EN+CJK bigram matching with empty target_repos fallback), L3 15% index-only cards. Always returns budget, omitted_count, omitted_slugs, and truncation_summary.',
+      inputSchema: {
+        project_id: z.string().min(1).optional(),
+        task_key: z.string().min(1).optional(),
+        query: z.string().max(500).optional(),
+        target_repos: z.array(z.string()).optional(),
+        modules: z.array(z.string()).optional(),
+        max_chars: z.number().int().optional(),
+      },
+    },
+    async (input) => runTool(() => service.getTaskKnowledgePack(input, actor)),
+  );
+
+  // 3c. propose_knowledge_entry (APM-25 #2)
+  server.registerTool(
+    'propose_knowledge_entry',
+    {
+      description:
+        'Submit a knowledge base change proposal (create | update | deprecate) into the isolated knowledge_proposals queue without mutating active project_contexts. Enforces RBAC (worker/orchestrator/admin; member 403), APM-20 assertNoSecrets (422) + redactBody, (project_id, target_slug) dedupe (same proposer idempotent overwrite, identical active content_sha256 -> 409 NO_EFFECTIVE_CHANGE, other proposer -> 409 DUPLICATE_PENDING_PROPOSAL), and anti-spam quotas (<=50 pending/project, <=5/run).',
+      inputSchema: {
+        project_id: z.string().min(1),
+        action: KnowledgeProposalActionSchema,
+        target_slug: KnowledgeSlugSchema,
+        title: z.string().trim().min(1).max(160).optional(),
+        kind: KnowledgeKindSchema.optional(),
+        category: ContextCategorySchema.optional(),
+        priority: KnowledgePrioritySchema.optional(),
+        one_liner: z.string().trim().min(1).max(KNOWLEDGE_ONE_LINER_MAX_CHARS).optional(),
+        summary: z.string().trim().min(1).max(500).optional(),
+        content: z.string().min(1).max(200000).optional(),
+        tags: z.array(z.string().trim().min(1).max(40)).optional(),
+        applies_to: KnowledgeAppliesToSchema.optional(),
+        source_task_keys: z.array(z.string().trim().min(1).max(40)).optional(),
+        superseded_by: KnowledgeSlugSchema.nullable().optional(),
+        rationale: z.string().trim().min(1).max(2000),
+        source_run_id: z.string().trim().min(1).max(120).optional(),
+      },
+    },
+    async ({ project_id, ...proposalInput }) =>
+      runTool(() => service.proposeKnowledgeEntry(project_id, proposalInput, actor)),
+  );
+
+  // 3d. review_knowledge_candidate (APM-25 #3)
+  server.registerTool(
+    'review_knowledge_candidate',
+    {
+      description:
+        'Approve or reject a pending knowledge proposal (admin/orchestrator only; workers & members 403). On approve, atomically updates project_contexts, records a project_context_revisions snapshot, and synchronizes project_contexts_fts inside a single immediate transaction.',
+      inputSchema: {
+        proposal_id: z.string().min(1),
+        decision: KnowledgeProposalDecisionSchema,
+        review_note: z.string().trim().max(2000).optional(),
+        title: z.string().trim().min(1).max(160).optional(),
+        kind: KnowledgeKindSchema.optional(),
+        category: ContextCategorySchema.optional(),
+        priority: KnowledgePrioritySchema.optional(),
+        one_liner: z.string().trim().min(1).max(KNOWLEDGE_ONE_LINER_MAX_CHARS).optional(),
+        summary: z.string().trim().min(1).max(500).optional(),
+        content: z.string().min(1).max(200000).optional(),
+        tags: z.array(z.string().trim().min(1).max(40)).optional(),
+        applies_to: KnowledgeAppliesToSchema.optional(),
+        source_task_keys: z.array(z.string().trim().min(1).max(40)).optional(),
+        superseded_by: KnowledgeSlugSchema.nullable().optional(),
+      },
+    },
+    async ({ proposal_id, ...reviewInput }) =>
+      runTool(() => service.reviewKnowledgeCandidate(proposal_id, reviewInput, actor)),
   );
 
   // 4. upsert_project_context

@@ -499,14 +499,65 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(snapshot);
   });
 
-  // --- Contexts ---
+  // --- Contexts & Knowledge Base (APM-25) ---
   app.get('/api/projects/:id/contexts', requireAuth, (c) => {
     const slugs = splitCsv(c.req.query('slugs'));
     const tags = splitCsv(c.req.query('tags'));
-    const category = c.req.query('category') || undefined;
+    const category = (c.req.query('category') || undefined) as
+      | 'architecture'
+      | 'requirements'
+      | 'repo_map'
+      | 'testing'
+      | 'redlines'
+      | 'other'
+      | undefined;
+    const query = c.req.query('query') || undefined;
+    const kind = (c.req.query('kind') || undefined) as
+      | 'redline'
+      | 'topology'
+      | 'pitfall'
+      | 'decision'
+      | 'playbook'
+      | 'glossary'
+      | undefined;
+    const status = (c.req.query('status') || undefined) as
+      | 'active'
+      | 'deprecated'
+      | 'all'
+      | undefined;
+    const repos = splitCsv(c.req.query('repos'));
+    const modules = splitCsv(c.req.query('modules'));
+
+    const includeContentRaw = c.req.query('include_content');
+    let include_content: boolean | undefined;
+    if (includeContentRaw !== undefined && includeContentRaw !== '') {
+      const norm = includeContentRaw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') {
+        include_content = true;
+      } else if (norm === 'false' || norm === '0') {
+        include_content = false;
+      } else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"include_content" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+
+    const limitRaw = c.req.query('limit');
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw !== '') {
+      const parsedLimit = Number.parseInt(limitRaw, 10);
+      if (!Number.isFinite(parsedLimit)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"limit" must be an integer');
+      }
+      limit = parsedLimit;
+    }
+
     const contexts = service.getContextBlocks(
       requireParam(c, 'id'),
-      { slugs, tags, category },
+      { slugs, tags, category, query, kind, status, repos, modules, include_content, limit },
       c.get('actor'),
     );
     return c.json({ contexts });
@@ -525,6 +576,125 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.delete('/api/projects/:id/contexts/:slug', requireAuth, (c) => {
     return c.json(
       service.deleteContextBlock(requireParam(c, 'id'), requireParam(c, 'slug'), c.get('actor')),
+    );
+  });
+
+  app.get('/api/projects/:id/knowledge/pack', requireAuth, (c) => {
+    const maxCharsRaw = c.req.query('max_chars');
+    let max_chars: number | undefined;
+    if (maxCharsRaw !== undefined && maxCharsRaw !== '') {
+      const parsed = Number.parseInt(maxCharsRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"max_chars" must be an integer');
+      }
+      max_chars = parsed;
+    }
+    const pack = service.getTaskKnowledgePack(
+      {
+        project_id: requireParam(c, 'id'),
+        task_key: c.req.query('task_key') || undefined,
+        query: c.req.query('query') || undefined,
+        target_repos: splitCsv(c.req.query('target_repos')),
+        modules: splitCsv(c.req.query('modules')),
+        max_chars,
+      },
+      c.get('actor'),
+    );
+    return c.json(pack);
+  });
+
+  app.get('/api/tasks/:key/knowledge-pack', requireAuth, (c) => {
+    const maxCharsRaw = c.req.query('max_chars');
+    let max_chars: number | undefined;
+    if (maxCharsRaw !== undefined && maxCharsRaw !== '') {
+      const parsed = Number.parseInt(maxCharsRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"max_chars" must be an integer');
+      }
+      max_chars = parsed;
+    }
+    const pack = service.getTaskKnowledgePack(
+      {
+        task_key: requireParam(c, 'key'),
+        query: c.req.query('query') || undefined,
+        target_repos: splitCsv(c.req.query('target_repos')),
+        modules: splitCsv(c.req.query('modules')),
+        max_chars,
+      },
+      c.get('actor'),
+    );
+    return c.json(pack);
+  });
+
+  app.get('/api/projects/:id/knowledge/proposals', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    return c.json(
+      service.listKnowledgeProposals(
+        requireParam(c, 'id'),
+        {
+          status: c.req.query('status') || undefined,
+          target_slug: c.req.query('target_slug') || undefined,
+          limit: limitRaw ? Number.parseInt(limitRaw, 10) || undefined : undefined,
+          offset: offsetRaw ? Number.parseInt(offsetRaw, 10) || 0 : undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/knowledge/proposals', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const proposal = service.proposeKnowledgeEntry(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(proposal, proposal.overwritten ? 200 : 201);
+  });
+
+  app.get('/api/projects/:id/knowledge/proposals/:proposalId', requireAuth, (c) => {
+    return c.json(
+      service.getKnowledgeProposal(
+        requireParam(c, 'id'),
+        requireParam(c, 'proposalId'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/knowledge/proposals/:proposalId/review', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      service.reviewKnowledgeCandidate(
+        requireParam(c, 'proposalId'),
+        body,
+        c.get('actor'),
+        requireParam(c, 'id'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/knowledge/proposals/:proposalId/withdraw', requireAuth, (c) => {
+    return c.json(
+      service.withdrawKnowledgeProposal(
+        requireParam(c, 'id'),
+        requireParam(c, 'proposalId'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/knowledge/proposals/:proposalId/review', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      service.reviewKnowledgeCandidate(requireParam(c, 'proposalId'), body, c.get('actor')),
+    );
+  });
+
+  app.get('/api/projects/:id/knowledge/:slug/revisions', requireAuth, (c) => {
+    return c.json(
+      service.listContextRevisions(
+        requireParam(c, 'id'),
+        requireParam(c, 'slug'),
+        c.get('actor'),
+      ),
     );
   });
 

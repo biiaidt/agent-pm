@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 46 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools)
+    // tools/list -> verify all 49 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools + 3 APM-25 knowledge base tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1123,6 +1123,7 @@ describe('agent-pm server API & MCP', () => {
       'get_run_audit_gate',
       'get_submission_detail',
       'get_task_detail',
+      'get_task_knowledge_pack',
       'get_test_run_lineage',
       'get_test_run_status',
       'get_test_suite',
@@ -1136,6 +1137,7 @@ describe('agent-pm server API & MCP', () => {
       'list_test_suites',
       'pause_test_execution_for_human',
       'preview_derived_suite',
+      'propose_knowledge_entry',
       'raise_andon',
       'record_measurement_checks',
       'record_submission_repro_attempt',
@@ -1144,6 +1146,7 @@ describe('agent-pm server API & MCP', () => {
       'report_test_result',
       'rerun_test_run',
       'resume_test_execution_from_human',
+      'review_knowledge_candidate',
       'review_submission',
       'submit_audit_verdict',
       'submit_run_report',

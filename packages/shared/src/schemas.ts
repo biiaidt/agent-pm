@@ -36,6 +36,17 @@ import type {
   UnlinkedFailedExecutionSnapshotDTO,
   WaitingHumanExecutionDTO,
 } from './test-hub.js';
+import {
+  KNOWLEDGE_ONE_LINER_MAX_CHARS,
+  KnowledgeAppliesToSchema,
+  KnowledgeKindSchema,
+  KnowledgePrioritySchema,
+  KnowledgeSlugSchema,
+  KnowledgeStatusSchema,
+  type KnowledgeAppliesTo,
+  type KnowledgeKind,
+  type KnowledgeStatus,
+} from './knowledge.js';
 
 // --- Enums ---
 
@@ -225,6 +236,13 @@ export const UpsertContextBlockSchema = z.object({
   summary: z.string().min(1).max(500),
   content: z.string().min(1).max(200000),
   tags: z.array(z.string().min(1).max(40)).default([]),
+  kind: KnowledgeKindSchema.optional(),
+  status: KnowledgeStatusSchema.optional(),
+  priority: KnowledgePrioritySchema.optional(),
+  applies_to: KnowledgeAppliesToSchema.optional(),
+  one_liner: z.string().trim().min(1).max(KNOWLEDGE_ONE_LINER_MAX_CHARS).optional(),
+  source_task_keys: z.array(z.string().trim().min(1).max(40)).max(50).optional(),
+  superseded_by: KnowledgeSlugSchema.nullable().optional(),
 });
 export type UpsertContextBlockInput = z.infer<typeof UpsertContextBlockSchema>;
 
@@ -634,14 +652,27 @@ export interface ContextIndexItemDTO {
   project_id: string;
   slug: string;
   title: string;
+  kind: KnowledgeKind;
   category: ContextCategory;
+  priority: number;
   summary: string;
   tags: string[];
+  version: number;
   updated_at: string;
 }
 
 export interface ContextBlockDTO extends ContextIndexItemDTO {
+  status: KnowledgeStatus;
+  one_liner: string;
+  applies_to: KnowledgeAppliesTo;
+  source_task_keys: string[];
+  superseded_by: string | null;
+  verified_at: string | null;
   content: string;
+  snippet?: string;
+  content_chars?: number;
+  matched_fields?: string[];
+  score?: number;
   created_at: string;
 }
 
@@ -977,6 +1008,7 @@ export interface ProjectSnapshot {
     verified: number;
   };
   pending_submissions_count: number;
+  pending_knowledge_proposals_count: number;
   context_index: ContextIndexItemDTO[];
   active_test_runs: ActiveTestRunSnapshotDTO[];
   blocked_test_runs: BlockedTestRunSnapshotDTO[];

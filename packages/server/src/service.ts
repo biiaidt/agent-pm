@@ -12,12 +12,15 @@ import {
   CreateTaskSchema,
   CreateTokenSchema,
   CreateUserSchema,
+  GetProjectContextFiltersSchema,
+  GetTaskKnowledgePackSchema,
   HeartbeatRunSchema,
   RaiseAndonSchema,
   RecordMeasurementChecksSchema,
   RecoverStaleRunSchema,
   ResetUserPasswordSchema,
   ReviewSubmissionSchema,
+  SNAPSHOT_SUMMARY_CONTEXT_INDEX_LIMIT,
   SnapshotDetailLevelSchema,
   SubmitAuditVerdictSchema,
   SubmitRunReportSchema,
@@ -38,8 +41,11 @@ import {
   buildSuggestedNextSteps,
   canTransitionSubmission,
   canTransitionTask,
+  categoryToDefaultKind,
   classifyFailureMode,
   countConfirmedIndependentReproAttempts,
+  defaultPriorityForKind,
+  deriveOneLiner,
   evaluateDedupeCandidate,
   evaluateReproAttemptIndependence,
   evaluateVerificationGate,
@@ -51,7 +57,9 @@ import {
   looksLikeBinaryBytes,
   looksLikeSvgBytes,
   mergeRedactionReasons,
+  normalizeAppliesTo,
   normalizePermalink,
+  normalizeSourceTaskKeys,
   recommendedActionForDedupe,
   redactBody,
   resolveArtifactMimeType,
@@ -72,8 +80,10 @@ import {
   type CompensateSubmissionResponseDTO,
   type CompensationRecordDTO,
   type ContextBlockDTO,
+  type ContextCardDTO,
   type ContextCategory,
   type ContextIndexItemDTO,
+  type ContextRevisionDTO,
   type DedupeAppliedDuplicateActionDTO,
   type DedupeCandidateDTO,
   type DedupeCheckResultDTO,
@@ -83,7 +93,12 @@ import {
   type FailureHandoffSummaryDTO,
   type FailureHandoffTrigger,
   type FailureMode,
+  type GetProjectContextFilters,
   type HumanVerification,
+  type KnowledgeKind,
+  type KnowledgeProposalDTO,
+  type KnowledgeProposalListResponse,
+  type KnowledgeStatus,
   type LinkedTestExecutionSummaryDTO,
   type MeasurementCheckDTO,
   type MeasurementSpec,
@@ -111,6 +126,7 @@ import {
   type SubmitRunReportInput,
   type TaskDTO,
   type TaskDetailResponse,
+  type TaskKnowledgePackDTO,
   type TaskStatus,
   type TaskType,
   type TestExecutionStatus,
@@ -150,6 +166,23 @@ import {
   type Db,
 } from './db.js';
 import { HttpError } from './errors.js';
+import {
+  buildTaskKnowledgePack,
+  deleteContextFtsByIdInTx,
+  deleteProjectContextFtsInTx,
+  insertContextRevisionInTx,
+  isSameProposalOwner,
+  listKnowledgeProposalsQuery,
+  proposeKnowledgeEntryInTx,
+  queryProjectContexts,
+  reviewKnowledgeCandidateInTx,
+  sanitizeKnowledgeText,
+  syncContextFtsRowInTx,
+  toContextBlockDTO,
+  toContextIndexItemDTO,
+  toContextRevisionDTO,
+  toKnowledgeProposalDTO,
+} from './knowledge.js';
 import { recheckMeasurements } from './measurements.js';
 import {
   applyDuplicateRecurrenceInTx,
@@ -249,25 +282,11 @@ function toProjectDTO(row: Row): ProjectDTO {
   };
 }
 
-function toContextIndexDTO(row: Row): ContextIndexItemDTO {
-  return {
-    id: String(row.id),
-    project_id: String(row.project_id),
-    slug: String(row.slug),
-    title: String(row.title),
-    category: String(row.category) as ContextCategory,
-    summary: String(row.summary),
-    tags: parseJson<string[]>(row.tags_json, []),
-    updated_at: String(row.updated_at),
-  };
-}
-
-function toContextBlockDTO(row: Row): ContextBlockDTO {
-  return {
-    ...toContextIndexDTO(row),
-    content: String(row.content),
-    created_at: String(row.created_at),
-  };
+function toContextIndexDTO(
+  row: Row,
+  options: { summaryMode?: boolean } = {},
+): ContextIndexItemDTO {
+  return toContextIndexItemDTO(row, options);
 }
 
 function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
@@ -1207,55 +1226,49 @@ export class AgentPmService {
     assertProjectAccess(actor, projectId);
     this.requireProjectRow(projectId);
 
-    this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    withImmediateTransaction(this.db, () => {
+      deleteProjectContextFtsInTx(this.db, projectId);
+      this.db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+    });
     return { deleted: true, id: projectId };
   }
 
-  // --- Contexts ---
+  // --- Contexts & Knowledge Base (APM-25) ---
 
-  listContextIndex(projectId: string, actor: AuthActor): ContextIndexItemDTO[] {
+  listContextIndex(
+    projectId: string,
+    actor: AuthActor,
+    options: { summaryMode?: boolean } = {},
+  ): ContextIndexItemDTO[] {
     assertProjectAccess(actor, projectId);
     this.requireProjectRow(projectId);
-    const rows = this.db
-      .prepare(
-        `SELECT id, project_id, slug, title, category, summary, tags_json, updated_at
+    const sql = options.summaryMode
+      ? `SELECT id, project_id, slug, title, kind, category, priority, summary, one_liner, tags_json, version, updated_at
          FROM project_contexts
-         WHERE project_id = ?
-         ORDER BY category ASC, slug ASC`,
-      )
-      .all(projectId) as Row[];
-    return rows.map(toContextIndexDTO);
+         WHERE project_id = ? AND status = 'active'
+         ORDER BY priority ASC, updated_at DESC, slug ASC
+         LIMIT ?`
+      : `SELECT id, project_id, slug, title, kind, category, priority, summary, one_liner, tags_json, version, updated_at
+         FROM project_contexts
+         WHERE project_id = ? AND status = 'active'
+         ORDER BY category ASC, slug ASC`;
+    const rows = (
+      options.summaryMode
+        ? this.db.prepare(sql).all(projectId, SNAPSHOT_SUMMARY_CONTEXT_INDEX_LIMIT)
+        : this.db.prepare(sql).all(projectId)
+    ) as Row[];
+    return rows.map((row) => toContextIndexDTO(row, options));
   }
 
   getContextBlocks(
     projectId: string,
-    filters: { slugs?: string[]; tags?: string[]; category?: string },
+    filters: GetProjectContextFilters,
     actor: AuthActor,
-  ): ContextBlockDTO[] {
+  ): Array<ContextBlockDTO | ContextCardDTO> {
     assertProjectAccess(actor, projectId);
     this.requireProjectRow(projectId);
-
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM project_contexts
-         WHERE project_id = ?
-         ORDER BY category ASC, slug ASC`,
-      )
-      .all(projectId) as Row[];
-
-    let blocks = rows.map(toContextBlockDTO);
-    if (filters.category) {
-      blocks = blocks.filter((b) => b.category === filters.category);
-    }
-    if (filters.slugs && filters.slugs.length > 0) {
-      const slugSet = new Set(filters.slugs);
-      blocks = blocks.filter((b) => slugSet.has(b.slug));
-    }
-    if (filters.tags && filters.tags.length > 0) {
-      const tagSet = new Set(filters.tags);
-      blocks = blocks.filter((b) => b.tags.some((t) => tagSet.has(t)));
-    }
-    return blocks;
+    const parsedFilters = parseOrThrow(GetProjectContextFiltersSchema, filters ?? {});
+    return queryProjectContexts(this.db, projectId, parsedFilters);
   }
 
   upsertContextBlock(
@@ -1270,63 +1283,145 @@ export class AgentPmService {
     const data = parseOrThrow(UpsertContextBlockSchema, input);
     assertNoSecrets(data, 'context block');
 
+    const titleSan = sanitizeKnowledgeText(data.title, { maxLength: 160, truncate: false });
+    const summarySan = sanitizeKnowledgeText(data.summary, { maxLength: 500, truncate: false });
+    const oneLinerRaw = data.one_liner ?? deriveOneLiner(summarySan.text, titleSan.text);
+    const oneLinerSan = sanitizeKnowledgeText(oneLinerRaw, { maxLength: 140, truncate: false });
+    const contentSan = sanitizeKnowledgeText(data.content, { maxLength: 200_000, truncate: false });
+    const finalOneLiner = deriveOneLiner(oneLinerSan.text, titleSan.text);
+
     const now = nowIso();
-    const existing = this.db
-      .prepare('SELECT id, created_at FROM project_contexts WHERE project_id = ? AND slug = ?')
-      .get(projectId, data.slug) as { id: string; created_at: string } | undefined;
+    const savedRow = withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT * FROM project_contexts WHERE project_id = ? AND slug = ?')
+        .get(projectId, data.slug) as Row | undefined;
 
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE project_contexts SET
-            title = ?, category = ?, summary = ?, content = ?, tags_json = ?, updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(
-          data.title,
-          data.category,
-          data.summary,
-          data.content,
-          JSON.stringify(data.tags),
-          now,
-          existing.id,
-        );
-    } else {
-      const id = crypto.randomUUID();
-      this.db
-        .prepare(
-          `INSERT INTO project_contexts
-            (id, project_id, slug, title, category, summary, content, tags_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          id,
-          projectId,
-          data.slug,
-          data.title,
-          data.category,
-          data.summary,
-          data.content,
-          JSON.stringify(data.tags),
-          now,
-          now,
-        );
-    }
+      const nextKind: KnowledgeKind =
+        data.kind ??
+        (existing
+          ? (String(existing.kind ?? categoryToDefaultKind(data.category)) as KnowledgeKind)
+          : categoryToDefaultKind(data.category));
+      const nextStatus: KnowledgeStatus =
+        data.status ??
+        (existing && String(existing.status) === 'deprecated' ? 'deprecated' : 'active');
+      const nextPriority =
+        data.priority ??
+        (existing && Number.isInteger(Number(existing.priority))
+          ? Number(existing.priority)
+          : defaultPriorityForKind(nextKind));
+      const nextAppliesTo = data.applies_to
+        ? normalizeAppliesTo(data.applies_to)
+        : existing
+          ? normalizeAppliesTo(parseJson(existing.applies_to_json, {}))
+          : { repos: [], modules: [], capabilities: [] };
+      const nextSourceTaskKeys = data.source_task_keys
+        ? normalizeSourceTaskKeys(data.source_task_keys)
+        : existing
+          ? normalizeSourceTaskKeys(parseJson<string[]>(existing.source_task_keys_json, []))
+          : [];
+      const nextSupersededBy =
+        data.superseded_by !== undefined
+          ? data.superseded_by
+          : existing && existing.superseded_by !== null && existing.superseded_by !== undefined
+            ? String(existing.superseded_by)
+            : null;
+      const nextVersion = existing ? Number(existing.version ?? 1) + 1 : 1;
 
-    recordEvent(this.db, {
-      project_id: projectId,
-      actor_role: actor.role,
-      actor_name: actor.name,
-      actor_user_id: actor.user_id,
-      event_type: existing ? 'context_updated' : 'context_created',
-      payload: { slug: data.slug, category: data.category },
-      created_at: now,
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE project_contexts SET
+              title = ?, category = ?, summary = ?, content = ?, tags_json = ?,
+              kind = ?, status = ?, priority = ?, applies_to_json = ?, one_liner = ?,
+              source_task_keys_json = ?, version = ?, superseded_by = ?, verified_at = ?,
+              updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            titleSan.text,
+            data.category,
+            summarySan.text,
+            contentSan.text,
+            JSON.stringify(data.tags),
+            nextKind,
+            nextStatus,
+            nextPriority,
+            JSON.stringify(nextAppliesTo),
+            finalOneLiner,
+            JSON.stringify(nextSourceTaskKeys),
+            nextVersion,
+            nextSupersededBy,
+            now,
+            now,
+            String(existing.id),
+          );
+      } else {
+        const id = crypto.randomUUID();
+        this.db
+          .prepare(
+            `INSERT INTO project_contexts
+              (id, project_id, slug, title, category, summary, content, tags_json,
+               kind, status, priority, applies_to_json, one_liner, source_task_keys_json,
+               version, superseded_by, verified_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            id,
+            projectId,
+            data.slug,
+            titleSan.text,
+            data.category,
+            summarySan.text,
+            contentSan.text,
+            JSON.stringify(data.tags),
+            nextKind,
+            nextStatus,
+            nextPriority,
+            JSON.stringify(nextAppliesTo),
+            finalOneLiner,
+            JSON.stringify(nextSourceTaskKeys),
+            nextVersion,
+            nextSupersededBy,
+            now,
+            now,
+            now,
+          );
+      }
+
+      const row = this.db
+        .prepare('SELECT * FROM project_contexts WHERE project_id = ? AND slug = ?')
+        .get(projectId, data.slug) as Row;
+
+      insertContextRevisionInTx(this.db, {
+        contextRow: row,
+        changeType: existing ? (nextStatus === 'deprecated' ? 'deprecate' : 'update') : 'create',
+        changeNote: null,
+        proposalId: null,
+        actor,
+        createdAt: now,
+      });
+      syncContextFtsRowInTx(this.db, row);
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actor.name,
+        actor_user_id: actor.user_id,
+        event_type: existing ? 'context_updated' : 'context_created',
+        payload: {
+          slug: data.slug,
+          category: data.category,
+          kind: nextKind,
+          status: nextStatus,
+          version: nextVersion,
+        },
+        created_at: now,
+      });
+
+      return row;
     });
 
-    const row = this.db
-      .prepare('SELECT * FROM project_contexts WHERE project_id = ? AND slug = ?')
-      .get(projectId, data.slug) as Row;
-    return toContextBlockDTO(row);
+    return toContextBlockDTO(savedRow);
   }
 
   deleteContextBlock(
@@ -1338,16 +1433,249 @@ export class AgentPmService {
     assertProjectAccess(actor, projectId);
     this.requireProjectRow(projectId);
 
-    const existing = this.db
-      .prepare('SELECT id FROM project_contexts WHERE project_id = ? AND slug = ?')
-      .get(projectId, slug);
-    if (!existing) {
-      throw new HttpError(404, 'CONTEXT_NOT_FOUND', `Context block "${slug}" not found`);
-    }
-    this.db
-      .prepare('DELETE FROM project_contexts WHERE project_id = ? AND slug = ?')
-      .run(projectId, slug);
+    withImmediateTransaction(this.db, () => {
+      const existing = this.db
+        .prepare('SELECT id FROM project_contexts WHERE project_id = ? AND slug = ?')
+        .get(projectId, slug) as { id: string } | undefined;
+      if (!existing) {
+        throw new HttpError(404, 'CONTEXT_NOT_FOUND', `Context block "${slug}" not found`);
+      }
+      deleteContextFtsByIdInTx(this.db, String(existing.id));
+      this.db
+        .prepare('DELETE FROM project_contexts WHERE id = ?')
+        .run(String(existing.id));
+    });
     return { deleted: true, project_id: projectId, slug };
+  }
+
+  getTaskKnowledgePack(input: unknown, actor: AuthActor): TaskKnowledgePackDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    const data = parseOrThrow(GetTaskKnowledgePackSchema, input);
+
+    let task: TaskDTO | null = null;
+    let projectId = data.project_id;
+
+    if (data.task_key) {
+      const taskRow = this.requireTaskRow(data.task_key);
+      task = toTaskDTO(taskRow);
+      if (projectId && projectId !== task.project_id) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Task "${task.key}" belongs to project "${task.project_id}", not "${projectId}"`,
+        );
+      }
+      projectId = task.project_id;
+    }
+
+    if (!projectId) {
+      throw new HttpError(400, 'VALIDATION_ERROR', '"project_id" or "task_key" is required');
+    }
+
+    assertProjectAccess(actor, projectId);
+    const project = toProjectDTO(this.requireProjectRow(projectId));
+    return buildTaskKnowledgePack(this.db, project, task, data, nowIso());
+  }
+
+  proposeKnowledgeEntry(
+    projectId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): KnowledgeProposalDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator', 'worker'],
+      'Members are read-only and cannot propose knowledge changes',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+
+    return proposeKnowledgeEntryInTx(this.db, {
+      projectId,
+      input,
+      actor,
+      now: nowIso(),
+      assertNoSecretsFn: assertNoSecrets,
+      recordEventFn: (ev) => recordEvent(this.db, ev),
+    });
+  }
+
+  reviewKnowledgeCandidate(
+    proposalId: string,
+    input: unknown,
+    actor: AuthActor,
+    expectedProjectId?: string,
+  ): { proposal: KnowledgeProposalDTO; applied_context: ContextBlockDTO | null } {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can review knowledge proposals',
+    );
+    if (expectedProjectId) {
+      assertProjectAccess(actor, expectedProjectId);
+      this.requireProjectRow(expectedProjectId);
+    }
+
+    return reviewKnowledgeCandidateInTx(this.db, {
+      proposalId,
+      expectedProjectId,
+      input,
+      actor,
+      now: nowIso(),
+      assertProjectAccessFn: assertProjectAccess,
+      assertNoSecretsFn: assertNoSecrets,
+      recordEventFn: (ev) => recordEvent(this.db, ev),
+    });
+  }
+
+  listKnowledgeProposals(
+    projectId: string,
+    filters: {
+      status?: string;
+      target_slug?: string;
+      limit?: number;
+      offset?: number;
+    },
+    actor: AuthActor,
+  ): KnowledgeProposalListResponse {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator', 'worker'],
+      'Members are not permitted to inspect pending knowledge proposals',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    return listKnowledgeProposalsQuery(this.db, projectId, filters, actor);
+  }
+
+  getKnowledgeProposal(
+    projectId: string,
+    proposalId: string,
+    actor: AuthActor,
+  ): KnowledgeProposalDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator', 'worker'],
+      'Members are not permitted to inspect pending knowledge proposals',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+
+    const row = this.db
+      .prepare('SELECT * FROM knowledge_proposals WHERE id = ? AND project_id = ?')
+      .get(proposalId, projectId) as Row | undefined;
+    if (!row) {
+      throw new HttpError(
+        404,
+        'PROPOSAL_NOT_FOUND',
+        `Knowledge proposal "${proposalId}" not found`,
+      );
+    }
+    if (actor.role === 'worker' && !isSameProposalOwner(row, actor)) {
+      throw new HttpError(
+        403,
+        'FORBIDDEN',
+        'Workers can only view their own knowledge proposals',
+      );
+    }
+    return toKnowledgeProposalDTO(row);
+  }
+
+  withdrawKnowledgeProposal(
+    projectId: string,
+    proposalId: string,
+    actor: AuthActor,
+  ): KnowledgeProposalDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator', 'worker'],
+      'Members are read-only and cannot withdraw knowledge proposals',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+
+    const now = nowIso();
+    return withImmediateTransaction(this.db, () => {
+      const row = this.db
+        .prepare('SELECT * FROM knowledge_proposals WHERE id = ? AND project_id = ?')
+        .get(proposalId, projectId) as Row | undefined;
+      if (!row) {
+        throw new HttpError(
+          404,
+          'PROPOSAL_NOT_FOUND',
+          `Knowledge proposal "${proposalId}" not found`,
+        );
+      }
+      if (actor.role === 'worker' && !isSameProposalOwner(row, actor)) {
+        throw new HttpError(
+          403,
+          'FORBIDDEN',
+          'Workers can only withdraw their own knowledge proposals',
+        );
+      }
+      if (String(row.status) !== 'pending') {
+        throw new HttpError(
+          409,
+          'PROPOSAL_NOT_PENDING',
+          `Knowledge proposal "${proposalId}" is already "${String(row.status)}"`,
+        );
+      }
+
+      this.db
+        .prepare("UPDATE knowledge_proposals SET status = 'withdrawn', updated_at = ? WHERE id = ?")
+        .run(now, proposalId);
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        run_id: row.source_run_id ? String(row.source_run_id) : null,
+        actor_role: actor.role,
+        actor_name: actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'knowledge_proposal_withdrawn',
+        payload: {
+          proposal_id: proposalId,
+          target_slug: String(row.target_slug),
+        },
+        created_at: now,
+      });
+
+      const updated = this.db
+        .prepare('SELECT * FROM knowledge_proposals WHERE id = ?')
+        .get(proposalId) as Row;
+      return toKnowledgeProposalDTO(updated);
+    });
+  }
+
+  listContextRevisions(
+    projectId: string,
+    slug: string,
+    actor: AuthActor,
+  ): { project_id: string; slug: string; revisions: ContextRevisionDTO[] } {
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM project_context_revisions
+         WHERE project_id = ? AND slug = ?
+         ORDER BY version DESC`,
+      )
+      .all(projectId, slug) as Row[];
+
+    if (rows.length === 0) {
+      const exists = this.db
+        .prepare('SELECT id FROM project_contexts WHERE project_id = ? AND slug = ?')
+        .get(projectId, slug);
+      if (!exists) {
+        throw new HttpError(404, 'CONTEXT_NOT_FOUND', `Context block "${slug}" not found`);
+      }
+    }
+
+    return {
+      project_id: projectId,
+      slug,
+      revisions: rows.map(toContextRevisionDTO),
+    };
   }
 
   // --- Snapshot ---
@@ -1524,13 +1852,23 @@ export class AgentPmService {
       }
     }
 
-    const contextIndex = this.listContextIndex(projectId, actor);
+    const contextIndex = this.listContextIndex(projectId, actor, {
+      summaryMode: detailLevel === 'summary',
+    });
     const pendingSubRow = this.db
       .prepare(
         "SELECT COUNT(*) AS cnt FROM submissions WHERE project_id = ? AND status = 'pending_review'",
       )
       .get(projectId) as { cnt: number } | undefined;
     const pendingSubmissionsCount = pendingSubRow ? Number(pendingSubRow.cnt) : 0;
+    const pendingProposalsRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM knowledge_proposals WHERE project_id = ? AND status = 'pending'",
+      )
+      .get(projectId) as { cnt: number } | undefined;
+    const pendingKnowledgeProposalsCount = pendingProposalsRow
+      ? Number(pendingProposalsRow.cnt)
+      : 0;
     const testHubSnapshot = buildTestHubProjectSnapshot(this.db, projectId, nowMs);
 
     const formatTask = (task: TaskDTO): SnapshotTaskItem =>
@@ -1573,6 +1911,7 @@ export class AgentPmService {
       },
       counts,
       pending_submissions_count: pendingSubmissionsCount,
+      pending_knowledge_proposals_count: pendingKnowledgeProposalsCount,
       context_index: contextIndex,
       ...testHubSnapshot,
     };

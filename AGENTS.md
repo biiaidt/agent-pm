@@ -7,7 +7,7 @@ Concise repo-specific workflow guide for coding agents working in `agent-pm`.
 TypeScript npm workspaces monorepo requiring **Node.js >= 24.0.0** (uses native `node:sqlite`, zero C++ build steps):
 
 - `packages/shared` (`@agent-pm/shared`) — Zod schemas, state machine, redaction/secret scanner, failure handoff, dedupe, and Test Hub contracts.
-- `packages/server` (`@agent-pm/server`) — Hono REST API, `node:sqlite` WAL store, MCP Streamable HTTP (`/mcp`, 46 tools), static Web UI host, and all automated tests (`packages/server/test/*.test.ts`).
+- `packages/server` (`@agent-pm/server`) — Hono REST API, `node:sqlite` WAL store, MCP Streamable HTTP (`/mcp`, 49 tools), static Web UI host, and all automated tests (`packages/server/test/*.test.ts`).
 - `packages/web` (`@agent-pm/web`) — React 19 + Vite + Tailwind v4 dual-workbench SPA.
 - `skills/` — Bundled `agent-pm`, `agent-pm-loop`, `agent-pm-ticket`, and `continual-learning` skills + zero-dependency CLIs (`ticket-cli.mjs`, `continual-learning.mjs`).
 - `scripts/` — Agent-safe local helpers (`run-focused-test.mjs`, `start-isolated.mjs`, `health-check.mjs`).

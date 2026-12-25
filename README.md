@@ -20,7 +20,8 @@
 - **脱敏审计、量化基线对账与五级验证门禁（APM-20）**：在 `422 SECRET_LEAK_DETECTED` 硬门禁外提供自动脱敏审计引擎（`redaction_reasons[]`）、任务量化基线声明（`measurements_spec`）与沙盒独立复测对账表（`claimed` vs `measured`、`drift_fraction`），以及五级验证信号（`live-ui-verified` / `unit-test-verified` / `type-check-only` / `verifier-blocked` / `verifier-failed`）反伪装拦截（UI 任务禁止凭 `type-check-only` 放行）。
 - **问题收件箱（Submission）与 Benny 报障分拣闭环（APM-21）**：支持不可变 `source_coordinates`（按 `permalink` 幂等）、四档多维查重（`confident_duplicate` 自动追加来源并递增 `recurrence_count` 阻止重复建单）、`triage_category` / 回执标签、双次独立实证复现门禁（`repro_gate` 7 态状态机 + `repro_attempts[]` 证据附件）及回执失败原子补偿回滚（`compensate_submission`）。
 - **长期记忆增量自动维护引擎（APM-24）**：内置零依赖跨平台 `continual-learning` CLI 与 Skill（`skills/continual-learning/`），支持 0-Token 节流状态机（默认 `min_turns >= 10` / `min_minutes >= 120` / `mtime` 推进 + 24h Trial 自动过期回退）、增量 `mtime` 索引（自动清理已删源文件）、受控合并协议（`## Learned User Preferences` 与 `## Learned Workspace Facts` 各硬顶 `<= 12` 条纯列表、同主题原位更新、语义去重、无净新增精确返回 `No high-signal memory updates.` 不改文档）、APM-20 脱敏与严格 `project_id` 作用域隔离、`--dry-run` 预览及 `upsert_project_context` 更新候选生成。
-- **内置 MCP Streamable HTTP（`/mcp`，46 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
+- **AI-First 分层速查知识库底座（APM-25）**：基于 `node:sqlite` 增量扩展 `project_contexts`（`kind`/`status`/`priority`/`applies_to_json`/`one_liner`/`source_task_keys_json`/`version`/`superseded_by`/`verified_at`）并新增独立提案表 `knowledge_proposals`、修订历史表 `project_context_revisions` 与独立内容承载型 FTS5 `trigram` 虚表 `project_contexts_fts`；支持按词（`>=3` Unicode 码点 FTS5 trigram + `1-2` 字符参数化 `LIKE ESCAPE '\'`）中英文混合速查、`get_task_knowledge_pack` 分层预算打包（L0 20% 合并去重 `redlines` / L1 30% / L2 35%+结转 / L3 15% 仅索引）、Worker 提案隔离与 `(project_id, target_slug)` 防刷去重、以及 `APM-20` 双层脱敏。
+- **内置 MCP Streamable HTTP（`/mcp`，49 个工具）**：无状态 POST-only HTTP 端点，Mac / Windows 多机 Antigravity 通过 URL + Bearer Token 直接接入，服务端强制校验角色（`admin` / `orchestrator` / `worker`）与项目作用域（`project_ids`），支持 Worker 通过 `upload_run_artifact` / `upload_test_artifact` 上传日志与截图证据，并通过 `GET /api/artifacts/:id/content` 与 `GET /api/test-artifacts/:id/content` 流式分页读取大日志。
 
 ## 环境要求
 
@@ -118,7 +119,7 @@ npm run build && npm test   # 完整构建与全量回归（test 自动确保 sh
 }
 ```
 
-> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **46 个 MCP 工具**（27 个项目管理/研发调度审计/Andon 止损绳/量化对账与五级验证门禁/问题收件箱分拣复现补偿工具 + 19 个 Test Hub 流水线编排、Base+Variant 派生预览、跑测领单、人工挂起/恢复与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、Checkpoints & 422 防漏测门禁、人工挂起倒计时暂停协议、AI 跑测 Worker 打卡规范及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
+> 服务端 `/mcp` 为无状态仅 POST 的 Streamable HTTP 端点（`GET` / `DELETE` 返回 `405 Allow: POST`），共提供 **49 个 MCP 工具**（30 个项目管理/知识库/研发调度审计/Andon 止损绳/量化对账与五级验证门禁/问题收件箱分拣复现补偿工具 + 19 个 Test Hub 流水线编排、Base+Variant 派生预览、跑测领单、人工挂起/恢复与多轮修复谱系工具）。完整 REST / MCP 参数与权限矩阵、7 态审核状态机、Checkpoints & 422 防漏测门禁、人工挂起倒计时暂停协议、AI 跑测 Worker 打卡规范及 AI Orchestrator 自动修复循环指引详见 [skills/agent-pm/references/api-and-mcp.md](./skills/agent-pm/references/api-and-mcp.md)。
 
 ## 内置 Skills 与 30 秒长期循环
 
