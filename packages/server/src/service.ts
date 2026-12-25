@@ -29,17 +29,30 @@ import {
   UploadRunArtifactSchema,
   UpsertContextBlockSchema,
   ClaimTaskSchema,
+  CompensateSubmissionSchema,
+  DedupeCheckInputSchema,
+  REQUIRED_INDEPENDENT_REPRO_ATTEMPTS,
+  ReproAttemptInputSchema,
+  SourceCoordinatesSchema,
+  UpdateReproGateSchema,
   buildSuggestedNextSteps,
   canTransitionSubmission,
   canTransitionTask,
   classifyFailureMode,
+  countConfirmedIndependentReproAttempts,
+  evaluateDedupeCandidate,
+  evaluateReproAttemptIndependence,
   evaluateVerificationGate,
+  extractTriageSignals,
+  formatTriageReceiptTag,
   isActiveRunStatus,
   isSafeInlineImageArtifact,
   isTextArtifact,
   looksLikeBinaryBytes,
   looksLikeSvgBytes,
   mergeRedactionReasons,
+  normalizePermalink,
+  recommendedActionForDedupe,
   redactBody,
   resolveArtifactMimeType,
   resolveRunEvidenceRefs,
@@ -56,9 +69,15 @@ import {
   type ArtifactDTO,
   type ArtifactKind,
   type AuditVerdictDTO,
+  type CompensateSubmissionResponseDTO,
+  type CompensationRecordDTO,
   type ContextBlockDTO,
   type ContextCategory,
   type ContextIndexItemDTO,
+  type DedupeAppliedDuplicateActionDTO,
+  type DedupeCandidateDTO,
+  type DedupeCheckResultDTO,
+  type DedupeClassification,
   type EventDTO,
   type FailureHandoffDTO,
   type FailureHandoffSummaryDTO,
@@ -71,6 +90,8 @@ import {
   type ProjectDTO,
   type ProjectSnapshot,
   type RedactionReason,
+  type ReproAttemptDTO,
+  type ReproGateState,
   type Role,
   type RunDetailBundle,
   type RunReportDTO,
@@ -80,6 +101,7 @@ import {
   type SnapshotPendingAuditRunSummaryDTO,
   type SnapshotTaskItem,
   type SnapshotTaskSummaryDTO,
+  type SourceCoordinates,
   type SubmissionAttachmentDTO,
   type SubmissionCategory,
   type SubmissionDTO,
@@ -92,10 +114,12 @@ import {
   type TaskStatus,
   type TaskType,
   type TestExecutionStatus,
+  type TriageCategory,
   type UserDTO,
   type UserRole,
   type VerificationGateResult,
   type VerificationTier,
+  type VerifyExistingFixResult,
 } from '@agent-pm/shared';
 import type { z } from 'zod';
 import {
@@ -127,6 +151,15 @@ import {
 } from './db.js';
 import { HttpError } from './errors.js';
 import { recheckMeasurements } from './measurements.js';
+import {
+  applyDuplicateRecurrenceInTx,
+  assertSubmissionAllowsTaskCreation,
+  assertSubmissionAllowsTaskDispatch,
+  captureOrUpdateTriageSnapshotInTx,
+  evaluateSubmissionReproGateBlock,
+  resolveReproGateTransition,
+  type SubmissionTriageSnapshot,
+} from './submission-triage.js';
 import { buildTestHubProjectSnapshot } from './test-hub.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
@@ -304,6 +337,8 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     reporter_user_id: reporterUserId,
     reporter_name: reporterName,
     reporter_deleted: Boolean(reporterUserId && deletedUserIds?.has(reporterUserId)),
+    recurrence_count: Number(row.recurrence_count ?? 1),
+    source_links: parseJson<string[]>(row.source_links_json, []),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     completed_at: row.completed_at === null ? null : String(row.completed_at),
@@ -435,6 +470,46 @@ function toSubmissionDTO(
       row.duplicate_of_submission_id === null || row.duplicate_of_submission_id === undefined
         ? null
         : String(row.duplicate_of_submission_id),
+    source_coordinates: parseJson<SourceCoordinates | null>(row.source_coordinates_json, null),
+    triage_category:
+      row.triage_category === null || row.triage_category === undefined
+        ? null
+        : (String(row.triage_category) as TriageCategory),
+    triage_receipt_tag:
+      row.triage_receipt_tag === null || row.triage_receipt_tag === undefined
+        ? null
+        : String(row.triage_receipt_tag),
+    error_signature:
+      row.error_signature === null || row.error_signature === undefined
+        ? null
+        : String(row.error_signature),
+    module_area:
+      row.module_area === null || row.module_area === undefined ? null : String(row.module_area),
+    trigger_path:
+      row.trigger_path === null || row.trigger_path === undefined
+        ? null
+        : String(row.trigger_path),
+    symptom_keywords: parseJson<string[]>(row.symptom_keywords_json, []),
+    dedupe_classification:
+      row.dedupe_classification === null || row.dedupe_classification === undefined
+        ? null
+        : (String(row.dedupe_classification) as DedupeClassification),
+    dedupe_result: parseJson<DedupeCheckResultDTO | null>(row.dedupe_result_json, null),
+    recurrence_count: Number(row.recurrence_count ?? 1),
+    source_links: parseJson<string[]>(row.source_links_json, []),
+    require_repro_gate: intToBool(row.require_repro_gate),
+    repro_gate: (row.repro_gate ? String(row.repro_gate) : 'pending') as ReproGateState,
+    repro_attempts: parseJson<ReproAttemptDTO[]>(row.repro_attempts_json, []),
+    candidate_fix_ref:
+      row.candidate_fix_ref === null || row.candidate_fix_ref === undefined
+        ? null
+        : String(row.candidate_fix_ref),
+    external_owner:
+      row.external_owner === null || row.external_owner === undefined
+        ? null
+        : String(row.external_owner),
+    verify_fix_result: parseJson<VerifyExistingFixResult | null>(row.verify_fix_result_json, null),
+    compensation_history: parseJson<CompensationRecordDTO[]>(row.compensation_history_json, []),
     attachments,
     redaction_reasons: redactionReasons,
     created_at: String(row.created_at),
@@ -1374,12 +1449,28 @@ export class AgentPmService {
         ? new Set(filters.capabilities.map((c) => c.trim()).filter(Boolean))
         : null;
 
+    // APM-21 AC-3: Load repro-gate state for tasks linked to submissions so gated tasks are excluded from dispatchable
+    const subRowsForGate = this.db
+      .prepare(
+        `SELECT id, require_repro_gate, repro_gate, repro_attempts_json, candidate_fix_ref, external_owner
+         FROM submissions
+         WHERE project_id = ?`,
+      )
+      .all(projectId) as Row[];
+    const subGateById = new Map<string, Row>(subRowsForGate.map((r) => [String(r.id), r]));
+
     const dispatchable = tasks.filter((t) => {
       if (t.status !== 'ready') return false;
       if (!t.auto_dispatch) return false;
       if (t.active_run_id !== null) return false;
       if (!t.blocked_by.every((k) => taskStatusByKey.get(k.toUpperCase()) === 'done')) {
         return false;
+      }
+      if (t.source_submission_id) {
+        const subRow = subGateById.get(t.source_submission_id);
+        if (subRow && evaluateSubmissionReproGateBlock(subRow).blocked) {
+          return false;
+        }
       }
       if (capSet && t.required_capabilities.length > 0) {
         if (!t.required_capabilities.every((c) => capSet.has(c))) {
@@ -1857,12 +1948,15 @@ export class AgentPmService {
       createdId = crypto.randomUUID();
 
       let sourceSubmissionId: string | null = null;
+      let sourceSubRow: Row | null = null;
       let reporterUserId: string | null = actor.user_id;
       let reporterName: string | null = actor.display_name ?? actor.name;
+      let initialSourceLinks: string[] = [];
+      let mergedRelatedTo = [...data.related_to];
 
       if (data.source_submission_id) {
         const subRow = this.db
-          .prepare('SELECT id, project_id, submitted_by_user_id, submitted_by_name FROM submissions WHERE id = ?')
+          .prepare('SELECT * FROM submissions WHERE id = ?')
           .get(data.source_submission_id) as Row | undefined;
         if (!subRow) {
           throw new HttpError(
@@ -1878,12 +1972,36 @@ export class AgentPmService {
             `Source submission "${data.source_submission_id}" belongs to project "${String(subRow.project_id)}", not "${projectId}"`,
           );
         }
+
+        // APM-21 AC-2 & AC-3: Enforce confident_duplicate block & repro_gate / verify_existing_fix / owned_externally gates
+        assertSubmissionAllowsTaskCreation(subRow, {
+          status: data.status,
+          auto_dispatch: data.auto_dispatch,
+        });
+
+        sourceSubRow = subRow;
         sourceSubmissionId = String(subRow.id);
         reporterUserId =
           subRow.submitted_by_user_id === null || subRow.submitted_by_user_id === undefined
             ? null
             : String(subRow.submitted_by_user_id);
         reporterName = data.reporter_name ?? String(subRow.submitted_by_name);
+
+        const coords = parseJson<SourceCoordinates | null>(subRow.source_coordinates_json, null);
+        const subLinks = parseJson<string[]>(subRow.source_links_json, []);
+        initialSourceLinks = Array.from(
+          new Set([...(coords?.permalink ? [coords.permalink] : []), ...subLinks]),
+        );
+
+        // If submission had possibly_related task matches, automatically surface them in related_to
+        if (String(subRow.dedupe_classification ?? '') === 'possibly_related') {
+          const dedupeRes = parseJson<DedupeCheckResultDTO | null>(subRow.dedupe_result_json, null);
+          const relatedTaskKeys =
+            dedupeRes?.candidates
+              .filter((c) => c.target_type === 'task' && c.target_key)
+              .map((c) => c.target_key as string) ?? [];
+          mergedRelatedTo = Array.from(new Set([...mergedRelatedTo, ...relatedTaskKeys]));
+        }
       } else if (data.reporter_name) {
         reporterUserId = null;
         reporterName = data.reporter_name;
@@ -2051,8 +2169,9 @@ export class AgentPmService {
              human_verification, acceptance_criteria_json, measurements_spec_json, required_capabilities_json, target_repos_json,
              blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name,
              source_submission_id, source_test_run_id, source_test_execution_id, source_test_case_key,
-             reporter_user_id, reporter_name, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             reporter_user_id, reporter_name, recurrence_count, source_links_json, duplicate_submission_ids_json,
+             created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, '[]', ?, ?)`,
         )
         .run(
           createdId,
@@ -2070,7 +2189,7 @@ export class AgentPmService {
           JSON.stringify(data.required_capabilities),
           JSON.stringify(data.target_repos),
           JSON.stringify(data.blocked_by),
-          JSON.stringify(data.related_to),
+          JSON.stringify(mergedRelatedTo),
           data.max_retries ?? null,
           actor.user_id,
           actor.display_name ?? actor.name,
@@ -2080,9 +2199,14 @@ export class AgentPmService {
           sourceTestCaseKey,
           reporterUserId,
           reporterName,
+          JSON.stringify(initialSourceLinks),
           now,
           now,
         );
+
+      if (sourceSubRow) {
+        captureOrUpdateTriageSnapshotInTx(this.db, sourceSubRow, now, key);
+      }
 
       recordEvent(this.db, {
         project_id: projectId,
@@ -2170,6 +2294,21 @@ export class AgentPmService {
         'INVALID_STATUS_TRANSITION',
         `Cannot transition task ${current.key} from "${current.status}" to "${nextStatus}"`,
       );
+    }
+
+    const nextAutoDispatch = data.auto_dispatch ?? current.auto_dispatch;
+    if (
+      current.source_submission_id &&
+      nextStatus === 'ready' &&
+      nextAutoDispatch &&
+      (current.status !== 'ready' || !current.auto_dispatch)
+    ) {
+      const subRow = this.db
+        .prepare('SELECT * FROM submissions WHERE id = ?')
+        .get(current.source_submission_id) as Row | undefined;
+      if (subRow) {
+        assertSubmissionAllowsTaskDispatch(subRow);
+      }
     }
 
     const now = nowIso();
@@ -2357,6 +2496,16 @@ export class AgentPmService {
           'BLOCKERS_UNRESOLVED',
           `Task ${task.key} has unresolved blocked_by dependencies: ${task.blocked_by.join(', ')}`,
         );
+      }
+
+      // APM-21 AC-3: Enforce submission repro_gate / verify_existing_fix / owned_externally on claim
+      if (task.source_submission_id) {
+        const subRow = this.db
+          .prepare('SELECT * FROM submissions WHERE id = ?')
+          .get(task.source_submission_id) as Row | undefined;
+        if (subRow) {
+          assertSubmissionAllowsTaskDispatch(subRow);
+        }
       }
 
       const activeCount = this.countNonStaleActiveRuns(task.project_id, now);
@@ -4205,11 +4354,21 @@ export class AgentPmService {
 
     const data = parseOrThrow(CreateSubmissionSchema, input);
     assertNoSecrets(
-      { title: data.title, category: data.category, description: data.description },
+      {
+        title: data.title,
+        category: data.category,
+        description: data.description,
+        source_coordinates: data.source_coordinates,
+        error_signature: data.error_signature,
+        module_area: data.module_area,
+        trigger_path: data.trigger_path,
+        symptom_keywords: data.symptom_keywords,
+        candidate_fix_ref: data.candidate_fix_ref,
+        external_owner: data.external_owner,
+      },
       'submission',
     );
 
-    const id = crypto.randomUUID();
     const now = nowIso();
     const submittedByName = actor.display_name ?? actor.name;
     const titleRedacted = redactBody(data.title, { truncate: false });
@@ -4219,23 +4378,67 @@ export class AgentPmService {
       descRedacted.redaction_reasons,
     );
 
+    const sourceCoords = data.source_coordinates ?? null;
+    const normPermalink = sourceCoords ? normalizePermalink(sourceCoords.permalink) : null;
+    const initialSourceLinks = sourceCoords ? [sourceCoords.permalink] : [];
+    const initialReproGate: ReproGateState = data.external_owner
+      ? 'owned_externally'
+      : data.candidate_fix_ref
+        ? 'verify_existing_fix'
+        : 'pending';
+
+    let targetId = '';
+    let idempotentReplayed = false;
+
     withImmediateTransaction(this.db, () => {
+      // APM-21 AC-1: Same permalink in same project triggers idempotent return of original record
+      if (normPermalink) {
+        const existing = this.db
+          .prepare(
+            'SELECT id FROM submissions WHERE project_id = ? AND source_permalink = ? LIMIT 1',
+          )
+          .get(projectId, normPermalink) as { id: string } | undefined;
+        if (existing) {
+          targetId = String(existing.id);
+          idempotentReplayed = true;
+          return;
+        }
+      }
+
+      targetId = crypto.randomUUID();
       this.db
         .prepare(
           `INSERT INTO submissions
             (id, project_id, title, category, description, status,
              submitted_by_user_id, submitted_by_name, linked_task_keys_json,
+             source_coordinates_json, source_permalink,
+             triage_category, error_signature, module_area, trigger_path, symptom_keywords_json,
+             recurrence_count, source_links_json, duplicate_submission_ids_json,
+             require_repro_gate, repro_gate, repro_attempts_json,
+             candidate_fix_ref, external_owner, compensation_history_json,
              redaction_reasons_json, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'pending_review', ?, ?, '[]', ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, 'pending_review', ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, 1, ?, '[]', ?, ?, '[]', ?, ?, '[]', ?, ?, ?)`,
         )
         .run(
-          id,
+          targetId,
           projectId,
           titleRedacted.text,
           data.category,
           descRedacted.text,
           actor.user_id,
           submittedByName,
+          sourceCoords ? JSON.stringify(sourceCoords) : null,
+          normPermalink,
+          data.triage_category ?? null,
+          data.error_signature ?? null,
+          data.module_area ?? null,
+          data.trigger_path ?? null,
+          JSON.stringify(data.symptom_keywords ?? []),
+          JSON.stringify(initialSourceLinks),
+          boolToInt(data.require_repro_gate ?? false),
+          initialReproGate,
+          data.candidate_fix_ref ?? null,
+          data.external_owner ?? null,
           JSON.stringify(redactionReasons),
           now,
           now,
@@ -4248,16 +4451,22 @@ export class AgentPmService {
         actor_user_id: actor.user_id,
         event_type: 'submission_created',
         payload: {
-          submission_id: id,
+          submission_id: targetId,
           title: titleRedacted.text,
           category: data.category,
+          ...(sourceCoords ? { source_platform: sourceCoords.platform, permalink: sourceCoords.permalink } : {}),
+          ...(initialReproGate !== 'pending' ? { repro_gate: initialReproGate } : {}),
           ...(redactionReasons.length > 0 ? { redaction_reasons: redactionReasons } : {}),
         },
         created_at: now,
       });
     });
 
-    return this.hydrateSubmissions([this.requireSubmissionRow(id)])[0];
+    const dto = this.hydrateSubmissions([this.requireSubmissionRow(targetId)])[0];
+    if (idempotentReplayed) {
+      return { ...dto, idempotent_replayed: true };
+    }
+    return dto;
   }
 
   exportSubmissions(
@@ -4412,8 +4621,18 @@ export class AgentPmService {
 
   updateSubmission(submissionId: string, input: unknown, actor: AuthActor): SubmissionDTO {
     assertRole(actor, ['admin', 'member', 'orchestrator']);
+    const rawObj =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : null;
+    const hasIncomingCoords = Boolean(
+      rawObj && 'source_coordinates' in rawObj && rawObj.source_coordinates !== undefined,
+    );
     const data = parseOrThrow(UpdateSubmissionSchema, input);
-    assertNoSecrets(data, 'submission update');
+    assertNoSecrets(
+      hasIncomingCoords ? { ...data, source_coordinates: rawObj?.source_coordinates } : data,
+      'submission update',
+    );
 
     const now = nowIso();
     withImmediateTransaction(this.db, () => {
@@ -4438,6 +4657,50 @@ export class AgentPmService {
         );
       }
 
+      // APM-21 AC-1: source_coordinates is strictly immutable once written
+      const existingCoords = parseJson<SourceCoordinates | null>(row.source_coordinates_json, null);
+      let nextCoordsJson: string | null =
+        row.source_coordinates_json === null || row.source_coordinates_json === undefined
+          ? null
+          : String(row.source_coordinates_json);
+      let nextPermalink: string | null =
+        row.source_permalink === null || row.source_permalink === undefined
+          ? null
+          : String(row.source_permalink);
+      let nextSourceLinks = parseJson<string[]>(row.source_links_json, []);
+
+      if (hasIncomingCoords) {
+        if (existingCoords !== null) {
+          throw new HttpError(
+            409,
+            'IMMUTABLE_SOURCE_COORDINATES',
+            `source_coordinates on submission "${submissionId}" is frozen after initial write and cannot be overwritten or cleared`,
+          );
+        }
+        if (rawObj?.source_coordinates !== null) {
+          const parsedCoords = parseOrThrow(SourceCoordinatesSchema, rawObj?.source_coordinates);
+          const normPermalink = normalizePermalink(parsedCoords.permalink);
+          const collision = this.db
+            .prepare(
+              'SELECT id FROM submissions WHERE project_id = ? AND source_permalink = ? AND id != ? LIMIT 1',
+            )
+            .get(projectId, normPermalink, submissionId) as { id: string } | undefined;
+          if (collision) {
+            throw new HttpError(
+              409,
+              'DUPLICATE_SOURCE_PERMALINK',
+              `Another submission ("${collision.id}") already owns permalink "${parsedCoords.permalink}"`,
+              { existing_submission_id: collision.id },
+            );
+          }
+          nextCoordsJson = JSON.stringify(parsedCoords);
+          nextPermalink = normPermalink;
+          if (!nextSourceLinks.includes(parsedCoords.permalink)) {
+            nextSourceLinks = [...nextSourceLinks, parsedCoords.permalink];
+          }
+        }
+      }
+
       const nextTitleRes = redactBody(data.title ?? String(row.title), { truncate: false });
       const nextDescRes = redactBody(data.description ?? String(row.description));
       const existingNoteRes =
@@ -4450,16 +4713,62 @@ export class AgentPmService {
         existingNoteRes?.redaction_reasons,
       );
 
+      const nextTriageCat =
+        data.triage_category === undefined
+          ? row.triage_category === null || row.triage_category === undefined
+            ? null
+            : String(row.triage_category)
+          : data.triage_category;
+      const nextErrSig =
+        data.error_signature === undefined
+          ? row.error_signature === null || row.error_signature === undefined
+            ? null
+            : String(row.error_signature)
+          : data.error_signature;
+      const nextModArea =
+        data.module_area === undefined
+          ? row.module_area === null || row.module_area === undefined
+            ? null
+            : String(row.module_area)
+          : data.module_area;
+      const nextTrigPath =
+        data.trigger_path === undefined
+          ? row.trigger_path === null || row.trigger_path === undefined
+            ? null
+            : String(row.trigger_path)
+          : data.trigger_path;
+      const nextSymKeywords =
+        data.symptom_keywords === undefined
+          ? parseJson<string[]>(row.symptom_keywords_json, [])
+          : data.symptom_keywords;
+      const nextRequireReproGate =
+        data.require_repro_gate === undefined
+          ? intToBool(row.require_repro_gate)
+          : data.require_repro_gate;
+
       this.db
         .prepare(
           `UPDATE submissions
-           SET title = ?, category = ?, description = ?, redaction_reasons_json = ?, updated_at = ?
+           SET title = ?, category = ?, description = ?,
+               source_coordinates_json = ?, source_permalink = ?, source_links_json = ?,
+               triage_category = ?, error_signature = ?, module_area = ?, trigger_path = ?,
+               symptom_keywords_json = ?, require_repro_gate = ?,
+               redaction_reasons_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
           nextTitleRes.text,
           data.category ?? String(row.category),
           nextDescRes.text,
+          nextCoordsJson,
+          nextPermalink,
+          JSON.stringify(nextSourceLinks),
+          nextTriageCat,
+          nextErrSig,
+          nextModArea,
+          nextTrigPath,
+          JSON.stringify(nextSymKeywords),
+          boolToInt(nextRequireReproGate),
           JSON.stringify(nextReasons),
           now,
           submissionId,
@@ -4532,6 +4841,18 @@ export class AgentPmService {
       ['admin', 'orchestrator'],
       'Only admin or orchestrator can review submissions',
     );
+    const rawObj =
+      input && typeof input === 'object' && !Array.isArray(input)
+        ? (input as Record<string, unknown>)
+        : null;
+    if (rawObj && 'source_coordinates' in rawObj && rawObj.source_coordinates !== undefined) {
+      throw new HttpError(
+        409,
+        'IMMUTABLE_SOURCE_COORDINATES',
+        'source_coordinates cannot be modified during submission review',
+      );
+    }
+
     const data = parseOrThrow(ReviewSubmissionSchema, input);
     assertNoSecrets(data, 'submission review');
 
@@ -4562,6 +4883,116 @@ export class AgentPmService {
           'INVALID_SUBMISSION_TRANSITION',
           `Cannot transition submission from "${currentStatus}" to "${data.status}"`,
         );
+      }
+
+      const existingDedupeClass =
+        row.dedupe_classification === null || row.dedupe_classification === undefined
+          ? null
+          : (String(row.dedupe_classification) as DedupeClassification);
+      const nextDedupeClass =
+        data.dedupe_classification === undefined
+          ? existingDedupeClass
+          : data.dedupe_classification;
+
+      if (data.status === 'approved' && nextDedupeClass === 'confident_duplicate') {
+        throw new HttpError(
+          409,
+          'CONFIDENT_DUPLICATE_BLOCKED',
+          `Submission "${submissionId}" is classified as confident_duplicate and cannot be approved as a new ticket; mark status="duplicate" instead`,
+        );
+      }
+
+      const existingAttempts = parseJson<ReproAttemptDTO[]>(row.repro_attempts_json, []);
+      const reviewerName = data.reviewer_name ?? (actor.display_name ?? actor.name);
+      let nextAttempts = existingAttempts;
+      if (data.repro_attempt) {
+        const ind = evaluateReproAttemptIndependence(existingAttempts, data.repro_attempt);
+        if (!ind.independent) {
+          throw new HttpError(422, 'REPRO_ATTEMPT_NOT_INDEPENDENT', ind.reason);
+        }
+        nextAttempts = [
+          ...existingAttempts,
+          {
+            attempt_no: existingAttempts.length + 1,
+            run_label: data.repro_attempt.run_label ?? null,
+            environment: data.repro_attempt.environment,
+            steps: data.repro_attempt.steps,
+            expected: data.repro_attempt.expected,
+            observed: data.repro_attempt.observed,
+            divergence_point: data.repro_attempt.divergence_point,
+            state_cross_check: data.repro_attempt.state_cross_check,
+            evidence_refs: data.repro_attempt.evidence_refs,
+            reproduced: data.repro_attempt.reproduced,
+            independent_session_id: data.repro_attempt.independent_session_id ?? null,
+            recorded_by: data.repro_attempt.recorded_by ?? reviewerName,
+            recorded_at: now,
+          },
+        ];
+      }
+
+      const currentGate = (row.repro_gate ? String(row.repro_gate) : 'pending') as ReproGateState;
+      const currentCandidateFixRef =
+        row.candidate_fix_ref === null || row.candidate_fix_ref === undefined
+          ? null
+          : String(row.candidate_fix_ref);
+      const nextCandidateFixRef =
+        data.candidate_fix_ref === undefined ? currentCandidateFixRef : data.candidate_fix_ref;
+      const currentExternalOwner =
+        row.external_owner === null || row.external_owner === undefined
+          ? null
+          : String(row.external_owner);
+      const nextExternalOwner =
+        data.external_owner === undefined ? currentExternalOwner : data.external_owner;
+
+      let nextReproGate = resolveReproGateTransition({
+        currentGate,
+        requestedGate: data.repro_gate,
+        currentCandidateFixRef,
+        nextCandidateFixRef,
+        candidateFixRefProvided: data.candidate_fix_ref !== undefined,
+        currentExternalOwner,
+        nextExternalOwner,
+        externalOwnerProvided: data.external_owner !== undefined,
+        attempts: nextAttempts,
+      });
+
+      // Auto-advance repro_gate if a repro_attempt was submitted inline and gate wasn't pinned
+      if (
+        data.repro_attempt &&
+        data.repro_gate === undefined &&
+        nextReproGate !== 'verify_existing_fix' &&
+        nextReproGate !== 'owned_externally'
+      ) {
+        const confirmedCount = countConfirmedIndependentReproAttempts(nextAttempts);
+        nextReproGate =
+          confirmedCount >= REQUIRED_INDEPENDENT_REPRO_ATTEMPTS ? 'repro_confirmed' : 'reproducing';
+      }
+
+      const nextRequireReproGate =
+        data.require_repro_gate === undefined
+          ? intToBool(row.require_repro_gate)
+          : data.require_repro_gate;
+
+      const nextVerifyFixResult =
+        data.verify_fix_result === undefined
+          ? parseJson<VerifyExistingFixResult | null>(row.verify_fix_result_json, null)
+          : data.verify_fix_result
+            ? {
+                ...data.verify_fix_result,
+                verified_by: data.verify_fix_result.verified_by ?? reviewerName,
+                verified_at: data.verify_fix_result.verified_at ?? now,
+              }
+            : null;
+
+      // Capture rollback snapshot before moving into terminal/reviewed state
+      if (
+        (data.status === 'approved' ||
+          data.status === 'duplicate' ||
+          data.status === 'rejected' ||
+          data.status === 'already_resolved') &&
+        (currentStatus === 'pending_review' || currentStatus === 'in_review')
+      ) {
+        captureOrUpdateTriageSnapshotInTx(this.db, row, now);
       }
 
       const existingLinked = parseJson<string[]>(row.linked_task_keys_json, []);
@@ -4611,7 +5042,66 @@ export class AgentPmService {
             ? null
             : data.duplicate_of_submission_id.trim();
 
-      const reviewerName = data.reviewer_name ?? (actor.display_name ?? actor.name);
+      const nextTriageCategory =
+        data.triage_category === undefined
+          ? row.triage_category === null || row.triage_category === undefined
+            ? null
+            : (String(row.triage_category) as TriageCategory)
+          : data.triage_category;
+
+      const nextTriageReceiptTag =
+        data.triage_receipt_tag !== undefined
+          ? data.triage_receipt_tag
+          : nextTriageCategory
+            ? formatTriageReceiptTag({
+                triage_category: nextTriageCategory,
+                linked_task_keys: nextLinkedKeys,
+                duplicate_of_task_key: nextDupTaskKey,
+                status: data.status,
+                repro_gate: nextReproGate,
+              })
+            : row.triage_receipt_tag === null || row.triage_receipt_tag === undefined
+              ? null
+              : String(row.triage_receipt_tag);
+
+      const nextErrSig =
+        data.error_signature === undefined
+          ? row.error_signature === null || row.error_signature === undefined
+            ? null
+            : String(row.error_signature)
+          : data.error_signature;
+      const nextModArea =
+        data.module_area === undefined
+          ? row.module_area === null || row.module_area === undefined
+            ? null
+            : String(row.module_area)
+          : data.module_area;
+      const nextTrigPath =
+        data.trigger_path === undefined
+          ? row.trigger_path === null || row.trigger_path === undefined
+            ? null
+            : String(row.trigger_path)
+          : data.trigger_path;
+      const nextSymKeywords =
+        data.symptom_keywords === undefined
+          ? parseJson<string[]>(row.symptom_keywords_json, [])
+          : data.symptom_keywords;
+
+      // If marked duplicate (or confident_duplicate), idempotently append source link & recurrence_count++ on target
+      if (
+        (data.status === 'duplicate' || nextDedupeClass === 'confident_duplicate') &&
+        (nextDupTaskKey || nextDupSubId)
+      ) {
+        applyDuplicateRecurrenceInTx(this.db, {
+          projectId,
+          dupSubRow: row,
+          targetTaskKey: nextDupTaskKey,
+          targetSubId: nextDupSubId,
+          actor,
+          now,
+          recordEventFn: (ev) => recordEvent(this.db, ev),
+        });
+      }
 
       this.db
         .prepare(
@@ -4621,6 +5111,19 @@ export class AgentPmService {
             linked_task_keys_json = ?,
             duplicate_of_task_key = ?,
             duplicate_of_submission_id = ?,
+            triage_category = ?,
+            triage_receipt_tag = ?,
+            dedupe_classification = ?,
+            error_signature = ?,
+            module_area = ?,
+            trigger_path = ?,
+            symptom_keywords_json = ?,
+            require_repro_gate = ?,
+            repro_gate = ?,
+            repro_attempts_json = ?,
+            candidate_fix_ref = ?,
+            external_owner = ?,
+            verify_fix_result_json = ?,
             reviewed_by_role = ?,
             reviewed_by_name = ?,
             reviewed_by_user_id = ?,
@@ -4635,6 +5138,19 @@ export class AgentPmService {
           JSON.stringify(nextLinkedKeys),
           nextDupTaskKey,
           nextDupSubId,
+          nextTriageCategory,
+          nextTriageReceiptTag,
+          nextDedupeClass,
+          nextErrSig,
+          nextModArea,
+          nextTrigPath,
+          JSON.stringify(nextSymKeywords),
+          boolToInt(nextRequireReproGate),
+          nextReproGate,
+          JSON.stringify(nextAttempts),
+          nextCandidateFixRef,
+          nextExternalOwner,
+          nextVerifyFixResult ? JSON.stringify(nextVerifyFixResult) : null,
           actor.role,
           reviewerName,
           actor.user_id,
@@ -4657,12 +5173,715 @@ export class AgentPmService {
           linked_task_keys: nextLinkedKeys,
           duplicate_of_task_key: nextDupTaskKey,
           duplicate_of_submission_id: nextDupSubId,
+          triage_category: nextTriageCategory,
+          triage_receipt_tag: nextTriageReceiptTag,
+          dedupe_classification: nextDedupeClass,
+          repro_gate: nextReproGate,
         },
         created_at: now,
       });
     });
 
     return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  dedupeCheckSubmission(
+    submissionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): DedupeCheckResultDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can run submission dedupe checks',
+    );
+    const data = parseOrThrow(DedupeCheckInputSchema, input ?? {});
+    assertNoSecrets(data, 'submission dedupe check');
+
+    const now = nowIso();
+    let result!: DedupeCheckResultDTO;
+
+    withImmediateTransaction(this.db, () => {
+      const subRow = this.requireSubmissionRow(submissionId);
+      const projectId = String(subRow.project_id);
+      assertProjectAccess(actor, projectId);
+
+      const mergedErrSig =
+        data.error_signature ??
+        (subRow.error_signature === null || subRow.error_signature === undefined
+          ? null
+          : String(subRow.error_signature));
+      const mergedModArea =
+        data.module_area ??
+        (subRow.module_area === null || subRow.module_area === undefined
+          ? null
+          : String(subRow.module_area));
+      const mergedTrigPath =
+        data.trigger_path ??
+        (subRow.trigger_path === null || subRow.trigger_path === undefined
+          ? null
+          : String(subRow.trigger_path));
+      const mergedSymKeywords =
+        data.symptom_keywords ?? parseJson<string[]>(subRow.symptom_keywords_json, []);
+
+      const signals = extractTriageSignals({
+        title: String(subRow.title),
+        description: String(subRow.description ?? ''),
+        error_signature: mergedErrSig,
+        module_area: mergedModArea,
+        trigger_path: mergedTrigPath,
+        symptom_keywords: mergedSymKeywords,
+      });
+
+      const taskRows = this.db
+        .prepare('SELECT * FROM tasks WHERE project_id = ?')
+        .all(projectId) as Row[];
+      const otherSubRows = this.db
+        .prepare("SELECT * FROM submissions WHERE project_id = ? AND id != ? AND status != 'withdrawn'")
+        .all(projectId, submissionId) as Row[];
+
+      const evaluated: DedupeCandidateDTO[] = [];
+
+      for (const t of taskRows) {
+        const tStatus = String(t.status);
+        if (!data.include_closed && (tStatus === 'done' || tStatus === 'canceled')) continue;
+        if (tStatus === 'canceled') continue;
+        const cand = evaluateDedupeCandidate(
+          {
+            title: String(subRow.title),
+            description: String(subRow.description ?? ''),
+            signals,
+            created_at: String(subRow.created_at),
+          },
+          {
+            target_type: 'task',
+            target_id: String(t.id),
+            target_key: String(t.key),
+            title: String(t.title),
+            description: String(t.description ?? ''),
+            status: tStatus,
+            created_at: String(t.created_at),
+          },
+          data.time_window_hours,
+        );
+        if (cand && cand.classification !== 'no_match') {
+          evaluated.push(cand);
+        }
+      }
+
+      for (const s of otherSubRows) {
+        const sStatus = String(s.status);
+        if (
+          !data.include_closed &&
+          (sStatus === 'rejected' || sStatus === 'already_resolved' || sStatus === 'duplicate')
+        ) {
+          continue;
+        }
+        const cand = evaluateDedupeCandidate(
+          {
+            title: String(subRow.title),
+            description: String(subRow.description ?? ''),
+            signals,
+            created_at: String(subRow.created_at),
+          },
+          {
+            target_type: 'submission',
+            target_id: String(s.id),
+            target_key: null,
+            title: String(s.title),
+            description: String(s.description ?? ''),
+            status: sStatus,
+            error_signature:
+              s.error_signature === null || s.error_signature === undefined
+                ? null
+                : String(s.error_signature),
+            module_area:
+              s.module_area === null || s.module_area === undefined ? null : String(s.module_area),
+            trigger_path:
+              s.trigger_path === null || s.trigger_path === undefined
+                ? null
+                : String(s.trigger_path),
+            symptom_keywords: parseJson<string[]>(s.symptom_keywords_json, []),
+            created_at: String(s.created_at),
+          },
+          data.time_window_hours,
+        );
+        if (cand && cand.classification !== 'no_match') {
+          evaluated.push(cand);
+        }
+      }
+
+      const rankOrder: Record<DedupeClassification, number> = {
+        confident_duplicate: 4,
+        possibly_related: 3,
+        weak_resemblance: 2,
+        no_match: 1,
+      };
+      evaluated.sort((a, b) => {
+        if (rankOrder[b.classification] !== rankOrder[a.classification]) {
+          return rankOrder[b.classification] - rankOrder[a.classification];
+        }
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.target_type !== b.target_type) {
+          return a.target_type === 'task' ? -1 : 1;
+        }
+        return b.created_at.localeCompare(a.created_at);
+      });
+
+      const candidates = evaluated.slice(0, data.max_candidates);
+      const topMatch = candidates[0] ?? null;
+      const classification: DedupeClassification = topMatch?.classification ?? 'no_match';
+
+      let appliedAction: DedupeAppliedDuplicateActionDTO | null = null;
+      let nextDupTaskKey =
+        subRow.duplicate_of_task_key === null || subRow.duplicate_of_task_key === undefined
+          ? null
+          : String(subRow.duplicate_of_task_key);
+      let nextDupSubId =
+        subRow.duplicate_of_submission_id === null || subRow.duplicate_of_submission_id === undefined
+          ? null
+          : String(subRow.duplicate_of_submission_id);
+      let nextStatus = String(subRow.status) as SubmissionStatus;
+      let nextTriageReceiptTag =
+        subRow.triage_receipt_tag === null || subRow.triage_receipt_tag === undefined
+          ? null
+          : String(subRow.triage_receipt_tag);
+
+      if (classification === 'confident_duplicate' && topMatch && data.auto_apply_duplicate) {
+        if (topMatch.target_type === 'task' && topMatch.target_key) {
+          nextDupTaskKey = topMatch.target_key;
+        } else if (topMatch.target_type === 'submission') {
+          nextDupSubId = topMatch.target_id;
+        }
+
+        appliedAction = applyDuplicateRecurrenceInTx(this.db, {
+          projectId,
+          dupSubRow: subRow,
+          targetTaskKey: topMatch.target_type === 'task' ? topMatch.target_key : null,
+          targetSubId: topMatch.target_type === 'submission' ? topMatch.target_id : null,
+          actor,
+          now,
+          recordEventFn: (ev) => recordEvent(this.db, ev),
+        });
+
+        if (nextStatus === 'pending_review' || nextStatus === 'in_review') {
+          captureOrUpdateTriageSnapshotInTx(this.db, subRow, now);
+          nextStatus = 'duplicate';
+        }
+        const effectiveCat: TriageCategory =
+          (subRow.triage_category as TriageCategory | null) ??
+          (String(subRow.category) === 'bug'
+            ? 'bug'
+            : String(subRow.category) === 'feature'
+              ? 'feature'
+              : String(subRow.category) === 'question'
+                ? 'question'
+                : 'bug');
+        nextTriageReceiptTag = formatTriageReceiptTag({
+          triage_category: effectiveCat,
+          duplicate_of_task_key: nextDupTaskKey,
+          status: nextStatus,
+        });
+      }
+
+      result = {
+        submission_id: submissionId,
+        classification,
+        top_match: topMatch,
+        candidates,
+        extracted_signals: signals,
+        time_window_hours: data.time_window_hours,
+        recommended_action: recommendedActionForDedupe(classification),
+        applied_duplicate_action: appliedAction,
+        checked_at: now,
+      };
+
+      this.db
+        .prepare(
+          `UPDATE submissions SET
+            status = ?,
+            duplicate_of_task_key = ?,
+            duplicate_of_submission_id = ?,
+            triage_receipt_tag = ?,
+            error_signature = ?,
+            module_area = ?,
+            trigger_path = ?,
+            symptom_keywords_json = ?,
+            dedupe_classification = ?,
+            dedupe_result_json = ?,
+            updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          nextStatus,
+          nextDupTaskKey,
+          nextDupSubId,
+          nextTriageReceiptTag,
+          signals.error_signature,
+          signals.module_area,
+          signals.trigger_path,
+          JSON.stringify(signals.symptom_keywords),
+          classification,
+          JSON.stringify(result),
+          now,
+          submissionId,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actor.display_name ?? actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_dedupe_checked',
+        payload: {
+          submission_id: submissionId,
+          classification,
+          top_match_key: topMatch?.target_key ?? topMatch?.target_id ?? null,
+          top_score: topMatch?.score ?? 0,
+          applied_duplicate: Boolean(appliedAction),
+        },
+        created_at: now,
+      });
+    });
+
+    return result;
+  }
+
+  recordSubmissionReproAttempt(
+    submissionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): SubmissionDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can record submission repro attempts',
+    );
+    const data = parseOrThrow(ReproAttemptInputSchema, input);
+    assertNoSecrets(data, 'submission repro attempt');
+
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      const row = this.requireSubmissionRow(submissionId);
+      const projectId = String(row.project_id);
+      assertProjectAccess(actor, projectId);
+
+      if (String(row.status) === 'withdrawn') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_WITHDRAWN',
+          'Cannot record repro attempts on a withdrawn submission',
+        );
+      }
+
+      const existingAttempts = parseJson<ReproAttemptDTO[]>(row.repro_attempts_json, []);
+      const ind = evaluateReproAttemptIndependence(existingAttempts, data);
+      if (!ind.independent) {
+        throw new HttpError(422, 'REPRO_ATTEMPT_NOT_INDEPENDENT', ind.reason);
+      }
+
+      const recordedBy = data.recorded_by ?? (actor.display_name ?? actor.name);
+      const newAttempt: ReproAttemptDTO = {
+        attempt_no: existingAttempts.length + 1,
+        run_label: data.run_label ?? null,
+        environment: data.environment,
+        steps: data.steps,
+        expected: data.expected,
+        observed: data.observed,
+        divergence_point: data.divergence_point,
+        state_cross_check: data.state_cross_check,
+        evidence_refs: data.evidence_refs,
+        reproduced: data.reproduced,
+        independent_session_id: data.independent_session_id ?? null,
+        recorded_by: recordedBy,
+        recorded_at: now,
+      };
+      const nextAttempts = [...existingAttempts, newAttempt];
+      const confirmedCount = countConfirmedIndependentReproAttempts(nextAttempts);
+
+      const currentGate = (row.repro_gate ? String(row.repro_gate) : 'pending') as ReproGateState;
+      let nextGate: ReproGateState = currentGate;
+      if (currentGate !== 'verify_existing_fix' && currentGate !== 'owned_externally') {
+        nextGate =
+          confirmedCount >= REQUIRED_INDEPENDENT_REPRO_ATTEMPTS ? 'repro_confirmed' : 'reproducing';
+      }
+
+      this.db
+        .prepare(
+          `UPDATE submissions
+           SET repro_attempts_json = ?, repro_gate = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(JSON.stringify(nextAttempts), nextGate, now, submissionId);
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: recordedBy,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_repro_attempt_recorded',
+        payload: {
+          submission_id: submissionId,
+          attempt_no: newAttempt.attempt_no,
+          reproduced: newAttempt.reproduced,
+          confirmed_repro_count: confirmedCount,
+          from_gate: currentGate,
+          to_gate: nextGate,
+        },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  updateSubmissionReproGate(
+    submissionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): SubmissionDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can update submission repro gate',
+    );
+    const data = parseOrThrow(UpdateReproGateSchema, input);
+    assertNoSecrets(data, 'submission repro gate');
+
+    const now = nowIso();
+    withImmediateTransaction(this.db, () => {
+      const row = this.requireSubmissionRow(submissionId);
+      const projectId = String(row.project_id);
+      assertProjectAccess(actor, projectId);
+
+      if (String(row.status) === 'withdrawn') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_WITHDRAWN',
+          'Cannot update repro gate on a withdrawn submission',
+        );
+      }
+
+      const attempts = parseJson<ReproAttemptDTO[]>(row.repro_attempts_json, []);
+      const currentGate = (row.repro_gate ? String(row.repro_gate) : 'pending') as ReproGateState;
+      const currentCandidateFixRef =
+        row.candidate_fix_ref === null || row.candidate_fix_ref === undefined
+          ? null
+          : String(row.candidate_fix_ref);
+      const nextCandidateFixRef =
+        data.candidate_fix_ref === undefined ? currentCandidateFixRef : data.candidate_fix_ref;
+      const currentExternalOwner =
+        row.external_owner === null || row.external_owner === undefined
+          ? null
+          : String(row.external_owner);
+      const nextExternalOwner =
+        data.external_owner === undefined ? currentExternalOwner : data.external_owner;
+
+      const nextGate = resolveReproGateTransition({
+        currentGate,
+        requestedGate: data.repro_gate,
+        currentCandidateFixRef,
+        nextCandidateFixRef,
+        candidateFixRefProvided: data.candidate_fix_ref !== undefined,
+        currentExternalOwner,
+        nextExternalOwner,
+        externalOwnerProvided: data.external_owner !== undefined,
+        attempts,
+      });
+
+      const nextRequireGate =
+        data.require_repro_gate === undefined
+          ? intToBool(row.require_repro_gate)
+          : data.require_repro_gate;
+
+      const actorName = actor.display_name ?? actor.name;
+      const nextVerifyFixResult =
+        data.verify_fix_result === undefined
+          ? parseJson<VerifyExistingFixResult | null>(row.verify_fix_result_json, null)
+          : data.verify_fix_result
+            ? {
+                ...data.verify_fix_result,
+                verified_by: data.verify_fix_result.verified_by ?? actorName,
+                verified_at: data.verify_fix_result.verified_at ?? now,
+              }
+            : null;
+
+      this.db
+        .prepare(
+          `UPDATE submissions SET
+            require_repro_gate = ?,
+            repro_gate = ?,
+            candidate_fix_ref = ?,
+            external_owner = ?,
+            verify_fix_result_json = ?,
+            updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          boolToInt(nextRequireGate),
+          nextGate,
+          nextCandidateFixRef,
+          nextExternalOwner,
+          nextVerifyFixResult ? JSON.stringify(nextVerifyFixResult) : null,
+          now,
+          submissionId,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actorName,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_repro_gate_updated',
+        payload: {
+          submission_id: submissionId,
+          from_gate: currentGate,
+          to_gate: nextGate,
+          require_repro_gate: nextRequireGate,
+          candidate_fix_ref: nextCandidateFixRef,
+          external_owner: nextExternalOwner,
+          note: data.note ?? null,
+        },
+        created_at: now,
+      });
+    });
+
+    return this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+  }
+
+  compensateSubmission(
+    submissionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): CompensateSubmissionResponseDTO & { submission: SubmissionDTO } {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can execute submission compensation rollback',
+    );
+    const data = parseOrThrow(CompensateSubmissionSchema, input);
+    assertNoSecrets(data, 'submission compensation');
+
+    const now = nowIso();
+    const actorName = actor.display_name ?? actor.name;
+    let canceledTaskKeys: string[] = [];
+    let restoredStatus: SubmissionStatus = 'pending_review';
+
+    withImmediateTransaction(this.db, () => {
+      const subRow = this.requireSubmissionRow(submissionId);
+      const projectId = String(subRow.project_id);
+      assertProjectAccess(actor, projectId);
+
+      const fromStatus = String(subRow.status) as SubmissionStatus;
+      if (fromStatus === 'withdrawn') {
+        throw new HttpError(
+          409,
+          'SUBMISSION_WITHDRAWN',
+          'Cannot compensate a withdrawn submission',
+        );
+      }
+
+      const snapshot = parseJson<SubmissionTriageSnapshot | null>(
+        subRow.last_triage_snapshot_json,
+        null,
+      );
+      const existingLinked = parseJson<string[]>(subRow.linked_task_keys_json, []);
+      const prevLinked = new Set(
+        (snapshot?.previous_linked_task_keys ?? []).map((k) => k.toUpperCase()),
+      );
+
+      // Determine which task keys to cancel in this compensation transaction
+      let targetKeys: string[];
+      if (data.task_keys !== undefined) {
+        targetKeys = Array.from(
+          new Set(data.task_keys.map((k) => k.trim().toUpperCase()).filter(Boolean)),
+        );
+      } else {
+        const directTaskRows = this.db
+          .prepare(
+            "SELECT key FROM tasks WHERE project_id = ? AND source_submission_id = ? AND status != 'canceled'",
+          )
+          .all(projectId, submissionId) as Array<{ key: string }>;
+        const candidateKeys = new Set<string>([
+          ...(snapshot?.created_task_keys ?? []).map((k) => k.toUpperCase()),
+          ...existingLinked.map((k) => k.toUpperCase()),
+          ...directTaskRows.map((r) => String(r.key).toUpperCase()),
+        ]);
+        targetKeys = Array.from(candidateKeys).filter((k) => !prevLinked.has(k));
+      }
+
+      // Validate all target tasks BEFORE mutating any row to preserve strict atomicity
+      const targetTaskRows: Row[] = [];
+      for (const taskKey of targetKeys) {
+        const taskRow = this.db
+          .prepare('SELECT * FROM tasks WHERE project_id = ? AND UPPER(key) = UPPER(?)')
+          .get(projectId, taskKey) as Row | undefined;
+        if (!taskRow) {
+          throw new HttpError(
+            404,
+            'TASK_NOT_FOUND',
+            `Task "${taskKey}" not found in project "${projectId}"`,
+          );
+        }
+        const linkedToSub =
+          String(taskRow.source_submission_id ?? '') === submissionId ||
+          existingLinked.some((k) => k.toUpperCase() === taskKey) ||
+          (snapshot?.created_task_keys ?? []).some((k) => k.toUpperCase() === taskKey);
+        if (!linkedToSub) {
+          throw new HttpError(
+            400,
+            'COMPENSATE_TASK_MISMATCH',
+            `Task "${taskKey}" is not associated with submission "${submissionId}"`,
+          );
+        }
+        const tStatus = String(taskRow.status);
+        if (taskRow.active_run_id !== null || tStatus === 'in_progress' || tStatus === 'done') {
+          throw new HttpError(
+            409,
+            'COMPENSATE_TASK_ALREADY_ACTIVE',
+            `Task "${taskKey}" is in status "${tStatus}" (active_run_id=${String(taskRow.active_run_id)}) and cannot be canceled via submission compensation`,
+            { task_key: taskKey, status: tStatus },
+          );
+        }
+        targetTaskRows.push(taskRow);
+      }
+
+      const cancelReason = data.channel_error
+        ? `Compensated (${data.reason}; channel_error=${data.channel_error})`
+        : `Compensated (${data.reason})`;
+
+      canceledTaskKeys = [];
+      for (const taskRow of targetTaskRows) {
+        const tKey = String(taskRow.key);
+        const tId = String(taskRow.id);
+        this.db
+          .prepare(
+            `UPDATE tasks
+             SET status = 'canceled', auto_dispatch = 0, source_submission_id = NULL,
+                 blocked_reason = ?, updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(cancelReason, now, tId);
+
+        canceledTaskKeys.push(tKey);
+
+        recordEvent(this.db, {
+          project_id: projectId,
+          task_id: tId,
+          task_key: tKey,
+          actor_role: actor.role,
+          actor_name: actorName,
+          actor_user_id: actor.user_id,
+          event_type: 'task_canceled_by_compensation',
+          payload: {
+            submission_id: submissionId,
+            reason: data.reason,
+            channel_error: data.channel_error ?? null,
+          },
+          created_at: now,
+        });
+      }
+
+      const canceledSet = new Set(canceledTaskKeys.map((k) => k.toUpperCase()));
+      const remainingLinkedKeys = (
+        snapshot ? snapshot.previous_linked_task_keys : existingLinked
+      ).filter((k) => !canceledSet.has(k.toUpperCase()));
+
+      restoredStatus =
+        data.rollback_status ??
+        (snapshot &&
+        (snapshot.previous_status === 'pending_review' || snapshot.previous_status === 'in_review')
+          ? snapshot.previous_status
+          : 'pending_review');
+
+      const nextReviewNote = snapshot ? snapshot.previous_review_note : null;
+      const nextTriageCat = snapshot
+        ? snapshot.previous_triage_category
+        : subRow.triage_category === null || subRow.triage_category === undefined
+          ? null
+          : String(subRow.triage_category);
+      const nextTriageReceiptTag = snapshot ? snapshot.previous_triage_receipt_tag : null;
+      const nextDupTaskKey = snapshot ? snapshot.previous_duplicate_of_task_key : null;
+      const nextDupSubId = snapshot ? snapshot.previous_duplicate_of_submission_id : null;
+
+      const history = parseJson<CompensationRecordDTO[]>(subRow.compensation_history_json, []);
+      const compRecord: CompensationRecordDTO = {
+        compensated_at: now,
+        compensated_by: actorName,
+        reason: data.reason,
+        channel_error: data.channel_error ?? null,
+        canceled_task_keys: canceledTaskKeys,
+        from_status: fromStatus,
+        to_status: restoredStatus,
+      };
+      const nextHistory = [...history, compRecord];
+
+      // Note: source_coordinates_json & source_permalink are deliberately untouched (immutable)
+      this.db
+        .prepare(
+          `UPDATE submissions SET
+            status = ?,
+            linked_task_keys_json = ?,
+            review_note = ?,
+            triage_category = ?,
+            triage_receipt_tag = ?,
+            duplicate_of_task_key = ?,
+            duplicate_of_submission_id = ?,
+            reviewed_at = CASE WHEN ? = 'pending_review' THEN NULL ELSE reviewed_at END,
+            reviewed_by_role = CASE WHEN ? = 'pending_review' THEN NULL ELSE reviewed_by_role END,
+            reviewed_by_name = CASE WHEN ? = 'pending_review' THEN NULL ELSE reviewed_by_name END,
+            reviewed_by_user_id = CASE WHEN ? = 'pending_review' THEN NULL ELSE reviewed_by_user_id END,
+            last_triage_snapshot_json = NULL,
+            compensation_history_json = ?,
+            updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          restoredStatus,
+          JSON.stringify(remainingLinkedKeys),
+          nextReviewNote,
+          nextTriageCat,
+          nextTriageReceiptTag,
+          nextDupTaskKey,
+          nextDupSubId,
+          restoredStatus,
+          restoredStatus,
+          restoredStatus,
+          restoredStatus,
+          JSON.stringify(nextHistory),
+          now,
+          submissionId,
+        );
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        actor_role: actor.role,
+        actor_name: actorName,
+        actor_user_id: actor.user_id,
+        event_type: 'submission_compensated',
+        payload: {
+          submission_id: submissionId,
+          from_status: fromStatus,
+          to_status: restoredStatus,
+          canceled_task_keys: canceledTaskKeys,
+          reason: data.reason,
+          channel_error: data.channel_error ?? null,
+        },
+        created_at: now,
+      });
+    });
+
+    const submission = this.hydrateSubmissions([this.requireSubmissionRow(submissionId)])[0];
+    return {
+      compensated: true,
+      submission_id: submissionId,
+      canceled_task_keys: canceledTaskKeys,
+      restored_status: restoredStatus,
+      reason: data.reason,
+      channel_error: data.channel_error ?? null,
+      compensated_at: now,
+      submission,
+    };
   }
 
   saveSubmissionAttachment(

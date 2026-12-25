@@ -617,6 +617,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.post('/api/projects/:id/submissions', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     const created = service.createSubmission(requireParam(c, 'id'), body, c.get('actor'));
+    if (created.idempotent_replayed) {
+      c.header('X-Idempotent-Replay', 'true');
+      return c.json(created, 200);
+    }
     return c.json(created, 201);
   });
 
@@ -635,6 +639,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       throw new HttpError(400, 'VALIDATION_ERROR', '"project_id" is required');
     }
     const created = service.createSubmission(projectId, body, c.get('actor'));
+    if (created.idempotent_replayed) {
+      c.header('X-Idempotent-Replay', 'true');
+      return c.json(created, 200);
+    }
     return c.json(created, 201);
   });
 
@@ -654,6 +662,33 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.post('/api/submissions/:id/review', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(service.reviewSubmission(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/dedupe-check', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(service.dedupeCheckSubmission(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/repro-attempts', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      service.recordSubmissionReproAttempt(requireParam(c, 'id'), body, c.get('actor')),
+      201,
+    );
+  });
+
+  app.post('/api/submissions/:id/repro-gate', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.updateSubmissionReproGate(requireParam(c, 'id'), body, c.get('actor')));
+  });
+
+  app.post('/api/submissions/:id/compensate', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(service.compensateSubmission(requireParam(c, 'id'), body, c.get('actor')));
   });
 
   app.post('/api/submissions/:id/attachments', requireAuth, async (c) => {

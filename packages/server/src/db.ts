@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   source_test_case_key TEXT,
   reporter_user_id TEXT,
   reporter_name TEXT,
+  recurrence_count INTEGER NOT NULL DEFAULT 1,
+  source_links_json TEXT NOT NULL DEFAULT '[]',
+  duplicate_submission_ids_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   completed_at TEXT,
@@ -117,6 +120,27 @@ CREATE TABLE IF NOT EXISTS submissions (
   linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
   duplicate_of_task_key TEXT,
   duplicate_of_submission_id TEXT,
+  source_coordinates_json TEXT,
+  source_permalink TEXT,
+  triage_category TEXT,
+  triage_receipt_tag TEXT,
+  error_signature TEXT,
+  module_area TEXT,
+  trigger_path TEXT,
+  symptom_keywords_json TEXT NOT NULL DEFAULT '[]',
+  dedupe_classification TEXT,
+  dedupe_result_json TEXT,
+  recurrence_count INTEGER NOT NULL DEFAULT 1,
+  source_links_json TEXT NOT NULL DEFAULT '[]',
+  duplicate_submission_ids_json TEXT NOT NULL DEFAULT '[]',
+  require_repro_gate INTEGER NOT NULL DEFAULT 0,
+  repro_gate TEXT NOT NULL DEFAULT 'pending',
+  repro_attempts_json TEXT NOT NULL DEFAULT '[]',
+  candidate_fix_ref TEXT,
+  external_owner TEXT,
+  verify_fix_result_json TEXT,
+  last_triage_snapshot_json TEXT,
+  compensation_history_json TEXT NOT NULL DEFAULT '[]',
   redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -662,10 +686,81 @@ function runAdditiveMigrations(db: Db): void {
     'redaction_reasons_json',
     "redaction_reasons_json TEXT NOT NULL DEFAULT '[]'",
   );
+  // APM-21: Benny triage, immutable source_coordinates, multi-dim dedupe, repro gate & compensation (strictly additive)
+  ensureColumn(db, 'tasks', 'recurrence_count', 'recurrence_count INTEGER NOT NULL DEFAULT 1');
+  ensureColumn(db, 'tasks', 'source_links_json', "source_links_json TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(
+    db,
+    'tasks',
+    'duplicate_submission_ids_json',
+    "duplicate_submission_ids_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'submissions', 'source_coordinates_json', 'source_coordinates_json TEXT');
+  ensureColumn(db, 'submissions', 'source_permalink', 'source_permalink TEXT');
+  ensureColumn(db, 'submissions', 'triage_category', 'triage_category TEXT');
+  ensureColumn(db, 'submissions', 'triage_receipt_tag', 'triage_receipt_tag TEXT');
+  ensureColumn(db, 'submissions', 'error_signature', 'error_signature TEXT');
+  ensureColumn(db, 'submissions', 'module_area', 'module_area TEXT');
+  ensureColumn(db, 'submissions', 'trigger_path', 'trigger_path TEXT');
+  ensureColumn(
+    db,
+    'submissions',
+    'symptom_keywords_json',
+    "symptom_keywords_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'submissions', 'dedupe_classification', 'dedupe_classification TEXT');
+  ensureColumn(db, 'submissions', 'dedupe_result_json', 'dedupe_result_json TEXT');
+  ensureColumn(
+    db,
+    'submissions',
+    'recurrence_count',
+    'recurrence_count INTEGER NOT NULL DEFAULT 1',
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'source_links_json',
+    "source_links_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'duplicate_submission_ids_json',
+    "duplicate_submission_ids_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'require_repro_gate',
+    'require_repro_gate INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'repro_gate',
+    "repro_gate TEXT NOT NULL DEFAULT 'pending'",
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'repro_attempts_json',
+    "repro_attempts_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'submissions', 'candidate_fix_ref', 'candidate_fix_ref TEXT');
+  ensureColumn(db, 'submissions', 'external_owner', 'external_owner TEXT');
+  ensureColumn(db, 'submissions', 'verify_fix_result_json', 'verify_fix_result_json TEXT');
+  ensureColumn(db, 'submissions', 'last_triage_snapshot_json', 'last_triage_snapshot_json TEXT');
+  ensureColumn(
+    db,
+    'submissions',
+    'compensation_history_json',
+    "compensation_history_json TEXT NOT NULL DEFAULT '[]'",
+  );
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_run ON tasks(source_test_run_id);
     CREATE INDEX IF NOT EXISTS idx_test_runs_root ON test_runs(project_id, root_run_id, round);
+    CREATE INDEX IF NOT EXISTS idx_submissions_project_permalink ON submissions(project_id, source_permalink);
   `);
   backfillLegacyTestRuns(db);
 }

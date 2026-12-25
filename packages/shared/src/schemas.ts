@@ -13,6 +13,22 @@ import {
   type VerificationGateResult,
   type VerificationTier,
 } from './verification.js';
+import {
+  DedupeClassificationSchema,
+  ReproAttemptInputSchema,
+  ReproGateStateSchema,
+  SourceCoordinatesSchema,
+  TriageCategorySchema,
+  VerifyExistingFixResultSchema,
+  type CompensationRecordDTO,
+  type DedupeCheckResultDTO,
+  type DedupeClassification,
+  type ReproAttemptDTO,
+  type ReproGateState,
+  type SourceCoordinates,
+  type TriageCategory,
+  type VerifyExistingFixResult,
+} from './submission-triage.js';
 import type {
   ActiveTestRunSnapshotDTO,
   BlockedTestRunSnapshotDTO,
@@ -535,6 +551,15 @@ export const CreateSubmissionSchema = z.object({
   title: z.string().trim().min(1).max(200),
   category: SubmissionCategorySchema.default('bug'),
   description: z.string().max(50000).default(''),
+  source_coordinates: SourceCoordinatesSchema.optional(),
+  triage_category: TriageCategorySchema.optional(),
+  error_signature: z.string().trim().max(500).optional(),
+  module_area: z.string().trim().max(200).optional(),
+  trigger_path: z.string().trim().max(500).optional(),
+  symptom_keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+  require_repro_gate: z.boolean().optional(),
+  candidate_fix_ref: z.string().trim().min(1).max(500).optional(),
+  external_owner: z.string().trim().min(1).max(200).optional(),
 });
 export type CreateSubmissionInput = z.infer<typeof CreateSubmissionSchema>;
 
@@ -542,6 +567,12 @@ export const UpdateSubmissionSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   category: SubmissionCategorySchema.optional(),
   description: z.string().max(50000).optional(),
+  triage_category: TriageCategorySchema.nullable().optional(),
+  error_signature: z.string().trim().max(500).nullable().optional(),
+  module_area: z.string().trim().max(200).nullable().optional(),
+  trigger_path: z.string().trim().max(500).nullable().optional(),
+  symptom_keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+  require_repro_gate: z.boolean().optional(),
 });
 export type UpdateSubmissionInput = z.infer<typeof UpdateSubmissionSchema>;
 
@@ -553,6 +584,19 @@ export const ReviewSubmissionSchema = z
     duplicate_of_task_key: z.string().trim().min(1).max(40).nullable().optional(),
     duplicate_of_submission_id: z.string().trim().min(1).max(80).nullable().optional(),
     reviewer_name: z.string().trim().min(1).max(120).optional(),
+    triage_category: TriageCategorySchema.nullable().optional(),
+    triage_receipt_tag: z.string().trim().max(240).nullable().optional(),
+    dedupe_classification: DedupeClassificationSchema.nullable().optional(),
+    error_signature: z.string().trim().max(500).nullable().optional(),
+    module_area: z.string().trim().max(200).nullable().optional(),
+    trigger_path: z.string().trim().max(500).nullable().optional(),
+    symptom_keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+    require_repro_gate: z.boolean().optional(),
+    repro_gate: ReproGateStateSchema.optional(),
+    candidate_fix_ref: z.string().trim().min(1).max(500).nullable().optional(),
+    external_owner: z.string().trim().min(1).max(200).nullable().optional(),
+    verify_fix_result: VerifyExistingFixResultSchema.nullable().optional(),
+    repro_attempt: ReproAttemptInputSchema.optional(),
   })
   .superRefine((data, ctx) => {
     if (
@@ -634,6 +678,8 @@ export interface TaskDTO {
   reporter_user_id: string | null;
   reporter_name: string | null;
   reporter_deleted: boolean;
+  recurrence_count: number;
+  source_links: string[];
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -671,6 +717,25 @@ export interface SubmissionDTO {
   linked_task_keys: string[];
   duplicate_of_task_key: string | null;
   duplicate_of_submission_id: string | null;
+  source_coordinates: SourceCoordinates | null;
+  triage_category: TriageCategory | null;
+  triage_receipt_tag: string | null;
+  error_signature: string | null;
+  module_area: string | null;
+  trigger_path: string | null;
+  symptom_keywords: string[];
+  dedupe_classification: DedupeClassification | null;
+  dedupe_result: DedupeCheckResultDTO | null;
+  recurrence_count: number;
+  source_links: string[];
+  require_repro_gate: boolean;
+  repro_gate: ReproGateState;
+  repro_attempts: ReproAttemptDTO[];
+  candidate_fix_ref: string | null;
+  external_owner: string | null;
+  verify_fix_result: VerifyExistingFixResult | null;
+  compensation_history: CompensationRecordDTO[];
+  idempotent_replayed?: boolean;
   attachments: SubmissionAttachmentDTO[];
   redaction_reasons?: RedactionReason[];
   created_at: string;

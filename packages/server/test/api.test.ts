@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 41 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools)
+    // tools/list -> verify all 46 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1110,8 +1110,11 @@ describe('agent-pm server API & MCP', () => {
       'claim_next_test_case',
       'claim_task',
       'clear_andon',
+      'compensate_submission',
+      'create_submission',
       'create_task',
       'create_test_run',
+      'dedupe_check_submission',
       'delete_test_suite',
       'export_test_suites',
       'get_andon_status',
@@ -1135,6 +1138,7 @@ describe('agent-pm server API & MCP', () => {
       'preview_derived_suite',
       'raise_andon',
       'record_measurement_checks',
+      'record_submission_repro_attempt',
       'recover_stale_run',
       'recover_stale_test_execution',
       'report_test_result',
@@ -1143,6 +1147,7 @@ describe('agent-pm server API & MCP', () => {
       'review_submission',
       'submit_audit_verdict',
       'submit_run_report',
+      'update_submission_repro_gate',
       'update_task',
       'upload_run_artifact',
       'upload_test_artifact',

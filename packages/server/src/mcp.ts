@@ -7,7 +7,10 @@ import {
   ArtifactKindSchema,
   BuildResultSchema,
   ClaimTaskSchema,
+  CompensateSubmissionSchema,
   ContextCategorySchema,
+  DedupeCheckInputSchema,
+  DedupeClassificationSchema,
   HeartbeatRunSchema,
   ImplementationDiffSchema,
   MeasurementCheckSchema,
@@ -15,14 +18,21 @@ import {
   MeasurementSpecSchema,
   RecoverStaleRunSchema,
   RepoDiffSummarySchema,
+  ReproAttemptInputSchema,
+  ReproGateStateSchema,
   RequirementMatrixItemSchema,
   ReviewableSubmissionStatusSchema,
   SnapshotDetailLevelSchema,
+  SourceCoordinatesSchema,
+  SubmissionCategorySchema,
   TaskStatusSchema,
   TaskTypeSchema,
   TestResultSchema,
+  TriageCategorySchema,
+  UpdateReproGateSchema,
   UpsertContextBlockSchema,
   VerificationTierSchema,
+  VerifyExistingFixResultSchema,
   ClaimTestCaseSchema,
   CreateTestRunSchema,
   HeartbeatTestExecutionSchema,
@@ -481,7 +491,7 @@ export function createMcpServer(
     'review_submission',
     {
       description:
-        'Write back AI/admin review status and conclusions for a submission (in_review, approved, rejected, already_resolved, duplicate, pending_review). Admin/orchestrator only; enforces project_ids scope and secret scanning.',
+        'Write back AI/admin review status, triage category, receipt tag, dedupe classification, and repro gate conclusions for a submission. Admin/orchestrator only; enforces immutable source_coordinates, confident_duplicate block, double-repro gate, project_ids scope, and secret scanning.',
       inputSchema: {
         submission_id: z.string().min(1),
         status: ReviewableSubmissionStatusSchema,
@@ -490,10 +500,109 @@ export function createMcpServer(
         duplicate_of_task_key: z.string().trim().min(1).max(40).nullable().optional(),
         duplicate_of_submission_id: z.string().trim().min(1).max(80).nullable().optional(),
         reviewer_name: z.string().trim().min(1).max(120).optional(),
+        triage_category: TriageCategorySchema.nullable().optional(),
+        triage_receipt_tag: z.string().trim().max(240).nullable().optional(),
+        dedupe_classification: DedupeClassificationSchema.nullable().optional(),
+        error_signature: z.string().trim().max(500).nullable().optional(),
+        module_area: z.string().trim().max(200).nullable().optional(),
+        trigger_path: z.string().trim().max(500).nullable().optional(),
+        symptom_keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+        require_repro_gate: z.boolean().optional(),
+        repro_gate: ReproGateStateSchema.optional(),
+        candidate_fix_ref: z.string().trim().min(1).max(500).nullable().optional(),
+        external_owner: z.string().trim().min(1).max(200).nullable().optional(),
+        verify_fix_result: VerifyExistingFixResultSchema.nullable().optional(),
+        repro_attempt: ReproAttemptInputSchema.optional(),
       },
     },
     async ({ submission_id, ...reviewInput }) =>
       runTool(() => service.reviewSubmission(submission_id, reviewInput, actor)),
+  );
+
+  // 15b. create_submission (APM-21)
+  server.registerTool(
+    'create_submission',
+    {
+      description:
+        'Create a problem inbox submission with optional immutable source_coordinates (permalink idempotency), triage signals, and repro_gate settings. Admin/orchestrator/member only (workers 403).',
+      inputSchema: {
+        project_id: z.string().min(1),
+        title: z.string().trim().min(1).max(200),
+        category: SubmissionCategorySchema.optional(),
+        description: z.string().max(50000).optional(),
+        source_coordinates: SourceCoordinatesSchema.optional(),
+        triage_category: TriageCategorySchema.optional(),
+        error_signature: z.string().trim().max(500).optional(),
+        module_area: z.string().trim().max(200).optional(),
+        trigger_path: z.string().trim().max(500).optional(),
+        symptom_keywords: z.array(z.string().trim().min(1).max(80)).max(30).optional(),
+        require_repro_gate: z.boolean().optional(),
+        candidate_fix_ref: z.string().trim().min(1).max(500).optional(),
+        external_owner: z.string().trim().min(1).max(200).optional(),
+      },
+    },
+    async ({ project_id, ...submissionInput }) =>
+      runTool(() => service.createSubmission(project_id, submissionInput, actor)),
+  );
+
+  // 15c. dedupe_check_submission (APM-21 AC-2)
+  server.registerTool(
+    'dedupe_check_submission',
+    {
+      description:
+        'Run multi-dimensional duplicate check on a submission (error_signature, module_area, trigger_path, symptom_keywords, time_window_hours) returning confident_duplicate | possibly_related | weak_resemblance | no_match. On confident_duplicate, automatically appends source link & increments recurrence_count++ on the existing record and blocks duplicate ticket creation. Admin/orchestrator only (workers 403).',
+      inputSchema: {
+        submission_id: z.string().min(1),
+        ...DedupeCheckInputSchema.shape,
+      },
+    },
+    async ({ submission_id, ...dedupeInput }) =>
+      runTool(() => service.dedupeCheckSubmission(submission_id, dedupeInput, actor)),
+  );
+
+  // 15d. record_submission_repro_attempt (APM-21 AC-3)
+  server.registerTool(
+    'record_submission_repro_attempt',
+    {
+      description:
+        'Record an independent reproduction attempt on a submission (steps, expected vs observed divergence_point, state_cross_check, evidence_refs). Upgrades repro_gate to repro_confirmed once >= 2 independent confirmed reproductions exist. Admin/orchestrator only (workers 403).',
+      inputSchema: {
+        submission_id: z.string().min(1),
+        ...ReproAttemptInputSchema.shape,
+      },
+    },
+    async ({ submission_id, ...attemptInput }) =>
+      runTool(() => service.recordSubmissionReproAttempt(submission_id, attemptInput, actor)),
+  );
+
+  // 15e. update_submission_repro_gate (APM-21 AC-3)
+  server.registerTool(
+    'update_submission_repro_gate',
+    {
+      description:
+        'Update a submission repro_gate state (pending | reproducing | repro_confirmed | could_not_reproduce | blocked | verify_existing_fix | owned_externally), candidate_fix_ref, external_owner, or require_repro_gate. Enforces >= 2 independent repros for repro_confirmed. Admin/orchestrator only (workers 403).',
+      inputSchema: {
+        submission_id: z.string().min(1),
+        ...UpdateReproGateSchema.shape,
+      },
+    },
+    async ({ submission_id, ...gateInput }) =>
+      runTool(() => service.updateSubmissionReproGate(submission_id, gateInput, actor)),
+  );
+
+  // 15f. compensate_submission (APM-21 AC-4)
+  server.registerTool(
+    'compensate_submission',
+    {
+      description:
+        'Atomically cancel newly created linked fix ticket(s), clear linkage, and roll back submission status when downstream channel receipt posting fails. Admin/orchestrator only (workers 403).',
+      inputSchema: {
+        submission_id: z.string().min(1),
+        ...CompensateSubmissionSchema.shape,
+      },
+    },
+    async ({ submission_id, ...compInput }) =>
+      runTool(() => service.compensateSubmission(submission_id, compInput, actor)),
   );
 
   if (testHub) {
