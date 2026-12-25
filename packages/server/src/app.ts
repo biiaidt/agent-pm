@@ -596,6 +596,15 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     };
   };
 
+  app.get('/api/projects/:id/submissions/export', requireAuth, (c) => {
+    return c.json(
+      service.exportSubmissions(
+        parseSubmissionListFilters(c, requireParam(c, 'id')),
+        c.get('actor'),
+      ),
+    );
+  });
+
   app.get('/api/projects/:id/submissions', requireAuth, (c) => {
     return c.json(
       service.listSubmissions(
@@ -609,6 +618,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     const body = await readJsonBody(c);
     const created = service.createSubmission(requireParam(c, 'id'), body, c.get('actor'));
     return c.json(created, 201);
+  });
+
+  app.get('/api/submissions/export', requireAuth, (c) => {
+    return c.json(service.exportSubmissions(parseSubmissionListFilters(c), c.get('actor')));
   });
 
   app.get('/api/submissions', requireAuth, (c) => {
@@ -769,6 +782,25 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.post('/api/runs/:runId/report', requireAuth, async (c) => {
     const body = await readJsonBody(c);
     return c.json(service.submitRunReport(requireParam(c, 'runId'), body, c.get('actor')));
+  });
+
+  app.post('/api/runs/:runId/measurement-checks', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      await service.recordMeasurementChecks(requireParam(c, 'runId'), body, c.get('actor')),
+    );
+  });
+
+  app.get('/api/runs/:runId/measurement-checks', requireAuth, (c) => {
+    return c.json(service.getMeasurementChecks(requireParam(c, 'runId'), c.get('actor')));
+  });
+
+  app.get('/api/runs/:runId/audit-gate', requireAuth, (c) => {
+    return c.json(service.getRunAuditGate(requireParam(c, 'runId'), c.get('actor')));
+  });
+
+  app.get('/api/runs/:runId/export', requireAuth, (c) => {
+    return c.json(service.exportRunReport(requireParam(c, 'runId'), c.get('actor')));
   });
 
   app.post('/api/runs/:runId/audit', requireAuth, async (c) => {

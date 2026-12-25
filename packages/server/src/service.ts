@@ -14,6 +14,7 @@ import {
   CreateUserSchema,
   HeartbeatRunSchema,
   RaiseAndonSchema,
+  RecordMeasurementChecksSchema,
   RecoverStaleRunSchema,
   ResetUserPasswordSchema,
   ReviewSubmissionSchema,
@@ -32,11 +33,14 @@ import {
   canTransitionSubmission,
   canTransitionTask,
   classifyFailureMode,
+  evaluateVerificationGate,
   isActiveRunStatus,
   isSafeInlineImageArtifact,
   isTextArtifact,
   looksLikeBinaryBytes,
   looksLikeSvgBytes,
+  mergeRedactionReasons,
+  redactBody,
   resolveArtifactMimeType,
   resolveRunEvidenceRefs,
   scanForSecrets,
@@ -62,8 +66,11 @@ import {
   type FailureMode,
   type HumanVerification,
   type LinkedTestExecutionSummaryDTO,
+  type MeasurementCheckDTO,
+  type MeasurementSpec,
   type ProjectDTO,
   type ProjectSnapshot,
+  type RedactionReason,
   type Role,
   type RunDetailBundle,
   type RunReportDTO,
@@ -87,6 +94,8 @@ import {
   type TestExecutionStatus,
   type UserDTO,
   type UserRole,
+  type VerificationGateResult,
+  type VerificationTier,
 } from '@agent-pm/shared';
 import type { z } from 'zod';
 import {
@@ -117,6 +126,7 @@ import {
   type Db,
 } from './db.js';
 import { HttpError } from './errors.js';
+import { recheckMeasurements } from './measurements.js';
 import { buildTestHubProjectSnapshot } from './test-hub.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
@@ -275,6 +285,7 @@ function toTaskDTO(row: Row, deletedUserIds?: Set<string>): TaskDTO {
     human_verification: String(row.human_verification) as HumanVerification,
     human_feedback_note: row.human_feedback_note === null ? null : String(row.human_feedback_note),
     acceptance_criteria: parseJson(row.acceptance_criteria_json, []),
+    measurements_spec: parseJson<MeasurementSpec[]>(row.measurements_spec_json, []),
     required_capabilities: parseJson<string[]>(row.required_capabilities_json, []),
     target_repos: parseJson<string[]>(row.target_repos_json, []),
     blocked_by: parseJson<string[]>(row.blocked_by_json, []),
@@ -376,12 +387,28 @@ function toSubmissionDTO(
       ? null
       : String(row.reviewed_by_user_id);
 
+  const rawTitle = String(row.title);
+  const rawDescription = String(row.description ?? '');
+  const rawReviewNote =
+    row.review_note === null || row.review_note === undefined ? null : String(row.review_note);
+
+  const titleRes = redactBody(rawTitle, { truncate: false });
+  const descRes = redactBody(rawDescription);
+  const noteRes = rawReviewNote !== null ? redactBody(rawReviewNote) : null;
+  const storedReasons = parseJson<string[]>(row.redaction_reasons_json, []);
+  const redactionReasons = mergeRedactionReasons(
+    storedReasons,
+    titleRes.redaction_reasons,
+    descRes.redaction_reasons,
+    noteRes?.redaction_reasons,
+  );
+
   return {
     id: String(row.id),
     project_id: String(row.project_id),
-    title: String(row.title),
+    title: titleRes.text,
     category: String(row.category) as SubmissionCategory,
-    description: String(row.description ?? ''),
+    description: descRes.text,
     status: String(row.status) as SubmissionStatus,
     submitted_by_user_id: submittedByUserId,
     submitted_by_name: String(row.submitted_by_name),
@@ -398,8 +425,7 @@ function toSubmissionDTO(
     reviewed_by_deleted: Boolean(reviewedByUserId && deletedUserIds?.has(reviewedByUserId)),
     reviewed_at:
       row.reviewed_at === null || row.reviewed_at === undefined ? null : String(row.reviewed_at),
-    review_note:
-      row.review_note === null || row.review_note === undefined ? null : String(row.review_note),
+    review_note: noteRes !== null ? noteRes.text : null,
     linked_task_keys: parseJson<string[]>(row.linked_task_keys_json, []),
     duplicate_of_task_key:
       row.duplicate_of_task_key === null || row.duplicate_of_task_key === undefined
@@ -410,6 +436,7 @@ function toSubmissionDTO(
         ? null
         : String(row.duplicate_of_submission_id),
     attachments,
+    redaction_reasons: redactionReasons,
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
@@ -444,6 +471,10 @@ function toRunDTO(
     model: row.model === null ? null : String(row.model),
     status,
     phase_note: row.phase_note === null ? null : String(row.phase_note),
+    verification_tier:
+      row.verification_tier === null || row.verification_tier === undefined
+        ? null
+        : (String(row.verification_tier) as VerificationTier),
     lease_expires_at: leaseIso,
     last_heartbeat_at: String(row.last_heartbeat_at),
     started_at: String(row.started_at),
@@ -465,16 +496,52 @@ function toRunDTO(
 }
 
 function toReportDTO(row: Row): RunReportDTO {
+  const parsedReport = parseJson<SubmitRunReportInput>(
+    row.report_json,
+    {} as SubmitRunReportInput,
+  );
+  const summaryRes =
+    typeof parsedReport.summary === 'string'
+      ? redactBody(parsedReport.summary)
+      : { text: '', redacted: false, redaction_reasons: [] as RedactionReason[] };
+  const sanitizedReport: SubmitRunReportInput = {
+    ...parsedReport,
+    summary: summaryRes.text,
+  };
+  const storedReasons = parseJson<string[]>(row.redaction_reasons_json, []);
+  const redactionReasons = mergeRedactionReasons(storedReasons, summaryRes.redaction_reasons);
+  const verificationTier: VerificationTier | null =
+    row.verification_tier !== null && row.verification_tier !== undefined
+      ? (String(row.verification_tier) as VerificationTier)
+      : (parsedReport.verification_tier ?? null);
+
   return {
     id: String(row.id),
     run_id: String(row.run_id),
     task_id: String(row.task_id),
-    report: parseJson<SubmitRunReportInput>(row.report_json, {} as SubmitRunReportInput),
+    report: sanitizedReport,
+    verification_tier: verificationTier,
+    redaction_reasons: redactionReasons,
+    measurement_checks: parseJson<MeasurementCheckDTO[]>(row.measurement_checks_json, []),
     created_at: String(row.created_at),
   };
 }
 
 function toFailureHandoffDTO(row: Row): FailureHandoffDTO {
+  const rawLastActivity = String(row.last_activity);
+  const rawTruncatedError =
+    row.truncated_error === null || row.truncated_error === undefined
+      ? null
+      : String(row.truncated_error);
+  const lastActivityRes = redactBody(rawLastActivity);
+  const errorRes = rawTruncatedError !== null ? redactBody(rawTruncatedError) : null;
+  const storedReasons = parseJson<string[]>(row.redaction_reasons_json, []);
+  const redactionReasons = mergeRedactionReasons(
+    storedReasons,
+    lastActivityRes.redaction_reasons,
+    errorRes?.redaction_reasons,
+  );
+
   return {
     id: String(row.id),
     run_id: String(row.run_id),
@@ -484,15 +551,13 @@ function toFailureHandoffDTO(row: Row): FailureHandoffDTO {
     trigger: String(row.trigger) as FailureHandoffTrigger,
     failure_mode: String(row.failure_mode) as FailureMode,
     duration_ms: Number(row.duration_ms),
-    last_activity: String(row.last_activity),
-    truncated_error:
-      row.truncated_error === null || row.truncated_error === undefined
-        ? null
-        : String(row.truncated_error),
+    last_activity: lastActivityRes.text,
+    truncated_error: errorRes !== null ? errorRes.text : null,
     suggested_next_steps: parseJson<string[]>(row.suggested_next_steps_json, []),
     missing_sections: parseJson<string[]>(row.missing_sections_json, []),
     retry_count: Number(row.retry_count ?? 0),
     max_retries: Number(row.max_retries ?? 2),
+    redaction_reasons: redactionReasons,
     created_at: String(row.created_at),
   };
 }
@@ -506,6 +571,7 @@ function toFailureHandoffSummaryDTO(dto: FailureHandoffDTO): FailureHandoffSumma
     last_activity: dto.last_activity,
     truncated_error: dto.truncated_error,
     suggested_next_steps: dto.suggested_next_steps,
+    redaction_reasons: dto.redaction_reasons ?? [],
     created_at: dto.created_at,
   };
 }
@@ -557,7 +623,7 @@ function upsertFailureHandoffInTx(
         ? Math.max(0, nowMs - startedMs)
         : 0;
 
-  const lastActivity = formatRunLastActivity(params.runRow);
+  const rawLastActivity = formatRunLastActivity(params.runRow);
   const fallbackNote =
     params.runRow.phase_note === null || params.runRow.phase_note === undefined
       ? null
@@ -570,7 +636,14 @@ function upsertFailureHandoffInTx(
     exitCode: params.exitCode,
     noHandoff: params.noHandoff,
   });
-  const truncatedError = truncateFailureError(rawError);
+  const redactedActivity = redactBody(rawLastActivity);
+  const redactedError = rawError ? redactBody(rawError, { truncate: false }) : null;
+  const lastActivity = redactedActivity.text;
+  const truncatedError = truncateFailureError(redactedError?.text ?? null);
+  const redactionReasons = mergeRedactionReasons(
+    redactedActivity.redaction_reasons,
+    redactedError?.redaction_reasons,
+  );
   const retryCount = Number(params.taskRow.retry_count ?? 0);
   const maxRetries =
     params.taskRow.max_retries === null || params.taskRow.max_retries === undefined
@@ -593,8 +666,8 @@ function upsertFailureHandoffInTx(
     `INSERT INTO run_failure_handoffs
       (id, run_id, task_id, task_key, project_id, trigger, failure_mode, duration_ms,
        last_activity, truncated_error, suggested_next_steps_json, missing_sections_json,
-       retry_count, max_retries, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       retry_count, max_retries, redaction_reasons_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(run_id) DO UPDATE SET
        trigger = excluded.trigger,
        failure_mode = excluded.failure_mode,
@@ -605,6 +678,7 @@ function upsertFailureHandoffInTx(
        missing_sections_json = excluded.missing_sections_json,
        retry_count = excluded.retry_count,
        max_retries = excluded.max_retries,
+       redaction_reasons_json = excluded.redaction_reasons_json,
        created_at = excluded.created_at`,
   ).run(
     handoffId,
@@ -621,6 +695,7 @@ function upsertFailureHandoffInTx(
     JSON.stringify(missingSections),
     retryCount,
     maxRetries,
+    JSON.stringify(redactionReasons),
     params.now,
   );
 
@@ -641,6 +716,7 @@ function upsertFailureHandoffInTx(
         duration_ms: durationMs,
         missing_sections: missingSections,
         suggested_next_steps_count: suggestedNextSteps.length,
+        ...(redactionReasons.length > 0 ? { redaction_reasons: redactionReasons } : {}),
       },
       created_at: params.now,
     });
@@ -653,11 +729,20 @@ function upsertFailureHandoffInTx(
 }
 
 function toAuditDTO(row: Row): AuditVerdictDTO {
+  const verdict = parseJson<SubmitAuditVerdictInput>(
+    row.verdict_json,
+    {} as SubmitAuditVerdictInput,
+  );
+  const verificationTier: VerificationTier | null =
+    row.verification_tier !== null && row.verification_tier !== undefined
+      ? (String(row.verification_tier) as VerificationTier)
+      : (verdict.verification_tier ?? null);
   return {
     id: String(row.id),
     run_id: String(row.run_id),
     task_id: String(row.task_id),
-    verdict: parseJson<SubmitAuditVerdictInput>(row.verdict_json, {} as SubmitAuditVerdictInput),
+    verdict,
+    verification_tier: verificationTier,
     resulting_task_status: String(row.resulting_task_status) as TaskStatus,
     created_by_role: String(row.created_by_role) as Role,
     created_at: String(row.created_at),
@@ -1674,13 +1759,26 @@ export class AgentPmService {
         .all(run.id) as Row[];
 
       const report = reportRow ? toReportDTO(reportRow) : null;
+      const audits = auditRows.map(toAuditDTO);
       const artifacts = artifactRows.map(toArtifactDTO);
+      const latestAudit = audits.length > 0 ? audits[audits.length - 1] : null;
+      const measurementChecks = report ? report.measurement_checks : [];
+      const verificationGate = report
+        ? evaluateVerificationGate({
+            task: baseTask,
+            report: report.report,
+            auditVerificationTier: latestAudit?.verification_tier ?? null,
+            measurementChecks,
+          })
+        : undefined;
 
       return {
         run,
         report,
+        measurement_checks: measurementChecks,
+        ...(verificationGate ? { verification_gate: verificationGate } : {}),
         failure_handoff: handoffByRunId.get(run.id) ?? null,
-        audits: auditRows.map(toAuditDTO),
+        audits,
         artifacts,
         resolved_evidence_refs: resolveRunEvidenceRefs(report?.report, artifacts),
       };
@@ -1950,11 +2048,11 @@ export class AgentPmService {
         .prepare(
           `INSERT INTO tasks
             (id, key, project_id, seq, title, description, type, priority, status, auto_dispatch,
-             human_verification, acceptance_criteria_json, required_capabilities_json, target_repos_json,
+             human_verification, acceptance_criteria_json, measurements_spec_json, required_capabilities_json, target_repos_json,
              blocked_by_json, related_to_json, max_retries, created_by_user_id, created_by_name,
              source_submission_id, source_test_run_id, source_test_execution_id, source_test_case_key,
              reporter_user_id, reporter_name, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           createdId,
@@ -1968,6 +2066,7 @@ export class AgentPmService {
           data.status,
           boolToInt(data.auto_dispatch),
           JSON.stringify(data.acceptance_criteria),
+          JSON.stringify(data.measurements_spec),
           JSON.stringify(data.required_capabilities),
           JSON.stringify(data.target_repos),
           JSON.stringify(data.blocked_by),
@@ -2097,6 +2196,7 @@ export class AgentPmService {
             status = ?,
             auto_dispatch = ?,
             acceptance_criteria_json = ?,
+            measurements_spec_json = ?,
             required_capabilities_json = ?,
             target_repos_json = ?,
             blocked_by_json = ?,
@@ -2118,6 +2218,9 @@ export class AgentPmService {
           data.acceptance_criteria !== undefined
             ? JSON.stringify(data.acceptance_criteria)
             : JSON.stringify(current.acceptance_criteria),
+          data.measurements_spec !== undefined
+            ? JSON.stringify(data.measurements_spec)
+            : JSON.stringify(current.measurements_spec),
           data.required_capabilities !== undefined
             ? JSON.stringify(data.required_capabilities)
             : JSON.stringify(current.required_capabilities),
@@ -2704,6 +2807,12 @@ export class AgentPmService {
     }
 
     const data = parsed.data;
+    const summaryRedacted = redactBody(data.summary);
+    const sanitizedData: SubmitRunReportInput = {
+      ...data,
+      summary: summaryRedacted.text,
+    };
+    const verificationTier: VerificationTier | null = data.verification_tier ?? null;
     const now = nowIso();
     let reportId = '';
     let taskId = '';
@@ -2733,10 +2842,19 @@ export class AgentPmService {
       reportId = crypto.randomUUID();
       this.db
         .prepare(
-          `INSERT INTO run_reports (id, run_id, task_id, report_json, created_at)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO run_reports
+            (id, run_id, task_id, report_json, verification_tier, redaction_reasons_json, measurement_checks_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`,
         )
-        .run(reportId, runId, taskId, JSON.stringify(data), now);
+        .run(
+          reportId,
+          runId,
+          taskId,
+          JSON.stringify(sanitizedData),
+          verificationTier,
+          JSON.stringify(summaryRedacted.redaction_reasons),
+          now,
+        );
 
       // Clear any earlier incomplete_report fallback handoff now that a complete report succeeded.
       this.db
@@ -2746,10 +2864,10 @@ export class AgentPmService {
       this.db
         .prepare(
           `UPDATE agent_runs
-           SET status = 'submitted', submitted_at = ?, last_heartbeat_at = ?
+           SET status = 'submitted', verification_tier = ?, submitted_at = ?, last_heartbeat_at = ?
            WHERE id = ?`,
         )
-        .run(now, now, runId);
+        .run(verificationTier, now, now, runId);
 
       this.db
         .prepare(
@@ -2774,6 +2892,11 @@ export class AgentPmService {
           requirements_count: data.requirement_matrix.length,
           builds_count: data.build_results.length,
           tests_count: data.test_results.length,
+          measurements_claims_count: data.measurements_claims.length,
+          ...(verificationTier ? { verification_tier: verificationTier } : {}),
+          ...(summaryRedacted.redaction_reasons.length > 0
+            ? { redaction_reasons: summaryRedacted.redaction_reasons }
+            : {}),
         },
         created_at: now,
       });
@@ -2789,11 +2912,273 @@ export class AgentPmService {
     };
   }
 
+  async recordMeasurementChecks(
+    runId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): Promise<{
+    run_id: string;
+    task_key: string;
+    measurement_checks: MeasurementCheckDTO[];
+    summary: {
+      total: number;
+      matched: number;
+      failed: number;
+      outcomes: Record<string, number>;
+    };
+    verification_gate: VerificationGateResult;
+  }> {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can record or execute measurement checks',
+    );
+    const data = parseOrThrow(RecordMeasurementChecksSchema, input);
+    assertNoSecrets(data, 'measurement checks');
+
+    const runRow = this.requireRunRow(runId);
+    const projectId = String(runRow.project_id);
+    assertProjectAccess(actor, projectId);
+    const taskId = String(runRow.task_id);
+    const task = toTaskDTO(this.requireTaskRow(taskId));
+
+    const reportRow = this.db
+      .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    if (!reportRow) {
+      throw new HttpError(
+        409,
+        'REPORT_NOT_FOUND',
+        `Run ${runId} has no submitted report to attach measurement checks`,
+      );
+    }
+    const existingReport = toReportDTO(reportRow);
+
+    const now = nowIso();
+    let finalChecks: MeasurementCheckDTO[] = [];
+
+    if (data.execute) {
+      finalChecks = await recheckMeasurements(
+        task.measurements_spec,
+        existingReport.report.measurements_claims ?? [],
+        { cwd: data.cwd },
+      );
+    }
+
+    if (data.checks && data.checks.length > 0) {
+      const normalizedManual: MeasurementCheckDTO[] = data.checks.map((c) => ({
+        ...c,
+        detail: c.detail ? redactBody(c.detail, { maxLength: 2000 }).text : c.detail,
+        checked_at: c.checked_at ?? now,
+      }));
+      if (finalChecks.length === 0) {
+        finalChecks = normalizedManual;
+      } else {
+        const byName = new Map(finalChecks.map((c) => [c.name, c]));
+        for (const c of normalizedManual) {
+          byName.set(c.name, c);
+        }
+        finalChecks = Array.from(byName.values());
+      }
+    }
+
+    withImmediateTransaction(this.db, () => {
+      this.db
+        .prepare('UPDATE run_reports SET measurement_checks_json = ? WHERE run_id = ?')
+        .run(JSON.stringify(finalChecks), runId);
+
+      recordEvent(this.db, {
+        project_id: projectId,
+        task_id: taskId,
+        task_key: task.key,
+        run_id: runId,
+        actor_role: actor.role,
+        actor_name: actor.name,
+        actor_user_id: actor.user_id,
+        event_type: 'measurement_checks_recorded',
+        payload: {
+          executed: Boolean(data.execute),
+          total: finalChecks.length,
+          outcomes: finalChecks.map((c) => ({
+            name: c.name,
+            outcome: c.outcome,
+            drift_fraction: c.drift_fraction ?? null,
+          })),
+        },
+        created_at: now,
+      });
+    });
+
+    const outcomes: Record<string, number> = {};
+    let matched = 0;
+    for (const c of finalChecks) {
+      outcomes[c.outcome] = (outcomes[c.outcome] ?? 0) + 1;
+      if (c.outcome === 'match') matched += 1;
+    }
+
+    const verificationGate = evaluateVerificationGate({
+      task,
+      report: existingReport.report,
+      measurementChecks: finalChecks,
+    });
+
+    return {
+      run_id: runId,
+      task_key: task.key,
+      measurement_checks: finalChecks,
+      summary: {
+        total: finalChecks.length,
+        matched,
+        failed: finalChecks.length - matched,
+        outcomes,
+      },
+      verification_gate: verificationGate,
+    };
+  }
+
+  getMeasurementChecks(
+    runId: string,
+    actor: AuthActor,
+  ): {
+    run_id: string;
+    task_key: string;
+    measurements_spec: MeasurementSpec[];
+    measurements_claims: SubmitRunReportInput['measurements_claims'];
+    measurement_checks: MeasurementCheckDTO[];
+    verification_gate: VerificationGateResult;
+  } {
+    const runRow = this.requireRunRow(runId);
+    assertProjectAccess(actor, String(runRow.project_id));
+    const task = toTaskDTO(this.requireTaskRow(String(runRow.task_id)));
+    const reportRow = this.db
+      .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    const report = reportRow ? toReportDTO(reportRow) : null;
+    const checks = report ? report.measurement_checks : [];
+    const gate = evaluateVerificationGate({
+      task,
+      report: report?.report ?? null,
+      measurementChecks: checks,
+    });
+    return {
+      run_id: runId,
+      task_key: task.key,
+      measurements_spec: task.measurements_spec,
+      measurements_claims: report?.report.measurements_claims ?? [],
+      measurement_checks: checks,
+      verification_gate: gate,
+    };
+  }
+
+  getRunAuditGate(
+    runId: string,
+    actor: AuthActor,
+  ): {
+    run_id: string;
+    task_key: string;
+    verification_gate: VerificationGateResult;
+  } {
+    const runRow = this.requireRunRow(runId);
+    assertProjectAccess(actor, String(runRow.project_id));
+    const task = toTaskDTO(this.requireTaskRow(String(runRow.task_id)));
+    const reportRow = this.db
+      .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    const report = reportRow ? toReportDTO(reportRow) : null;
+    const latestAuditRow = this.db
+      .prepare('SELECT * FROM audit_verdicts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(runId) as Row | undefined;
+    const latestAudit = latestAuditRow ? toAuditDTO(latestAuditRow) : null;
+    const gate = evaluateVerificationGate({
+      task,
+      report: report?.report ?? null,
+      auditVerificationTier: latestAudit?.verification_tier ?? null,
+      measurementChecks: report?.measurement_checks ?? [],
+    });
+    return {
+      run_id: runId,
+      task_key: task.key,
+      verification_gate: gate,
+    };
+  }
+
+  exportRunReport(
+    runId: string,
+    actor: AuthActor,
+  ): {
+    format: string;
+    exported_at: string;
+    task_key: string;
+    run: AgentRunDTO;
+    report: RunReportDTO | null;
+    failure_handoff: FailureHandoffDTO | null;
+    measurement_checks: MeasurementCheckDTO[];
+    audits: AuditVerdictDTO[];
+    verification_gate: VerificationGateResult;
+    redaction_reasons: RedactionReason[];
+  } {
+    const runRow = this.requireRunRow(runId);
+    assertProjectAccess(actor, String(runRow.project_id));
+    const task = toTaskDTO(this.requireTaskRow(String(runRow.task_id)));
+    const reportRow = this.db
+      .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    const handoffRow = this.db
+      .prepare('SELECT * FROM run_failure_handoffs WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    const auditRows = this.db
+      .prepare('SELECT * FROM audit_verdicts WHERE run_id = ? ORDER BY created_at ASC')
+      .all(runId) as Row[];
+
+    const run = toRunDTO(runRow, Date.now(), task.active_run_id === runId);
+    const report = reportRow ? toReportDTO(reportRow) : null;
+    const failureHandoff = handoffRow ? toFailureHandoffDTO(handoffRow) : null;
+    const audits = auditRows.map(toAuditDTO);
+    const measurementChecks = report ? report.measurement_checks : [];
+    const latestAudit = audits.length > 0 ? audits[audits.length - 1] : null;
+    const verificationGate = evaluateVerificationGate({
+      task,
+      report: report?.report ?? null,
+      auditVerificationTier: latestAudit?.verification_tier ?? null,
+      measurementChecks,
+    });
+
+    // Sanitize run.phase_note on export as well
+    const phaseNoteRes = run.phase_note ? redactBody(run.phase_note) : null;
+    const sanitizedRun: AgentRunDTO = phaseNoteRes
+      ? { ...run, phase_note: phaseNoteRes.text }
+      : run;
+
+    const redactionReasons = mergeRedactionReasons(
+      report?.redaction_reasons,
+      failureHandoff?.redaction_reasons,
+      phaseNoteRes?.redaction_reasons,
+    );
+
+    return {
+      format: 'agent-pm.run-export/v1',
+      exported_at: nowIso(),
+      task_key: task.key,
+      run: sanitizedRun,
+      report,
+      failure_handoff: failureHandoff,
+      measurement_checks: measurementChecks,
+      audits,
+      verification_gate: verificationGate,
+      redaction_reasons: redactionReasons,
+    };
+  }
+
   submitAuditVerdict(
     runId: string,
     input: unknown,
     actor: AuthActor,
-  ): { run: AgentRunDTO; task: TaskDTO; audit: AuditVerdictDTO } {
+  ): {
+    run: AgentRunDTO;
+    task: TaskDTO;
+    audit: AuditVerdictDTO;
+    verification_gate: VerificationGateResult;
+  } {
     assertRole(
       actor,
       ['admin', 'orchestrator'],
@@ -2805,6 +3190,7 @@ export class AgentPmService {
     const now = nowIso();
     let auditId = '';
     let taskId = '';
+    let gate!: VerificationGateResult;
 
     withImmediateTransaction(this.db, () => {
       const runRow = this.requireRunRow(runId);
@@ -2823,6 +3209,28 @@ export class AgentPmService {
 
       const project = toProjectDTO(this.requireProjectRow(projectId));
       const task = toTaskDTO(this.requireTaskRow(taskId));
+      const reportRow = this.db
+        .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+        .get(runId) as Row | undefined;
+      const report = reportRow ? toReportDTO(reportRow) : null;
+
+      gate = evaluateVerificationGate({
+        decision: verdict.decision,
+        task,
+        report: report?.report ?? null,
+        auditVerificationTier: verdict.verification_tier ?? null,
+        measurementChecks: report?.measurement_checks ?? [],
+      });
+
+      if (verdict.decision === 'pass' && !gate.allowed_to_pass) {
+        const errorCode =
+          gate.unmet_measurement_checks.length > 0
+            ? 'MEASUREMENT_GATE_FAILED'
+            : 'VERIFICATION_GATE_FAILED';
+        throw new HttpError(422, errorCode, gate.blocking_reasons.join(' | '), {
+          verification_gate: gate,
+        });
+      }
 
       let nextRunStatus: RunStatus;
       let nextTaskStatus: TaskStatus;
@@ -2860,9 +3268,14 @@ export class AgentPmService {
         nextBlockedReason = verdict.summary;
       }
 
+      const persistedVerificationTier: VerificationTier | null =
+        verdict.verification_tier ?? gate.effective_tier ?? null;
+
       this.db
-        .prepare('UPDATE agent_runs SET status = ?, finished_at = ? WHERE id = ?')
-        .run(nextRunStatus, now, runId);
+        .prepare(
+          'UPDATE agent_runs SET status = ?, verification_tier = COALESCE(?, verification_tier), finished_at = ? WHERE id = ?',
+        )
+        .run(nextRunStatus, persistedVerificationTier, now, runId);
 
       this.db
         .prepare(
@@ -2892,14 +3305,15 @@ export class AgentPmService {
       this.db
         .prepare(
           `INSERT INTO audit_verdicts
-            (id, run_id, task_id, verdict_json, resulting_task_status, created_by_role, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            (id, run_id, task_id, verdict_json, verification_tier, resulting_task_status, created_by_role, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           auditId,
           runId,
           task.id,
           JSON.stringify(verdict),
+          persistedVerificationTier,
           nextTaskStatus,
           actor.role,
           now,
@@ -2923,6 +3337,8 @@ export class AgentPmService {
           authenticity: verdict.authenticity.status,
           rationality: verdict.rationality.status,
           completeness: verdict.completeness.status,
+          ...(persistedVerificationTier ? { verification_tier: persistedVerificationTier } : {}),
+          ...(gate.warnings.length > 0 ? { verification_gate_warnings: gate.warnings } : {}),
         },
         created_at: now,
       });
@@ -2935,6 +3351,7 @@ export class AgentPmService {
       run: toRunDTO(this.requireRunRow(runId), Date.parse(now), false),
       task: toTaskDTO(this.requireTaskRow(taskId)),
       audit: toAuditDTO(auditRow),
+      verification_gate: gate,
     };
   }
 
@@ -3795,6 +4212,12 @@ export class AgentPmService {
     const id = crypto.randomUUID();
     const now = nowIso();
     const submittedByName = actor.display_name ?? actor.name;
+    const titleRedacted = redactBody(data.title, { truncate: false });
+    const descRedacted = redactBody(data.description);
+    const redactionReasons = mergeRedactionReasons(
+      titleRedacted.redaction_reasons,
+      descRedacted.redaction_reasons,
+    );
 
     withImmediateTransaction(this.db, () => {
       this.db
@@ -3802,17 +4225,18 @@ export class AgentPmService {
           `INSERT INTO submissions
             (id, project_id, title, category, description, status,
              submitted_by_user_id, submitted_by_name, linked_task_keys_json,
-             created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'pending_review', ?, ?, '[]', ?, ?)`,
+             redaction_reasons_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'pending_review', ?, ?, '[]', ?, ?, ?)`,
         )
         .run(
           id,
           projectId,
-          data.title,
+          titleRedacted.text,
           data.category,
-          data.description,
+          descRedacted.text,
           actor.user_id,
           submittedByName,
+          JSON.stringify(redactionReasons),
           now,
           now,
         );
@@ -3825,14 +4249,55 @@ export class AgentPmService {
         event_type: 'submission_created',
         payload: {
           submission_id: id,
-          title: data.title,
+          title: titleRedacted.text,
           category: data.category,
+          ...(redactionReasons.length > 0 ? { redaction_reasons: redactionReasons } : {}),
         },
         created_at: now,
       });
     });
 
     return this.hydrateSubmissions([this.requireSubmissionRow(id)])[0];
+  }
+
+  exportSubmissions(
+    filters: {
+      project_id?: string;
+      status?: string;
+      submitted_by?: string;
+      mine?: boolean;
+      search?: string;
+      sort?: 'asc' | 'desc';
+    },
+    actor: AuthActor,
+  ): {
+    format: string;
+    exported_at: string;
+    project_id: string | null;
+    total: number;
+    redaction_reasons: RedactionReason[];
+    submissions: SubmissionDTO[];
+  } {
+    const res = this.listSubmissions(
+      {
+        ...filters,
+        status: filters.status ?? 'all',
+        limit: 200,
+        offset: 0,
+      },
+      actor,
+    );
+    const aggregatedReasons = mergeRedactionReasons(
+      ...res.submissions.map((s) => s.redaction_reasons),
+    );
+    return {
+      format: 'agent-pm.submissions/v1',
+      exported_at: nowIso(),
+      project_id: filters.project_id ?? null,
+      total: res.total,
+      redaction_reasons: aggregatedReasons,
+      submissions: res.submissions,
+    };
   }
 
   listSubmissions(
@@ -3973,16 +4438,29 @@ export class AgentPmService {
         );
       }
 
+      const nextTitleRes = redactBody(data.title ?? String(row.title), { truncate: false });
+      const nextDescRes = redactBody(data.description ?? String(row.description));
+      const existingNoteRes =
+        row.review_note !== null && row.review_note !== undefined
+          ? redactBody(String(row.review_note))
+          : null;
+      const nextReasons = mergeRedactionReasons(
+        nextTitleRes.redaction_reasons,
+        nextDescRes.redaction_reasons,
+        existingNoteRes?.redaction_reasons,
+      );
+
       this.db
         .prepare(
           `UPDATE submissions
-           SET title = ?, category = ?, description = ?, updated_at = ?
+           SET title = ?, category = ?, description = ?, redaction_reasons_json = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
-          data.title ?? String(row.title),
+          nextTitleRes.text,
           data.category ?? String(row.category),
-          data.description ?? String(row.description),
+          nextDescRes.text,
+          JSON.stringify(nextReasons),
           now,
           submissionId,
         );
@@ -4098,7 +4576,7 @@ export class AgentPmService {
             )
           : existingLinked;
 
-      const nextReviewNote =
+      const rawNextReviewNote =
         data.review_note === undefined
           ? row.review_note === null
             ? null
@@ -4106,6 +4584,13 @@ export class AgentPmService {
           : data.review_note === null || data.review_note.trim() === ''
             ? null
             : data.review_note.trim();
+      const reviewNoteRedacted = rawNextReviewNote !== null ? redactBody(rawNextReviewNote) : null;
+      const nextReviewNote = reviewNoteRedacted !== null ? reviewNoteRedacted.text : null;
+      const storedReasons = parseJson<string[]>(row.redaction_reasons_json, []);
+      const nextReasons = mergeRedactionReasons(
+        storedReasons,
+        reviewNoteRedacted?.redaction_reasons,
+      );
 
       const nextDupTaskKey =
         data.duplicate_of_task_key === undefined
@@ -4140,6 +4625,7 @@ export class AgentPmService {
             reviewed_by_name = ?,
             reviewed_by_user_id = ?,
             reviewed_at = ?,
+            redaction_reasons_json = ?,
             updated_at = ?
            WHERE id = ?`,
         )
@@ -4153,6 +4639,7 @@ export class AgentPmService {
           reviewerName,
           actor.user_id,
           now,
+          JSON.stringify(nextReasons),
           now,
           submissionId,
         );

@@ -1,6 +1,18 @@
 import { z } from 'zod';
 import type { SnapshotAndonDTO } from './andon.js';
 import type { FailureHandoffDTO, FailureHandoffSummaryDTO } from './failure-handoff.js';
+import {
+  MeasurementClaimSchema,
+  MeasurementSpecSchema,
+  type MeasurementCheckDTO,
+  type MeasurementSpec,
+} from './measurements.js';
+import type { RedactionReason } from './redaction.js';
+import {
+  VerificationTierSchema,
+  type VerificationGateResult,
+  type VerificationTier,
+} from './verification.js';
 import type {
   ActiveTestRunSnapshotDTO,
   BlockedTestRunSnapshotDTO,
@@ -216,6 +228,7 @@ export const CreateTaskSchema = z.object({
   status: z.enum(['draft', 'ready', 'blocked']).default('ready'),
   auto_dispatch: z.boolean().default(true),
   acceptance_criteria: z.array(AcceptanceCriterionSchema).default([]),
+  measurements_spec: z.array(MeasurementSpecSchema).default([]),
   required_capabilities: z.array(z.string().min(1).max(60)).default([]),
   target_repos: z.array(z.string().min(1).max(120)).default([]),
   blocked_by: z.array(z.string().min(1).max(40)).default([]),
@@ -242,6 +255,7 @@ export const UpdateTaskSchema = z.object({
   status: TaskStatusSchema.optional(),
   auto_dispatch: z.boolean().optional(),
   acceptance_criteria: z.array(AcceptanceCriterionSchema).optional(),
+  measurements_spec: z.array(MeasurementSpecSchema).optional(),
   required_capabilities: z.array(z.string().min(1).max(60)).optional(),
   target_repos: z.array(z.string().min(1).max(120)).optional(),
   blocked_by: z.array(z.string().min(1).max(40)).optional(),
@@ -381,6 +395,8 @@ export const SubmitRunReportSchema = z
       repos: z.array(RepoDiffSummarySchema),
     }),
     device_test_checklist: z.array(z.string()).default([]),
+    measurements_claims: z.array(MeasurementClaimSchema).default([]),
+    verification_tier: VerificationTierSchema.optional(),
   })
   .superRefine((data, ctx) => {
     if (data.implementation_diffs.length === 0 && !data.no_diff_confirmed) {
@@ -415,6 +431,7 @@ export const SubmitAuditVerdictSchema = z
     }),
     decision: z.enum(['pass', 'retry', 'reject_fabrication', 'block']),
     retry_instructions: z.string().max(5000).optional(),
+    verification_tier: VerificationTierSchema.optional(),
     summary: z.string().min(1).max(5000),
   })
   .superRefine((data, ctx) => {
@@ -598,6 +615,7 @@ export interface TaskDTO {
   human_verification: HumanVerification;
   human_feedback_note: string | null;
   acceptance_criteria: AcceptanceCriterion[];
+  measurements_spec: MeasurementSpec[];
   required_capabilities: string[];
   target_repos: string[];
   blocked_by: string[];
@@ -654,6 +672,7 @@ export interface SubmissionDTO {
   duplicate_of_task_key: string | null;
   duplicate_of_submission_id: string | null;
   attachments: SubmissionAttachmentDTO[];
+  redaction_reasons?: RedactionReason[];
   created_at: string;
   updated_at: string;
 }
@@ -691,6 +710,7 @@ export interface AgentRunDTO {
   task_priority?: number;
   task_summary?: string;
   task_reporter_name?: string | null;
+  verification_tier?: VerificationTier | null;
   failure_handoff?: FailureHandoffSummaryDTO;
 }
 
@@ -699,6 +719,9 @@ export interface RunReportDTO {
   run_id: string;
   task_id: string;
   report: SubmitRunReportInput;
+  verification_tier: VerificationTier | null;
+  redaction_reasons: RedactionReason[];
+  measurement_checks: MeasurementCheckDTO[];
   created_at: string;
 }
 
@@ -707,6 +730,7 @@ export interface AuditVerdictDTO {
   run_id: string;
   task_id: string;
   verdict: SubmitAuditVerdictInput;
+  verification_tier: VerificationTier | null;
   resulting_task_status: TaskStatus;
   created_by_role: Role;
   created_at: string;
@@ -898,6 +922,8 @@ export interface ProjectSnapshot {
 export interface RunDetailBundle {
   run: AgentRunDTO;
   report: RunReportDTO | null;
+  measurement_checks?: MeasurementCheckDTO[];
+  verification_gate?: VerificationGateResult;
   failure_handoff: FailureHandoffDTO | null;
   audits: AuditVerdictDTO[];
   artifacts: ArtifactDTO[];

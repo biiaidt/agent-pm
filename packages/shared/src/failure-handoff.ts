@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { RedactionReason } from './redaction.js';
 
 export const DEFAULT_CAP_WINDOW_MIN_MS = 70 * 60 * 1000;
 export const DEFAULT_CAP_WINDOW_MAX_MS = 80 * 60 * 1000;
@@ -197,6 +198,7 @@ export interface FailureHandoffDTO {
   missing_sections: string[];
   retry_count: number;
   max_retries: number;
+  redaction_reasons?: RedactionReason[];
   created_at: string;
 }
 
@@ -208,5 +210,6 @@ export interface FailureHandoffSummaryDTO {
   last_activity: string;
   truncated_error: string | null;
   suggested_next_steps: string[];
+  redaction_reasons?: RedactionReason[];
   created_at: string;
 }

@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   human_verification TEXT NOT NULL DEFAULT 'none',
   human_feedback_note TEXT,
   acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  measurements_spec_json TEXT NOT NULL DEFAULT '[]',
   required_capabilities_json TEXT NOT NULL DEFAULT '[]',
   target_repos_json TEXT NOT NULL DEFAULT '[]',
   blocked_by_json TEXT NOT NULL DEFAULT '[]',
@@ -116,6 +117,7 @@ CREATE TABLE IF NOT EXISTS submissions (
   linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
   duplicate_of_task_key TEXT,
   duplicate_of_submission_id TEXT,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -149,6 +151,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   model TEXT,
   status TEXT NOT NULL,
   phase_note TEXT,
+  verification_tier TEXT,
   lease_expires_at TEXT NOT NULL,
   last_heartbeat_at TEXT NOT NULL,
   started_at TEXT NOT NULL,
@@ -163,6 +166,9 @@ CREATE TABLE IF NOT EXISTS run_reports (
   run_id TEXT NOT NULL UNIQUE,
   task_id TEXT NOT NULL,
   report_json TEXT NOT NULL,
+  verification_tier TEXT,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  measurement_checks_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
   FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
@@ -173,6 +179,7 @@ CREATE TABLE IF NOT EXISTS audit_verdicts (
   run_id TEXT NOT NULL,
   task_id TEXT NOT NULL,
   verdict_json TEXT NOT NULL,
+  verification_tier TEXT,
   resulting_task_status TEXT NOT NULL,
   created_by_role TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -287,6 +294,7 @@ CREATE TABLE IF NOT EXISTS run_failure_handoffs (
   missing_sections_json TEXT NOT NULL DEFAULT '[]',
   retry_count INTEGER NOT NULL DEFAULT 0,
   max_retries INTEGER NOT NULL DEFAULT 2,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL,
   FOREIGN KEY (run_id) REFERENCES agent_runs(id) ON DELETE CASCADE,
   FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
@@ -619,6 +627,40 @@ function runAdditiveMigrations(db: Db): void {
     'test_executions',
     'manual_checkpoint_results_json',
     "manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  // APM-20: Redaction reasons, measurements spec/checks, and 5-tier verification signals (strictly additive)
+  ensureColumn(
+    db,
+    'tasks',
+    'measurements_spec_json',
+    "measurements_spec_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'agent_runs', 'verification_tier', 'verification_tier TEXT');
+  ensureColumn(db, 'run_reports', 'verification_tier', 'verification_tier TEXT');
+  ensureColumn(
+    db,
+    'run_reports',
+    'redaction_reasons_json',
+    "redaction_reasons_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(
+    db,
+    'run_reports',
+    'measurement_checks_json',
+    "measurement_checks_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(db, 'audit_verdicts', 'verification_tier', 'verification_tier TEXT');
+  ensureColumn(
+    db,
+    'run_failure_handoffs',
+    'redaction_reasons_json',
+    "redaction_reasons_json TEXT NOT NULL DEFAULT '[]'",
+  );
+  ensureColumn(
+    db,
+    'submissions',
+    'redaction_reasons_json',
+    "redaction_reasons_json TEXT NOT NULL DEFAULT '[]'",
   );
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);
