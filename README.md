@@ -32,19 +32,47 @@ cd <AGENT_PM_REPO_DIR>
 npm install
 npm run build
 
-# 可选：幂等初始化 SceneVoca 项目及上下文模板（不含任何密钥或个人路径）
+# 可选：幂等初始化 SceneVoca 项目及上下文模板（需在 build 后执行，写入当前 DATA_DIR；不含任何密钥或个人路径）
 npm run seed:scenevoca
 
-# 启动服务（默认监听 0.0.0.0:3200）
+# 启动服务（默认监听 0.0.0.0:3200，数据目录 ./data）
 npm start
 ```
 
-首次启动会自动在 `./data/bootstrap-tokens.txt`（权限 `0600`）生成 3 个初始角色 Token：
+> **提示**：服务端不会自动加载根目录 `.env` 文件，需通过 shell 环境变量、`node --env-file=.env` 或 Docker Compose 注入。多工作树 / AI Agent 本地联调请勿占用默认 `:3200` 或 `./data`，改用下方「隔离开发启动与局部快验」命令。
+
+首次启动会自动在 `<DATA_DIR>/bootstrap-tokens.txt`（默认 `./data/bootstrap-tokens.txt`，权限 `0600`）生成 3 个初始角色 Token：
 - `admin`（管理权限）
 - `orchestrator`（主控 AI 调度、审计、问题分拣与 Test Hub 编排/重测权限）
 - `worker`（子 Agent 研发交卷与 Test Hub 跑测领单/心跳/上传证据/上报结果权限，无权审计、改模板或强改 `done`）
 
-Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN_PASSWORD` 覆盖）。
+Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN_PASSWORD` 覆盖）。启动后可通过 `GET /api/health` 或 `npm run health` 检查服务存活。
+
+## 隔离开发启动与局部快验（Agent / 多工作树）
+
+详细 Agent 协同规范见 [AGENTS.md](./AGENTS.md)。
+
+```bash
+# 1. 一键隔离冷启动 + 健康检查/Web 冒烟验证（默认拒绝 :3200 与 ./data，缺失 dist 时自动构建）
+npm run start:isolated -- --port 3295 --data-dir /tmp/apm-test-data --clean --smoke
+
+# 2. 常驻隔离后端（支持 watch 模式 dev:isolated）与指向隔离后端的 Vite 前端联调
+PORT=3295 DATA_DIR=/tmp/apm-test-data npm run start:isolated
+VITE_API_TARGET=http://127.0.0.1:3295 VITE_PORT=5175 npm run dev:web
+
+# 3. 探测指定实例健康状态
+npm run health -- --url http://127.0.0.1:3295
+
+# 4. 小改动聚焦单测（~0.2s；仅在 @agent-pm/shared 变更或缺失 dist 时自动重编）
+npm run test:file -- markdown-renderer.test.ts
+npm run test:file -- api.test.ts --test-name-pattern="auth matrix"
+
+# 5. 快速静态类型检查、覆盖率与全量回归
+npm run typecheck           # 先编译 shared 再对 server/web 执行 tsc --noEmit
+npm run validate            # typecheck + 全量单测
+npm run test:coverage       # Node 24 原生覆盖率报告
+npm run build && npm test   # 完整构建与全量回归（test 自动确保 shared 最新）
+```
 
 ## 环境变量
 
@@ -53,12 +81,18 @@ Web 控制台默认开发口令为 `agent-pm-dev`（可通过环境变量 `ADMIN
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `PORT` | `3200` | 监听端口 |
 | `DATA_DIR` | `./data` | SQLite 数据库、会话密钥、Run 证据、Test Hub 证据与问题附件目录 |
+| `WEB_DIST_DIR` | `packages/web/dist` | 服务端静态托管的前端构建产物目录 |
 | `ADMIN_USERNAME` | `admin` | 初始管理员登录用户名 |
 | `ADMIN_DISPLAY_NAME` | `管理员` | 初始管理员展示名称 |
 | `ADMIN_PASSWORD` | `agent-pm-dev` | 初始管理员登录口令 |
 | `COOKIE_SECURE` | `false` | 公网 HTTPS 部署时设为 `true` |
 | `TRUST_PROXY` | `true` | 反向代理部署下信任 `X-Forwarded-*` 请求头 |
-| `PUBLIC_BASE_URL` | `http://localhost:3200` | 对外展示的基准 URL |
+| `LOGIN_RATE_LIMIT_WINDOW_MS` | `900000` | 登录限流滑动窗口毫秒数（默认 15 分钟） |
+| `LOGIN_RATE_LIMIT_MAX_PER_ACCOUNT` | `5` | 单个账号窗口期内最大登录失败次数 |
+| `LOGIN_RATE_LIMIT_MAX_PER_IP` | `15` | 单个来源 IP 窗口期内最大登录失败次数 |
+| `PUBLIC_BASE_URL` | `http://localhost:3200` | Docker Compose / 运维参考变量（Node 服务端运行时未读取） |
+| `VITE_API_TARGET` | `http://127.0.0.1:${AGENT_PM_API_PORT \|\| PORT \|\| 3200}` | `dev:web` 时 Vite 代理 `/api` 与 `/mcp` 的后端目标地址 |
+| `VITE_PORT` | `5173` | `dev:web` 时 Vite 前端开发服务器监听端口 |
 
 ## Antigravity MCP 接入示例（双角色隔离推荐）
 
@@ -149,6 +183,8 @@ server {
 ## 目录结构
 
 ```text
+AGENTS.md   # Agent 工作流规范、隔离端口启动、局部快验命令与安全边界
+scripts/    # 零依赖 Agent 辅助脚本（聚焦单测 run-focused-test、隔离冷启动 start-isolated、健康检查 health-check）
 packages/
   shared/   # Zod Schema（含 Test Hub Checkpoints/Variants/Human-Wait 契约）、状态机、敏感信息扫描与共享类型
   server/   # Hono REST API、node:sqlite WAL、Andon/对账/报障分拣、Test Hub Derive 引擎、MCP Streamable HTTP（46 工具）、静态托管

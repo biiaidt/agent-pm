@@ -11,10 +11,20 @@
   },
   "scripts": {
     "build": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server build && npm run -w @agent-pm/web build",
+    "typecheck:shared": "npm run -w @agent-pm/shared typecheck",
+    "typecheck:server": "npm run -w @agent-pm/server typecheck",
+    "typecheck:web": "npm run -w @agent-pm/web typecheck",
+    "typecheck": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server typecheck && npm run -w @agent-pm/web typecheck",
+    "validate": "npm run typecheck && npm test",
     "dev:server": "npm run -w @agent-pm/server dev",
     "dev:web": "npm run -w @agent-pm/web dev",
+    "dev:isolated": "node scripts/start-isolated.mjs --dev",
     "start": "npm run -w @agent-pm/server start",
-    "test": "npm run -w @agent-pm/server test",
+    "start:isolated": "node scripts/start-isolated.mjs",
+    "health": "node scripts/health-check.mjs",
+    "test": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server test",
+    "test:file": "node scripts/run-focused-test.mjs",
+    "test:coverage": "npm run -w @agent-pm/shared build && npm run -w @agent-pm/server test:coverage",
     "seed:scenevoca": "npm run -w @agent-pm/server seed:scenevoca"
   },
   "devDependencies": {
