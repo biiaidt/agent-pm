@@ -478,6 +478,32 @@ export default function App() {
     if (activeProjectId) await loadProjectData(activeProjectId, true);
   }, [activeProjectId, loadProjectData]);
 
+  const handleProjectUpdated = useCallback(
+    (updated: ProjectDTO) => {
+      setProjects((prev) =>
+        prev.map((p) => (p.id === updated.id ? updated : p)),
+      );
+      void loadProjectData(updated.id, true);
+    },
+    [loadProjectData],
+  );
+
+  const handleProjectDeleted = useCallback(
+    (deletedId: string) => {
+      setProjects((prev) => {
+        const remaining = prev.filter((p) => p.id !== deletedId);
+        setActiveProjectId(remaining[0]?.id ?? null);
+        return remaining;
+      });
+      navigateProductNav('cockpit');
+    },
+    [navigateProductNav],
+  );
+
+  const handleKnowledgeMutated = useCallback(() => {
+    if (activeProjectId) void loadProjectData(activeProjectId, true);
+  }, [activeProjectId, loadProjectData]);
+
   // Global shortcut: N to open Submit Issue modal (Product Workbench only)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
@@ -527,6 +553,9 @@ export default function App() {
     (snapshot?.active_runs.length ?? 0) + (snapshot?.stale_runs.length ?? 0);
 
   const pendingSubmissionsCount = snapshot?.pending_submissions_count ?? 0;
+  const pendingKnowledgeProposalsCount = isAdmin
+    ? (snapshot?.pending_knowledge_proposals_count ?? 0)
+    : 0;
   const activeTestRunsCount = snapshot?.active_test_runs?.length ?? 0;
   const blockedTestRunsCount = snapshot?.blocked_test_runs?.length ?? 0;
   const waitingHumanExecutions = snapshot?.waiting_human_executions ?? [];
@@ -568,7 +597,7 @@ export default function App() {
           : productNav === 'submissions'
             ? `${activeProject?.name ?? '项目'} · 问题收件箱`
             : productNav === 'context'
-              ? `${activeProject?.name ?? '项目'} · 项目上下文`
+              ? `${activeProject?.name ?? '项目'} · 项目知识库`
               : productNav === 'device_test'
                 ? `${activeProject?.name ?? '项目'} · 待真机试测`
                 : `${activeProject?.name ?? 'Agent PM'} · 总览看板`;
@@ -881,14 +910,24 @@ export default function App() {
               data-testid="nav-context-btn"
               aria-current={!routeTaskKey && productNav === 'context' ? 'page' : undefined}
               onClick={() => navigateProductNav('context')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
                 !routeTaskKey && productNav === 'context'
                   ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
               }`}
             >
-              <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
-              <span className="whitespace-nowrap">项目上下文</span>
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
+                项目知识库
+              </span>
+              {pendingKnowledgeProposalsCount > 0 && (
+                <span
+                  data-testid="nav-context-proposals-badge"
+                  className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums"
+                >
+                  {pendingKnowledgeProposalsCount}
+                </span>
+              )}
             </button>
 
             {isAdmin && (
@@ -1321,18 +1360,11 @@ export default function App() {
               <ProjectContextView
                 project={activeProject}
                 isAdmin={isAdmin}
-                onProjectUpdated={(updated) => {
-                  setProjects((prev) =>
-                    prev.map((p) => (p.id === updated.id ? updated : p)),
-                  );
-                  void loadProjectData(updated.id, true);
-                }}
-                onProjectDeleted={(deletedId) => {
-                  const remaining = projects.filter((p) => p.id !== deletedId);
-                  setProjects(remaining);
-                  setActiveProjectId(remaining[0]?.id ?? null);
-                  navigateProductNav('cockpit');
-                }}
+                pendingKnowledgeProposalsCount={pendingKnowledgeProposalsCount}
+                onSelectTask={navigateToTask}
+                onProjectUpdated={handleProjectUpdated}
+                onProjectDeleted={handleProjectDeleted}
+                onKnowledgeMutated={handleKnowledgeMutated}
               />
             ) : (
               <CockpitView
@@ -1524,7 +1556,17 @@ export default function App() {
                     : 'text-slate-400 active:bg-[#161c28]'
                 }`}
               >
-                <MoreHorizontal className="w-5 h-5" />
+                <span className="relative">
+                  <MoreHorizontal className="w-5 h-5" />
+                  {pendingKnowledgeProposalsCount > 0 && (
+                    <span
+                      data-testid="mobile-nav-more-proposals-badge"
+                      className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-indigo-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                    >
+                      {pendingKnowledgeProposalsCount}
+                    </span>
+                  )}
+                </span>
                 <span>{isAdmin ? '更多' : '我的'}</span>
               </button>
             </div>

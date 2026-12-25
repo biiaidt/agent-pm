@@ -10,6 +10,8 @@ import type {
   CompensateSubmissionInput,
   CompensateSubmissionResponseDTO,
   ContextBlockDTO,
+  ContextCardDTO,
+  ContextRevisionDTO,
   CreateProjectInput,
   CreateSubmissionInput,
   CreateTaskInput,
@@ -25,11 +27,16 @@ import type {
   FailureHandoffDTO,
   ImportTestSuiteInput,
   ImportTestSuitesInput,
+  KnowledgeKind,
+  KnowledgeProposalDTO,
+  KnowledgeProposalListResponse,
+  KnowledgeStatusFilter,
   LinkTestExecutionTaskInput,
   MeasurementCheckDTO,
   PreviewDerivedSuiteInput,
   ProjectDTO,
   ProjectSnapshot,
+  ProposeKnowledgeEntryInput,
   RaiseAndonInput,
   RecordMeasurementChecksInput,
   RecoverStaleTestExecutionInput,
@@ -37,6 +44,7 @@ import type {
   RerunTestRunInput,
   ResetUserPasswordInput,
   ResumeTestExecutionFromHumanInput,
+  ReviewKnowledgeCandidateInput,
   ReviewSubmissionInput,
   SnapshotDetailLevel,
   SubmissionAttachmentDTO,
@@ -295,13 +303,62 @@ export const api = {
   contexts: {
     list: (
       projectId: string,
-      filters?: { slugs?: string; tags?: string; category?: string },
+      filters?: {
+        slugs?: string;
+        tags?: string;
+        category?: string;
+        query?: string;
+        kind?: KnowledgeKind;
+        status?: KnowledgeStatusFilter;
+        repos?: string;
+        modules?: string;
+        include_content?: boolean;
+        limit?: number;
+      },
     ) =>
       request<{ contexts: ContextBlockDTO[] }>(
         `/api/projects/${encodeURIComponent(projectId)}/contexts${buildQuery({
           slugs: filters?.slugs,
           tags: filters?.tags,
           category: filters?.category,
+          query: filters?.query,
+          kind: filters?.kind,
+          status: filters?.status,
+          repos: filters?.repos,
+          modules: filters?.modules,
+          include_content:
+            filters?.include_content !== undefined
+              ? String(filters.include_content)
+              : undefined,
+          limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
+        })}`,
+      ),
+    listCards: (
+      projectId: string,
+      filters?: {
+        slugs?: string;
+        tags?: string;
+        category?: string;
+        query?: string;
+        kind?: KnowledgeKind;
+        status?: KnowledgeStatusFilter;
+        repos?: string;
+        modules?: string;
+        limit?: number;
+      },
+    ) =>
+      request<{ contexts: ContextCardDTO[] }>(
+        `/api/projects/${encodeURIComponent(projectId)}/contexts${buildQuery({
+          slugs: filters?.slugs,
+          tags: filters?.tags,
+          category: filters?.category,
+          query: filters?.query,
+          kind: filters?.kind,
+          status: filters?.status,
+          repos: filters?.repos,
+          modules: filters?.modules,
+          include_content: 'false',
+          limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
         })}`,
       ),
     upsert: (projectId: string, slug: string, input: UpsertContextBlockInput) =>
@@ -319,6 +376,66 @@ export const api = {
           method: 'DELETE',
         },
       ),
+  },
+
+  knowledge: {
+    revisions: (projectId: string, slug: string) =>
+      request<{ project_id: string; slug: string; revisions: ContextRevisionDTO[] }>(
+        `/api/projects/${encodeURIComponent(projectId)}/knowledge/${encodeURIComponent(slug)}/revisions`,
+      ),
+    proposals: {
+      list: (
+        projectId: string,
+        filters?: {
+          status?: string;
+          target_slug?: string;
+          limit?: number;
+          offset?: number;
+        },
+      ) =>
+        request<KnowledgeProposalListResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals${buildQuery({
+            status: filters?.status,
+            target_slug: filters?.target_slug,
+            limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
+            offset: filters?.offset !== undefined ? String(filters.offset) : undefined,
+          })}`,
+        ),
+      get: (projectId: string, proposalId: string) =>
+        request<KnowledgeProposalDTO>(
+          `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals/${encodeURIComponent(proposalId)}`,
+        ),
+      create: (projectId: string, input: ProposeKnowledgeEntryInput) =>
+        request<KnowledgeProposalDTO>(
+          `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+      review: (
+        projectId: string,
+        proposalId: string,
+        input: ReviewKnowledgeCandidateInput,
+      ) =>
+        request<{
+          proposal: KnowledgeProposalDTO;
+          applied_context: ContextBlockDTO | null;
+        }>(
+          `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals/${encodeURIComponent(proposalId)}/review`,
+          {
+            method: 'POST',
+            body: input,
+          },
+        ),
+      withdraw: (projectId: string, proposalId: string) =>
+        request<KnowledgeProposalDTO>(
+          `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals/${encodeURIComponent(proposalId)}/withdraw`,
+          {
+            method: 'POST',
+          },
+        ),
+    },
   },
 
   tasks: {

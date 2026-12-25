@@ -1,314 +1,380 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Save,
-  Plus,
-  Trash2,
-  BookOpen,
-  Settings,
   AlertCircle,
-  CheckCircle2,
-  GitFork,
+  BookOpen,
+  GitPullRequest,
   Loader2,
-  ShieldAlert,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  Sparkles,
+  X,
 } from 'lucide-react';
 import type {
   ContextBlockDTO,
-  ContextCategory,
+  ContextCardDTO,
+  KnowledgeProposalDTO,
   ProjectDTO,
-  RepoMapping,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
-import { CONTEXT_CATEGORY_LABELS, formatRelativeTime } from '../utils';
+import {
+  groupContextCardsByTier,
+  KNOWLEDGE_KIND_META,
+} from '../knowledgeDiff';
+import { formatRelativeTime, PRIORITY_META } from '../utils';
+import { KnowledgeEntryDetail } from './KnowledgeEntryDetail';
+import { KnowledgeProposalPanel } from './KnowledgeProposalPanel';
+import { ProjectConfigSection } from './ProjectConfigSection';
 
 interface ProjectContextViewProps {
   project: ProjectDTO;
   isAdmin: boolean;
+  /** Primitive pending proposals counter from App snapshot (prevents APM-17 5s polling resets) */
+  pendingKnowledgeProposalsCount: number;
+  onSelectTask: (taskKey: string) => void;
   onProjectUpdated: (project: ProjectDTO) => void;
   onProjectDeleted: (projectId: string) => void;
+  onKnowledgeMutated?: () => void;
 }
 
-type SubTab = 'config' | 'contexts';
+type SubTab = 'knowledge' | 'config';
+type RightMode = 'entry' | 'proposals';
+type MobilePane = 'list' | 'detail';
 
 export function ProjectContextView({
   project,
   isAdmin,
+  pendingKnowledgeProposalsCount,
+  onSelectTask,
   onProjectUpdated,
   onProjectDeleted,
+  onKnowledgeMutated,
 }: ProjectContextViewProps) {
-  const [subTab, setSubTab] = useState<SubTab>('config');
+  // Flipped default sub-tab: Knowledge Base first, Project Config preserved second (AC-1)
+  const [subTab, setSubTab] = useState<SubTab>('knowledge');
 
-  // --- Project Config state ---
-  const [name, setName] = useState(project.name);
-  const [description, setDescription] = useState(project.description);
-  const [maxConcurrency, setMaxConcurrency] = useState(project.max_concurrency);
-  const [defaultLeaseMinutes, setDefaultLeaseMinutes] = useState(
-    project.default_lease_minutes,
-  );
-  const [maxRetries, setMaxRetries] = useState(project.max_retries);
-  const [redlines, setRedlines] = useState<string[]>(project.redlines);
-  const [redlineDraft, setRedlineDraft] = useState('');
-  const [repos, setRepos] = useState<RepoMapping[]>(project.repos);
-  const [savingProject, setSavingProject] = useState(false);
-  const [projectMsg, setProjectMsg] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
-  const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
+  // --- Knowledge Base List & Filter State (NO 5s polling!) ---
+  const [cards, setCards] = useState<ContextCardDTO[]>([]);
+  const [loadingCards, setLoadingCards] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
 
-  // --- Context Blocks state ---
-  const [contexts, setContexts] = useState<ContextBlockDTO[]>([]);
-  const [loadingContexts, setLoadingContexts] = useState(false);
-  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [repoFilter, setRepoFilter] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
+  const [showDeprecated, setShowDeprecated] = useState(false);
+
+  // Preserve known tags & repos across narrow filters so filter controls don't vanish
+  const [knownTags, setKnownTags] = useState<string[]>([]);
+  const [knownRepos, setKnownRepos] = useState<string[]>([]);
+
+  // Selection & right pane state
+  const [rightMode, setRightMode] = useState<RightMode>('entry');
+  const [mobilePane, setMobilePane] = useState<MobilePane>('list');
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
-  const [isNewBlock, setIsNewBlock] = useState(false);
+  const [selectedBlock, setSelectedBlock] = useState<ContextBlockDTO | null>(null);
+  const [loadingBlock, setLoadingBlock] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
 
-  const [blockSlug, setBlockSlug] = useState('');
-  const [blockTitle, setBlockTitle] = useState('');
-  const [blockCategory, setBlockCategory] = useState<ContextCategory>('architecture');
-  const [blockTags, setBlockTags] = useState('');
-  const [blockSummary, setBlockSummary] = useState('');
-  const [blockContent, setBlockContent] = useState('');
-  const [savingBlock, setSavingBlock] = useState(false);
-  const [deletingBlock, setDeletingBlock] = useState(false);
-  const [blockMsg, setBlockMsg] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
+  // --- Candidate Proposals Queue State ---
+  const [proposals, setProposals] = useState<KnowledgeProposalDTO[]>([]);
+  const [proposalStatusFilter, setProposalStatusFilter] = useState<string>('pending');
+  const [loadingProposals, setLoadingProposals] = useState(false);
+  const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
+  const [localPendingCount, setLocalPendingCount] = useState<number>(
+    pendingKnowledgeProposalsCount,
+  );
 
+  // Soft new-proposal notification banner (AC-4: never auto-wipes active edits/diffs)
+  const syncedPendingCountRef = useRef<number>(pendingKnowledgeProposalsCount);
+  const [hasNewProposalNotice, setHasNewProposalNotice] = useState(false);
+
+  // Debounce FTS5 search input (250ms)
   useEffect(() => {
-    setName(project.name);
-    setDescription(project.description);
-    setMaxConcurrency(project.max_concurrency);
-    setDefaultLeaseMinutes(project.default_lease_minutes);
-    setMaxRetries(project.max_retries);
-    setRedlines(project.redlines);
-    setRepos(project.repos);
-    setProjectMsg(null);
-    setConfirmDeleteProject(false);
-  }, [project]);
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
-  const loadContexts = useCallback(async () => {
-    setLoadingContexts(true);
-    try {
-      const res = await api.contexts.list(
-        project.id,
-        categoryFilter !== 'all' ? { category: categoryFilter } : undefined,
-      );
-      setContexts(res.contexts);
-    } catch (err) {
-      setBlockMsg({
-        type: 'error',
-        text: err instanceof ApiError ? err.message : '加载上下文块失败',
-      });
-    } finally {
-      setLoadingContexts(false);
-    }
-  }, [project.id, categoryFilter]);
-
+  // Reset knowledge view state only when project.id changes
+  const activeProjectIdRef = useRef<string>(project.id);
   useEffect(() => {
-    if (subTab === 'contexts') {
-      void loadContexts();
-    }
-  }, [subTab, loadContexts]);
-
-  function selectBlock(block: ContextBlockDTO) {
-    setIsNewBlock(false);
-    setSelectedSlug(block.slug);
-    setBlockSlug(block.slug);
-    setBlockTitle(block.title);
-    setBlockCategory(block.category);
-    setBlockTags(block.tags.join(', '));
-    setBlockSummary(block.summary);
-    setBlockContent(block.content);
-    setBlockMsg(null);
-  }
-
-  function startNewBlock() {
-    setIsNewBlock(true);
+    if (activeProjectIdRef.current === project.id) return;
+    activeProjectIdRef.current = project.id;
+    setCards([]);
+    setListError(null);
+    setSearchInput('');
+    setDebouncedQuery('');
+    setRepoFilter('');
+    setTagFilter('');
+    setShowDeprecated(false);
+    setKnownTags([]);
+    setKnownRepos([]);
+    setRightMode('entry');
+    setMobilePane('list');
     setSelectedSlug(null);
-    setBlockSlug('');
-    setBlockTitle('');
-    setBlockCategory('architecture');
-    setBlockTags('');
-    setBlockSummary('');
-    setBlockContent('');
-    setBlockMsg(null);
-  }
+    setSelectedBlock(null);
+    setIsCreating(false);
+    setProposals([]);
+    setProposalStatusFilter('pending');
+    setSelectedProposalId(null);
+    syncedPendingCountRef.current = pendingKnowledgeProposalsCount;
+    setLocalPendingCount(pendingKnowledgeProposalsCount);
+    setHasNewProposalNotice(false);
+  }, [project.id, pendingKnowledgeProposalsCount]);
 
-  async function handleSaveProject() {
-    if (!name.trim()) {
-      setProjectMsg({ type: 'error', text: '项目名称不能为空' });
-      return;
+  // Detect newly arrived proposals via primitive counter without resetting any form/state
+  useEffect(() => {
+    if (pendingKnowledgeProposalsCount > syncedPendingCountRef.current) {
+      setHasNewProposalNotice(true);
+    } else if (pendingKnowledgeProposalsCount < syncedPendingCountRef.current) {
+      syncedPendingCountRef.current = pendingKnowledgeProposalsCount;
+      setLocalPendingCount(pendingKnowledgeProposalsCount);
+      setHasNewProposalNotice(false);
     }
-    const invalidRepo = repos.find((r) => !r.name.trim() || !r.role.trim());
-    if (invalidRepo) {
-      setProjectMsg({ type: 'error', text: '请补全每个仓库的 name 和 role' });
-      return;
-    }
+  }, [pendingKnowledgeProposalsCount]);
 
-    setSavingProject(true);
-    setProjectMsg(null);
+  const loadCards = useCallback(async () => {
+    setLoadingCards(true);
+    setListError(null);
     try {
-      const updated = await api.projects.update(project.id, {
-        name: name.trim(),
-        description: description.trim(),
-        max_concurrency: maxConcurrency,
-        default_lease_minutes: defaultLeaseMinutes,
-        max_retries: maxRetries,
-        redlines: redlines.map((l) => l.trim()).filter(Boolean),
-        repos: repos.map((r) => ({
-          name: r.name.trim(),
-          role: r.role.trim(),
-          default_branch: r.default_branch.trim() || 'main',
-          paths: {
-            macos: r.paths.macos?.trim() || undefined,
-            windows: r.paths.windows?.trim() || undefined,
-            linux: r.paths.linux?.trim() || undefined,
-          },
-          build_cmd: r.build_cmd?.trim() || undefined,
-          test_cmd: r.test_cmd?.trim() || undefined,
-        })),
+      const res = await api.contexts.listCards(project.id, {
+        query: debouncedQuery || undefined,
+        repos: repoFilter || undefined,
+        tags: tagFilter || undefined,
+        status: showDeprecated ? 'all' : 'active',
+        limit: 200,
       });
-      onProjectUpdated(updated);
-      setProjectMsg({ type: 'success', text: '项目配置已保存' });
+      setCards(res.contexts);
+
+      // Accumulate known tags & repos for stable dropdown/pill UX
+      setKnownTags((prev) => {
+        const merged = new Set(prev);
+        for (const c of res.contexts) {
+          for (const t of c.tags) merged.add(t);
+        }
+        return Array.from(merged).sort((a, b) => a.localeCompare(b));
+      });
+      setKnownRepos((prev) => {
+        const merged = new Set(prev);
+        for (const c of res.contexts) {
+          for (const r of c.applies_to.repos) merged.add(r);
+        }
+        return Array.from(merged).sort((a, b) => a.localeCompare(b));
+      });
     } catch (err) {
-      setProjectMsg({
-        type: 'error',
-        text: err instanceof ApiError ? err.message : '保存项目配置失败',
-      });
+      setListError(err instanceof ApiError ? err.message : '加载项目知识库失败');
     } finally {
-      setSavingProject(false);
+      setLoadingCards(false);
     }
-  }
+  }, [project.id, debouncedQuery, repoFilter, tagFilter, showDeprecated]);
 
-  async function handleDeleteProject() {
-    try {
-      await api.projects.delete(project.id);
-      onProjectDeleted(project.id);
-    } catch (err) {
-      setProjectMsg({
-        type: 'error',
-        text: err instanceof ApiError ? err.message : '删除项目失败',
-      });
-      setConfirmDeleteProject(false);
+  const loadBlockDetail = useCallback(
+    async (slug: string) => {
+      setLoadingBlock(true);
+      try {
+        const res = await api.contexts.list(project.id, {
+          slugs: slug,
+          status: 'all',
+          include_content: true,
+        });
+        setSelectedBlock(res.contexts[0] ?? null);
+      } catch (err) {
+        setListError(err instanceof ApiError ? err.message : '加载知识条目正文失败');
+        setSelectedBlock(null);
+      } finally {
+        setLoadingBlock(false);
+      }
+    },
+    [project.id],
+  );
+
+  const loadProposals = useCallback(
+    async (statusOverride?: string) => {
+      if (!isAdmin) return;
+      const effectiveStatus = statusOverride ?? proposalStatusFilter;
+      setLoadingProposals(true);
+      try {
+        const res = await api.knowledge.proposals.list(project.id, {
+          status: effectiveStatus,
+          limit: 100,
+        });
+        setProposals(res.proposals);
+        if (effectiveStatus === 'pending') {
+          syncedPendingCountRef.current = res.total;
+          setLocalPendingCount(res.total);
+          setHasNewProposalNotice(false);
+        }
+        setSelectedProposalId((prev) => {
+          if (prev && res.proposals.some((p) => p.id === prev)) return prev;
+          return res.proposals[0]?.id ?? null;
+        });
+      } catch (err) {
+        setListError(err instanceof ApiError ? err.message : '加载候选提案失败');
+      } finally {
+        setLoadingProposals(false);
+      }
+    },
+    [isAdmin, project.id, proposalStatusFilter],
+  );
+
+  // Load cards when entering knowledge sub-tab or changing filters
+  useEffect(() => {
+    if (subTab === 'knowledge') {
+      void loadCards();
     }
-  }
+  }, [subTab, loadCards]);
 
-  async function handleSaveBlock() {
-    const cleanSlug = blockSlug.trim().toLowerCase();
-    if (!/^[a-z0-9][a-z0-9-_]{0,63}$/.test(cleanSlug)) {
-      setBlockMsg({
-        type: 'error',
-        text: 'slug 需以小写字母/数字开头，仅含小写字母、数字、-、_',
-      });
+  // Load proposals when opening proposals queue or changing status filter (admin only)
+  useEffect(() => {
+    if (isAdmin && subTab === 'knowledge' && rightMode === 'proposals') {
+      void loadProposals();
+    }
+  }, [isAdmin, subTab, rightMode, loadProposals]);
+
+  // Also fetch initial pending count once per project mount to align baseline cleanly (admin only)
+  useEffect(() => {
+    if (!isAdmin) {
+      syncedPendingCountRef.current = 0;
+      setLocalPendingCount(0);
+      setHasNewProposalNotice(false);
       return;
     }
-    if (!blockTitle.trim() || !blockSummary.trim() || !blockContent.trim()) {
-      setBlockMsg({ type: 'error', text: '请填写标题、摘要和正文内容' });
-      return;
+    let cancelled = false;
+    api.knowledge.proposals
+      .list(project.id, { status: 'pending', limit: 1 })
+      .then((res) => {
+        if (!cancelled) {
+          syncedPendingCountRef.current = res.total;
+          setLocalPendingCount(res.total);
+          setHasNewProposalNotice(false);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, project.id]);
+
+  // Auto-select first card on desktop when no entry is selected and not creating
+  useEffect(() => {
+    if (
+      subTab === 'knowledge' &&
+      rightMode === 'entry' &&
+      !isCreating &&
+      !selectedSlug &&
+      cards.length > 0
+    ) {
+      const first = cards[0];
+      setSelectedSlug(first.slug);
+      void loadBlockDetail(first.slug);
     }
+  }, [subTab, rightMode, isCreating, selectedSlug, cards, loadBlockDetail]);
 
-    const tags = blockTags
-      .split(/[,，]/)
-      .map((t) => t.trim())
-      .filter(Boolean);
+  const tierGroups = useMemo(() => groupContextCardsByTier(cards), [cards]);
 
-    setSavingBlock(true);
-    setBlockMsg(null);
-    try {
-      const saved = await api.contexts.upsert(project.id, cleanSlug, {
-        slug: cleanSlug,
-        title: blockTitle.trim(),
-        category: blockCategory,
-        summary: blockSummary.trim(),
-        content: blockContent,
-        tags,
-      });
-      setIsNewBlock(false);
-      setSelectedSlug(saved.slug);
-      setBlockMsg({ type: 'success', text: `上下文块 ${saved.slug} 已保存` });
-      await loadContexts();
-    } catch (err) {
-      setBlockMsg({
-        type: 'error',
-        text: err instanceof ApiError ? err.message : '保存上下文块失败',
-      });
-    } finally {
-      setSavingBlock(false);
+  const repoOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of project.repos) {
+      if (r.name.trim()) set.add(r.name.trim());
+    }
+    for (const r of knownRepos) {
+      if (r.trim()) set.add(r.trim());
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [project.repos, knownRepos]);
+
+  const hasActiveFilters = Boolean(
+    debouncedQuery || repoFilter || tagFilter || showDeprecated,
+  );
+
+  const displayedPendingCount = hasNewProposalNotice
+    ? pendingKnowledgeProposalsCount
+    : localPendingCount;
+
+  function handleSelectCard(slug: string) {
+    setRightMode('entry');
+    setIsCreating(false);
+    setSelectedSlug(slug);
+    setMobilePane('detail');
+    void loadBlockDetail(slug);
+  }
+
+  function handleStartCreate() {
+    if (!isAdmin) return;
+    setRightMode('entry');
+    setIsCreating(true);
+    setSelectedSlug(null);
+    setSelectedBlock(null);
+    setMobilePane('detail');
+  }
+
+  function handleOpenProposals() {
+    if (!isAdmin) return;
+    setRightMode('proposals');
+    setIsCreating(false);
+    setMobilePane('detail');
+    void loadProposals();
+  }
+
+  function handleSoftRefresh() {
+    setHasNewProposalNotice(false);
+    syncedPendingCountRef.current = pendingKnowledgeProposalsCount;
+    setLocalPendingCount(pendingKnowledgeProposalsCount);
+    void loadCards();
+    if (!isAdmin) return;
+    if (rightMode === 'proposals') {
+      void loadProposals();
+    } else {
+      // Refresh baseline pending count
+      void api.knowledge.proposals
+        .list(project.id, { status: 'pending', limit: 1 })
+        .then((res) => {
+          syncedPendingCountRef.current = res.total;
+          setLocalPendingCount(res.total);
+        })
+        .catch(() => {});
     }
   }
 
-  async function handleDeleteBlock() {
-    if (!selectedSlug) return;
-    setDeletingBlock(true);
-    setBlockMsg(null);
-    try {
-      await api.contexts.delete(project.id, selectedSlug);
-      setSelectedSlug(null);
-      setIsNewBlock(false);
-      setBlockSlug('');
-      setBlockTitle('');
-      setBlockSummary('');
-      setBlockContent('');
-      setBlockTags('');
-      setBlockMsg({ type: 'success', text: '上下文块已删除' });
-      await loadContexts();
-    } catch (err) {
-      setBlockMsg({
-        type: 'error',
-        text: err instanceof ApiError ? err.message : '删除上下文块失败',
-      });
-    } finally {
-      setDeletingBlock(false);
-    }
-  }
-
-  function addRepo() {
-    setRepos((prev) => [
-      ...prev,
-      {
-        name: '',
-        role: '',
-        default_branch: 'main',
-        paths: {},
-        build_cmd: '',
-        test_cmd: '',
-      },
-    ]);
-  }
-
-  function updateRepo(idx: number, patch: Partial<RepoMapping>) {
-    setRepos((prev) =>
-      prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)),
-    );
-  }
-
-  function updateRepoPath(
-    idx: number,
-    os: 'macos' | 'windows' | 'linux',
-    value: string,
-  ) {
-    setRepos((prev) =>
-      prev.map((r, i) =>
-        i === idx ? { ...r, paths: { ...r.paths, [os]: value } } : r,
-      ),
-    );
-  }
-
-  function addRedline() {
-    const trimmed = redlineDraft.trim();
-    if (!trimmed) return;
-    setRedlines((prev) => [...prev, trimmed]);
-    setRedlineDraft('');
+  function clearAllFilters() {
+    setSearchInput('');
+    setDebouncedQuery('');
+    setRepoFilter('');
+    setTagFilter('');
+    setShowDeprecated(false);
   }
 
   return (
-    <div className="space-y-4">
-      {/* Sub-tab switcher */}
+    <div data-testid="project-knowledge-view" className="space-y-4 min-w-0 max-w-full">
+      {/* Sub-tab switcher: 知识库 (default) + 项目配置 (preserved) */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
         <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto bg-[#11161f] border border-[#232c3d] rounded-xl p-1 gap-1">
           <button
             type="button"
+            data-testid="kb-subtab-knowledge"
+            aria-pressed={subTab === 'knowledge'}
+            onClick={() => setSubTab('knowledge')}
+            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
+              subTab === 'knowledge'
+                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                : 'text-slate-400 hover:text-slate-200 border border-transparent'
+            }`}
+          >
+            <BookOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+            <span className="truncate">知识库</span>
+            {isAdmin && displayedPendingCount > 0 && (
+              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums">
+                {displayedPendingCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            data-testid="kb-subtab-config"
+            aria-pressed={subTab === 'config'}
             onClick={() => setSubTab('config')}
             className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
               subTab === 'config'
@@ -319,18 +385,6 @@ export function ProjectContextView({
             <Settings className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">项目配置</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('contexts')}
-            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              subTab === 'contexts'
-                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">上下文块</span>
-          </button>
         </div>
 
         <span className="font-mono text-xs text-slate-500 truncate">
@@ -338,568 +392,430 @@ export function ProjectContextView({
         </span>
       </div>
 
+      {/* Member read-only notice */}
       {!isAdmin && (
-        <div className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85">
-          只读模式：普通成员仅可查看授权项目的配置与上下文文档。
+        <div
+          data-testid="kb-member-readonly-banner"
+          className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85"
+        >
+          只读模式：普通成员仅可浏览项目知识库与项目配置，管理员负责编辑与提案审阅。
+        </div>
+      )}
+
+      {/* Soft new-proposal notification bar (AC-4: non-intrusive, never auto-wipes edits) */}
+      {isAdmin && subTab === 'knowledge' && hasNewProposalNotice && (
+        <div
+          data-testid="kb-new-proposals-banner"
+          className="px-3.5 py-2.5 rounded-xl bg-indigo-500/12 border border-indigo-400/40 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-100"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-indigo-300 shrink-0" />
+            <span>
+              发现新候选提案（当前待审{' '}
+              <strong className="font-mono">{pendingKnowledgeProposalsCount}</strong>{' '}
+              条），当前编辑与阅读状态已保留
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid="kb-refresh-proposals-btn"
+            onClick={handleSoftRefresh}
+            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-slate-950 font-semibold text-xs cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            点击刷新
+          </button>
         </div>
       )}
 
       {subTab === 'config' ? (
-        <div className="space-y-4">
-          {projectMsg && (
-            <div
-              className={`px-4 py-2.5 rounded-xl border text-xs flex items-center gap-2 ${
-                projectMsg.type === 'success'
-                  ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
-                  : 'bg-red-500/12 border-red-500/35 text-red-200'
-              }`}
-            >
-              {projectMsg.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0" />
-              )}
-              <span>{projectMsg.text}</span>
-            </div>
-          )}
-
-          {/* Basic Settings */}
-          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 space-y-4 min-w-0">
-            <h3 className="text-sm font-semibold text-slate-100">基础参数</h3>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">项目名称</label>
-                <input
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
-                />
-              </div>
-              <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">最大并发</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={16}
-                    value={maxConcurrency}
-                    onChange={(e) => setMaxConcurrency(Number(e.target.value) || 1)}
-                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">租约(分)</label>
-                  <input
-                    type="number"
-                    min={5}
-                    max={240}
-                    value={defaultLeaseMinutes}
-                    onChange={(e) =>
-                      setDefaultLeaseMinutes(Number(e.target.value) || 30)
-                    }
-                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">最大重试</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={10}
-                    value={maxRetries}
-                    onChange={(e) => setMaxRetries(Number(e.target.value))}
-                    className="w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs text-slate-400 mb-1">项目简介</label>
-              <textarea
-                rows={2}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
-              />
-            </div>
-          </section>
-
-          {/* Redlines */}
-          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 space-y-3 min-w-0">
-            <div className="flex items-center gap-2">
-              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-              <h3 className="text-sm font-semibold text-slate-100">
-                全局红线约束 (Redlines)
-              </h3>
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={redlineDraft}
-                onChange={(e) => setRedlineDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    addRedline();
-                  }
-                }}
-                placeholder="添加不可违背的项目约束..."
-                className="flex-1 min-w-0 min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
-              />
-              <button
-                type="button"
-                onClick={addRedline}
-                className="min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2636] border border-[#232c3d] text-xs text-slate-200 inline-flex items-center gap-1 cursor-pointer shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                添加
-              </button>
-            </div>
-            {redlines.length === 0 ? (
-              <p className="text-xs text-slate-500">暂未配置红线</p>
-            ) : (
-              <ul className="space-y-1.5">
-                {redlines.map((line, idx) => (
-                  <li
-                    key={idx}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-200"
-                  >
-                    <input
-                      value={line}
-                      onChange={(e) =>
-                        setRedlines((prev) =>
-                          prev.map((item, i) => (i === idx ? e.target.value : item)),
-                        )
-                      }
-                      className="flex-1 bg-transparent focus:outline-none text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRedlines((prev) => prev.filter((_, i) => i !== idx))
-                      }
-                      className="text-slate-500 hover:text-red-400 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-
-          {/* Multi-repo path mappings */}
-          <section className="bg-[#11161f] border border-[#232c3d] rounded-xl p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <GitFork className="w-4 h-4 text-sky-400" />
-                <h3 className="text-sm font-semibold text-slate-100">
-                  多仓库与跨平台路径映射 (Mac / Windows / Linux)
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={addRepo}
-                className="px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2636] border border-[#232c3d] text-xs text-sky-300 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                添加仓库
-              </button>
-            </div>
-
-            {repos.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">
-                暂无仓库映射，添加后 Worker 可自动获知不同系统下的路径与构建命令
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {repos.map((repo, idx) => (
-                  <div
-                    key={idx}
-                    className="p-4 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-3"
-                  >
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
-                        <input
-                          value={repo.name}
-                          onChange={(e) => updateRepo(idx, { name: e.target.value })}
-                          placeholder="仓库名 (如 word-atlas)"
-                          className="px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-xs font-mono text-slate-100 placeholder-slate-500"
-                        />
-                        <input
-                          value={repo.role}
-                          onChange={(e) => updateRepo(idx, { role: e.target.value })}
-                          placeholder="职责 (如 Electron 桌面客户端)"
-                          className="px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500"
-                        />
-                        <input
-                          value={repo.default_branch}
-                          onChange={(e) =>
-                            updateRepo(idx, { default_branch: e.target.value })
-                          }
-                          placeholder="默认分支 (main)"
-                          className="px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-xs font-mono text-slate-100 placeholder-slate-500"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setRepos((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        className="p-1.5 text-slate-500 hover:text-red-400 cursor-pointer shrink-0"
-                        title="移除仓库"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                      <div>
-                        <label className="block text-[10px] text-slate-500 mb-1">
-                          macOS 路径
-                        </label>
-                        <input
-                          value={repo.paths.macos ?? ''}
-                          onChange={(e) => updateRepoPath(idx, 'macos', e.target.value)}
-                          placeholder="/Users/..."
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-[11px] font-mono text-slate-200 placeholder-slate-600"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-slate-500 mb-1">
-                          Windows 路径
-                        </label>
-                        <input
-                          value={repo.paths.windows ?? ''}
-                          onChange={(e) =>
-                            updateRepoPath(idx, 'windows', e.target.value)
-                          }
-                          placeholder="C:\\Code\\..."
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-[11px] font-mono text-slate-200 placeholder-slate-600"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-slate-500 mb-1">
-                          Linux 路径
-                        </label>
-                        <input
-                          value={repo.paths.linux ?? ''}
-                          onChange={(e) => updateRepoPath(idx, 'linux', e.target.value)}
-                          placeholder="/home/..."
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-[11px] font-mono text-slate-200 placeholder-slate-600"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                      <div>
-                        <label className="block text-[10px] text-slate-500 mb-1">
-                          构建命令 (build_cmd)
-                        </label>
-                        <input
-                          value={repo.build_cmd ?? ''}
-                          onChange={(e) =>
-                            updateRepo(idx, { build_cmd: e.target.value })
-                          }
-                          placeholder="npm run build"
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-[11px] font-mono text-slate-200 placeholder-slate-600"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-[10px] text-slate-500 mb-1">
-                          测试命令 (test_cmd)
-                        </label>
-                        <input
-                          value={repo.test_cmd ?? ''}
-                          onChange={(e) =>
-                            updateRepo(idx, { test_cmd: e.target.value })
-                          }
-                          placeholder="npm test"
-                          className="w-full px-2.5 py-1.5 rounded-md bg-[#11161f] border border-[#232c3d] text-[11px] font-mono text-slate-200 placeholder-slate-600"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {isAdmin && (
-            <div className="flex items-center justify-between pt-2">
-              <div>
-                {!confirmDeleteProject ? (
+        <ProjectConfigSection
+          project={project}
+          isAdmin={isAdmin}
+          onProjectUpdated={onProjectUpdated}
+          onProjectDeleted={onProjectDeleted}
+        />
+      ) : (
+        /* Knowledge Base Split (Desktop lg:grid-cols-12) / Master-Detail Drill-Down (Mobile < lg) */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[560px] min-w-0 max-w-full">
+          {/* Left Navigation & L0-L3 Grouped List */}
+          <aside
+            data-testid="kb-left-pane"
+            className={`${
+              mobilePane === 'detail' ? 'hidden lg:flex' : 'flex'
+            } lg:col-span-4 min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl flex-col overflow-hidden`}
+          >
+            {/* Top actions: Admin Pending Proposals Entry + Admin New Button */}
+            <div className="p-3 border-b border-[#232c3d] space-y-2.5">
+              {isAdmin && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setConfirmDeleteProject(true)}
-                    className="px-3 py-2 rounded-lg text-xs text-red-400/80 hover:text-red-300 hover:bg-red-500/10 transition cursor-pointer"
+                    data-testid="kb-proposals-queue-btn"
+                    aria-pressed={rightMode === 'proposals'}
+                    onClick={handleOpenProposals}
+                    className={`flex-1 min-h-[44px] md:min-h-0 flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                      rightMode === 'proposals'
+                        ? 'bg-indigo-500/20 border-indigo-400/55 text-indigo-100'
+                        : 'bg-[#0b0e14] border-[#232c3d] text-slate-200 hover:bg-[#161c28]'
+                    }`}
                   >
-                    删除项目
-                  </button>
-                ) : (
-                  <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-red-500/12 border border-red-500/35 text-xs">
-                    <span className="text-red-200">
-                      确认删除 {project.name}？此操作不可撤销
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      <GitPullRequest className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">待审提案</span>
                     </span>
-                    <button
-                      type="button"
-                      onClick={handleDeleteProject}
-                      className="font-semibold text-red-300 hover:underline cursor-pointer"
-                    >
-                      确认删除
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteProject(false)}
-                      className="text-slate-400 hover:text-slate-200 cursor-pointer"
-                    >
-                      取消
-                    </button>
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                disabled={savingProject}
-                onClick={handleSaveProject}
-                className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
-              >
-                <Save className="w-3.5 h-3.5" />
-                {savingProject ? '保存中...' : '保存项目配置'}
-              </button>
-            </div>
-          )}
-        </div>
-      ) : (
-        /* Context Blocks Split Editor */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[540px] min-w-0">
-          {/* List sidebar */}
-          <div className="lg:col-span-4 min-w-0 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col overflow-hidden max-h-[340px] lg:max-h-none">
-            <div className="p-3 border-b border-[#232c3d] flex items-center justify-between gap-2">
-              <select
-                value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
-                className="flex-1 min-w-0 min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200"
-              >
-                <option value="all">全部分类</option>
-                {(Object.keys(CONTEXT_CATEGORY_LABELS) as ContextCategory[]).map(
-                  (cat) => (
-                    <option key={cat} value={cat}>
-                      {CONTEXT_CATEGORY_LABELS[cat]}
-                    </option>
-                  ),
-                )}
-              </select>
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={startNewBlock}
-                  className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-3 md:px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  新建
-                </button>
-              )}
-            </div>
-
-            <div className="flex-1 overflow-y-auto divide-y divide-[#232c3d]/70">
-              {loadingContexts ? (
-                <div className="py-10 flex justify-center text-slate-400">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                </div>
-              ) : contexts.length === 0 ? (
-                <div className="py-10 px-4 text-center text-xs text-slate-500">
-                  暂无上下文块，点击「新建」沉淀项目架构与测试规范
-                </div>
-              ) : (
-                contexts.map((ctx) => {
-                  const active = !isNewBlock && selectedSlug === ctx.slug;
-                  return (
-                    <button
-                      key={ctx.slug}
-                      type="button"
-                      onClick={() => selectBlock(ctx)}
-                      className={`w-full text-left p-3.5 transition cursor-pointer ${
-                        active
-                          ? 'bg-sky-500/12 border-l-2 border-l-sky-400'
-                          : 'hover:bg-[#161c28]'
+                    <span
+                      data-testid="kb-proposals-queue-badge"
+                      className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums shrink-0 ${
+                        displayedPendingCount > 0
+                          ? 'bg-indigo-400 text-slate-950'
+                          : 'bg-[#161c28] text-slate-400 border border-[#232c3d]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <span className="font-mono text-[11px] font-semibold text-sky-400 truncate">
-                          {ctx.slug}
-                        </span>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-slate-400 shrink-0">
-                          {CONTEXT_CATEGORY_LABELS[ctx.category]}
-                        </span>
-                      </div>
-                      <div className="text-xs font-medium text-slate-100 truncate">
-                        {ctx.title}
-                      </div>
-                      <div className="text-[11px] text-slate-500 line-clamp-2 mt-0.5">
-                        {ctx.summary}
-                      </div>
-                      <div className="mt-1.5 flex items-center justify-between gap-2">
-                        <div className="flex flex-wrap gap-1">
-                          {ctx.tags.slice(0, 3).map((t) => (
-                            <span
-                              key={t}
-                              className="text-[10px] px-1 py-0.2 rounded bg-[#0b0e14] text-slate-400"
-                            >
-                              #{t}
-                            </span>
-                          ))}
-                        </div>
-                        <span className="text-[10px] text-slate-600 shrink-0">
-                          {formatRelativeTime(ctx.updated_at)}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
+                      {displayedPendingCount}
+                    </span>
+                  </button>
 
-          {/* Markdown editor */}
-          <div className="lg:col-span-8 bg-[#11161f] border border-[#232c3d] rounded-xl p-5 flex flex-col gap-3.5">
-            {!isNewBlock && !selectedSlug ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
-                <BookOpen className="w-7 h-7 text-slate-600 mb-2" />
-                <p className="text-xs text-slate-400">
-                  在左侧选择一个上下文块查看/编辑，或点击「新建」
-                </p>
+                  <button
+                    type="button"
+                    data-testid="kb-new-entry-btn"
+                    onClick={handleStartCreate}
+                    className="min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold cursor-pointer shrink-0 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新建
+                  </button>
+                </div>
+              )}
+
+              {/* Debounced FTS5 Search Input */}
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  data-testid="kb-search-input"
+                  type="text"
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      setDebouncedQuery(searchInput.trim());
+                    }
+                  }}
+                  placeholder="FTS5 全文检索（支持中文短词、slug、标签）..."
+                  className="w-full min-h-[44px] md:min-h-0 pl-8 pr-8 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+                />
+                {searchInput && (
+                  <button
+                    type="button"
+                    data-testid="kb-search-clear-btn"
+                    onClick={() => {
+                      setSearchInput('');
+                      setDebouncedQuery('');
+                    }}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 min-h-[36px] min-w-[36px] md:min-h-0 md:min-w-0 inline-flex items-center justify-center p-1 text-slate-400 hover:text-slate-100 cursor-pointer"
+                    aria-label="清空搜索"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
-            ) : (
-              <>
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-slate-100">
-                    {isNewBlock ? '新建上下文块' : `编辑 ${selectedSlug}`}
-                  </h3>
-                  {isAdmin && !isNewBlock && selectedSlug && (
+
+              {/* Single-Repo Dropdown + Show Deprecated Switch */}
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  data-testid="kb-repo-filter"
+                  aria-label="按适用仓库筛选"
+                  value={repoFilter}
+                  onChange={(e) => setRepoFilter(e.target.value)}
+                  className="flex-1 min-w-[130px] min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                >
+                  <option value="">全部仓库</option>
+                  {repoOptions.map((r) => (
+                    <option key={r} value={r}>
+                      仓库: {r}
+                    </option>
+                  ))}
+                </select>
+
+                <label
+                  data-testid="kb-show-deprecated-label"
+                  className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-300 cursor-pointer select-none shrink-0"
+                >
+                  <input
+                    data-testid="kb-show-deprecated-toggle"
+                    type="checkbox"
+                    checked={showDeprecated}
+                    onChange={(e) => setShowDeprecated(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-[#2d394f] bg-[#11161f] accent-sky-400 cursor-pointer"
+                  />
+                  <span>显示已废弃</span>
+                </label>
+              </div>
+
+              {/* Tag Pills Filter Bar */}
+              {knownTags.length > 0 && (
+                <div
+                  data-testid="kb-tag-filter-bar"
+                  className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                >
+                  {knownTags.slice(0, 14).map((tag) => {
+                    const active = tagFilter === tag;
+                    return (
+                      <button
+                        key={tag}
+                        type="button"
+                        data-testid={`kb-tag-pill-${tag}`}
+                        aria-pressed={active}
+                        onClick={() => setTagFilter((cur) => (cur === tag ? '' : tag))}
+                        className={`min-h-[32px] md:min-h-0 px-2 py-0.5 rounded-full text-[11px] border transition cursor-pointer ${
+                          active
+                            ? 'bg-sky-500/20 border-sky-400/55 text-sky-200 font-medium'
+                            : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200 hover:border-[#2d394f]'
+                        }`}
+                      >
+                        #{tag}
+                      </button>
+                    );
+                  })}
+                  {hasActiveFilters && (
                     <button
                       type="button"
-                      disabled={deletingBlock}
-                      onClick={handleDeleteBlock}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-red-400 hover:bg-red-500/10 cursor-pointer"
+                      data-testid="kb-clear-filters-btn"
+                      onClick={clearAllFilters}
+                      className="min-h-[32px] md:min-h-0 px-2 py-0.5 rounded-full text-[11px] text-amber-300 hover:underline cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      删除
+                      清除筛选
                     </button>
                   )}
                 </div>
+              )}
+            </div>
 
-                {blockMsg && (
-                  <div
-                    className={`px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
-                      blockMsg.type === 'success'
-                        ? 'bg-emerald-500/12 border-emerald-500/35 text-emerald-200'
-                        : 'bg-red-500/12 border-red-500/35 text-red-200'
-                    }`}
-                  >
-                    {blockMsg.type === 'success' ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    )}
-                    <span>{blockMsg.text}</span>
-                  </div>
-                )}
+            {listError && (
+              <div className="mx-3 mt-3 px-3 py-2 rounded-lg bg-rose-500/12 border border-rose-500/35 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span className="break-words">{listError}</span>
+              </div>
+            )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Slug (唯一标识)
-                    </label>
-                    <input
-                      disabled={!isNewBlock}
-                      value={blockSlug}
-                      onChange={(e) => setBlockSlug(e.target.value)}
-                      placeholder="如 repo-map"
-                      className="w-full px-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 disabled:opacity-60 focus:outline-none focus:border-sky-500/70"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">分类</label>
-                    <select
-                      value={blockCategory}
-                      onChange={(e) =>
-                        setBlockCategory(e.target.value as ContextCategory)
-                      }
-                      className="w-full px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100"
-                    >
-                      {(Object.keys(CONTEXT_CATEGORY_LABELS) as ContextCategory[]).map(
-                        (cat) => (
-                          <option key={cat} value={cat}>
-                            {CONTEXT_CATEGORY_LABELS[cat]}
-                          </option>
-                        ),
-                      )}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      标签 (逗号分隔)
-                    </label>
-                    <input
-                      value={blockTags}
-                      onChange={(e) => setBlockTags(e.target.value)}
-                      placeholder="macos, audio, build"
-                      className="w-full px-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
-                    />
-                  </div>
+            {/* L0-L3 Grouped Knowledge List */}
+            <div
+              data-testid="kb-tier-list"
+              className="flex-1 overflow-y-auto divide-y divide-[#232c3d]/80"
+            >
+              {loadingCards ? (
+                <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                  检索知识库...
                 </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">标题</label>
-                  <input
-                    value={blockTitle}
-                    onChange={(e) => setBlockTitle(e.target.value)}
-                    placeholder="上下文块标题"
-                    className="w-full px-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    摘要 (供 Agent 按需检索索引)
-                  </label>
-                  <input
-                    value={blockSummary}
-                    onChange={(e) => setBlockSummary(e.target.value)}
-                    placeholder="一句话说明此文档涵盖的内容"
-                    className="w-full px-3 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 focus:outline-none focus:border-sky-500/70"
-                  />
-                </div>
-
-                <div className="flex-1 flex flex-col min-h-[260px]">
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Markdown 正文
-                  </label>
-                  <textarea
-                    value={blockContent}
-                    onChange={(e) => setBlockContent(e.target.value)}
-                    placeholder="# 标题&#10;编写面向 Agent 的精确事实、命令与约束..."
-                    className="flex-1 w-full px-3.5 py-2.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs font-mono text-slate-100 leading-relaxed focus:outline-none focus:border-sky-500/70 resize-y"
-                  />
-                </div>
-
-                {isAdmin && (
-                  <div className="flex justify-end pt-1">
+              ) : cards.length === 0 ? (
+                <div
+                  data-testid="kb-list-empty"
+                  className="py-12 px-4 text-center space-y-2"
+                >
+                  <p className="text-xs text-slate-400">
+                    {hasActiveFilters
+                      ? '没有匹配当前搜索或筛选条件的知识条目'
+                      : '暂无知识条目'}
+                  </p>
+                  {hasActiveFilters && (
                     <button
                       type="button"
-                      disabled={savingBlock}
-                      onClick={handleSaveBlock}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition cursor-pointer"
+                      onClick={clearAllFilters}
+                      className="min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-[#161c28] border border-[#232c3d] text-xs text-sky-300 cursor-pointer"
                     >
-                      <Save className="w-3.5 h-3.5" />
-                      {savingBlock ? '保存中...' : '保存上下文块'}
+                      重置筛选条件
                     </button>
-                  </div>
-                )}
-              </>
+                  )}
+                </div>
+              ) : (
+                tierGroups
+                  .filter((group) => group.cards.length > 0)
+                  .map(({ tier, cards: tierCards }) => (
+                    <div
+                      key={tier.id}
+                      data-testid={`kb-tier-group-${tier.id}`}
+                      className="min-w-0"
+                    >
+                      <div className="sticky top-0 z-10 px-3.5 py-2 bg-[#0e131b]/95 backdrop-blur-sm border-b border-[#232c3d]/70 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${tier.accentDot}`}
+                          />
+                          <span
+                            className={`text-[11px] font-semibold truncate ${tier.badgeText}`}
+                          >
+                            {tier.label}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-[#161c28] border border-[#232c3d] text-slate-400 tabular-nums shrink-0">
+                          {tierCards.length}
+                        </span>
+                      </div>
+
+                      <div className="divide-y divide-[#232c3d]/60">
+                        {tierCards.map((card) => {
+                          const active =
+                            rightMode === 'entry' &&
+                            !isCreating &&
+                            selectedSlug === card.slug;
+                          const kindMeta = KNOWLEDGE_KIND_META[card.kind];
+                          const prioMeta =
+                            PRIORITY_META[card.priority] ?? PRIORITY_META[2];
+                          return (
+                            <button
+                              key={card.slug}
+                              type="button"
+                              data-testid={`kb-card-${card.slug}`}
+                              onClick={() => handleSelectCard(card.slug)}
+                              className={`w-full min-h-[44px] text-left p-3.5 transition cursor-pointer ${
+                                active
+                                  ? 'bg-sky-500/12 border-l-2 border-l-sky-400'
+                                  : 'hover:bg-[#161c28]'
+                              } ${card.status === 'deprecated' ? 'opacity-70' : ''}`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5 mb-1">
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="font-mono text-[11px] font-semibold text-sky-400 truncate">
+                                    {card.slug}
+                                  </span>
+                                  {card.status === 'deprecated' && (
+                                    <span className="text-[9px] px-1 py-0.2 rounded bg-zinc-500/20 border border-zinc-500/40 text-zinc-300 shrink-0">
+                                      已废弃
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <span
+                                    className={`font-mono text-[9px] font-semibold px-1 py-0.2 rounded border ${prioMeta.bg} ${prioMeta.border} ${prioMeta.text}`}
+                                  >
+                                    {prioMeta.label}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.2 rounded border ${kindMeta.bg} ${kindMeta.border} ${kindMeta.text}`}
+                                  >
+                                    {kindMeta.label}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="text-xs font-medium text-slate-100 truncate">
+                                {card.title}
+                              </div>
+
+                              <div className="text-[11px] text-slate-400 line-clamp-2 mt-0.5 break-words">
+                                {debouncedQuery && card.snippet
+                                  ? card.snippet
+                                  : card.one_liner || card.summary}
+                              </div>
+
+                              <div className="mt-1.5 flex items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                                  {card.applies_to.repos.slice(0, 1).map((r) => (
+                                    <span
+                                      key={r}
+                                      className="font-mono text-[10px] px-1 py-0.2 rounded bg-[#0b0e14] border border-[#232c3d] text-sky-300/90 truncate max-w-[110px]"
+                                    >
+                                      {r}
+                                    </span>
+                                  ))}
+                                  {card.tags.slice(0, 2).map((t) => (
+                                    <span
+                                      key={t}
+                                      className="text-[10px] px-1 py-0.2 rounded bg-[#0b0e14] text-slate-400 truncate max-w-[90px]"
+                                    >
+                                      #{t}
+                                    </span>
+                                  ))}
+                                </div>
+                                <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                                  v{card.version} · {formatRelativeTime(card.updated_at)}
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))
+              )}
+            </div>
+          </aside>
+
+          {/* Right Detail / Proposal Review Workspace */}
+          <section
+            data-testid="kb-right-pane"
+            className={`${
+              mobilePane === 'list' ? 'hidden lg:flex' : 'flex'
+            } lg:col-span-8 min-w-0 max-w-full bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 flex-col overflow-hidden`}
+          >
+            {isAdmin && rightMode === 'proposals' ? (
+              <KnowledgeProposalPanel
+                project={project}
+                isAdmin={isAdmin}
+                proposals={proposals}
+                statusFilter={proposalStatusFilter}
+                onStatusFilterChange={(nextStatus) => {
+                  setProposalStatusFilter(nextStatus);
+                  void loadProposals(nextStatus);
+                }}
+                loading={loadingProposals}
+                selectedProposalId={selectedProposalId}
+                onSelectProposal={setSelectedProposalId}
+                onSelectTask={onSelectTask}
+                onReviewed={(result) => {
+                  void loadProposals();
+                  void loadCards();
+                  if (result.applied_context && selectedSlug === result.applied_context.slug) {
+                    setSelectedBlock(result.applied_context);
+                  }
+                  onKnowledgeMutated?.();
+                }}
+                onBackToKnowledgeList={() => setMobilePane('list')}
+              />
+            ) : (
+              <KnowledgeEntryDetail
+                project={project}
+                isAdmin={isAdmin}
+                block={selectedBlock}
+                loadingBlock={loadingBlock}
+                isCreating={isCreating}
+                onSelectTask={onSelectTask}
+                onSelectTag={(tag) => {
+                  setTagFilter(tag);
+                  setMobilePane('list');
+                }}
+                onSelectSlug={(targetSlug) => {
+                  setShowDeprecated(true);
+                  handleSelectCard(targetSlug);
+                }}
+                onSaved={(saved) => {
+                  setIsCreating(false);
+                  setSelectedSlug(saved.slug);
+                  setSelectedBlock(saved);
+                  void loadCards();
+                  onKnowledgeMutated?.();
+                }}
+                onDeleted={(deletedSlug) => {
+                  if (selectedSlug === deletedSlug) {
+                    setSelectedSlug(null);
+                    setSelectedBlock(null);
+                  }
+                  setMobilePane('list');
+                  void loadCards();
+                  onKnowledgeMutated?.();
+                }}
+                onCancelCreate={() => {
+                  setIsCreating(false);
+                  if (!selectedSlug && cards[0]) {
+                    setSelectedSlug(cards[0].slug);
+                    void loadBlockDetail(cards[0].slug);
+                  }
+                }}
+                onMobileBack={() => setMobilePane('list')}
+              />
             )}
-          </div>
+          </section>
         </div>
       )}
     </div>
