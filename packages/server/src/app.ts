@@ -1451,6 +1451,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(webhookDispatcher.deleteGlobalConfig(c.get('actor')));
   });
 
+  app.post('/api/webhooks/human-execution/test', requireAuth, async (c) => {
+    return c.json(await webhookDispatcher.testGlobalWebhook(c.get('actor')));
+  });
+
   app.get('/api/webhooks/human-execution/deliveries', requireAuth, (c) => {
     const limitRaw = c.req.query('limit');
     const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
@@ -1480,6 +1484,12 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.delete('/api/projects/:id/webhook-config', requireAuth, (c) => {
     return c.json(webhookDispatcher.deleteProjectConfig(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.post('/api/projects/:id/webhook-config/test', requireAuth, async (c) => {
+    return c.json(
+      await webhookDispatcher.testProjectWebhook(requireParam(c, 'id'), c.get('actor')),
+    );
   });
 
   // Executions (static human batch-start route registered before :executionId)
@@ -1855,7 +1865,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   // --- Static Web UI + SPA fallback ---
   // Serves index.html for all unified navigation SPA routes:
   // - Standalone top-level modules: /knowledge, /pipelines
-  // - Product Workbench: /, /workspace/*, /submissions, /device-test, /users, /tokens,
+  // - Product Workbench: /, /workspace/*, /submissions, /device-test, /users, /tokens, /webhooks,
   //   /tasks/:key, /projects/:projectId/tasks/:key
   // - Test Hub: /test-hub, /test-hub/runs, /test-hub/runs/:testTaskId,
   //   /test-hub/human-queue, /test-hub/suites, /test-hub/suites/:suiteId

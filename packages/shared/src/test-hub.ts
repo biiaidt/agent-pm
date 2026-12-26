@@ -122,9 +122,50 @@ const HttpWebhookUrlSchema = z
     }
   }, 'Webhook url must be a valid http:// or https:// URL');
 
+const SAFE_STATIC_PATH_SEGMENT_RE = /^[a-z][a-z0-9-]{0,15}$/;
+
+/**
+ * Masks sensitive credentials, path tokens (e.g., Orca Copy URLs), query params, and fragments
+ * while retaining the origin and harmless leading static route prefixes for human recognition.
+ */
+export function maskWebhookUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    const origin = `${parsed.protocol}//${parsed.host}`;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    let maskedPath = '';
+    if (segments.length > 0) {
+      const maskedSegments = segments.map((seg, idx) => {
+        const isLast = idx === segments.length - 1;
+        const isSafeLeadingPrefix =
+          !isLast &&
+          idx < 2 &&
+          SAFE_STATIC_PATH_SEGMENT_RE.test(seg) &&
+          !/\d{4,}/.test(seg);
+        if (isSafeLeadingPrefix) {
+          return seg;
+        }
+        if (isLast && seg.length >= 8) {
+          return `****${seg.slice(-4)}`;
+        }
+        return '****';
+      });
+      maskedPath = `/${maskedSegments.join('/')}`;
+    }
+    const maskedQuery = parsed.search ? '?...' : '';
+    return `${origin}${maskedPath}${maskedQuery}`;
+  } catch {
+    return '****';
+  }
+}
+
 export const UpsertHumanWebhookConfigSchema = z.object({
   enabled: z.boolean().default(true),
-  url: HttpWebhookUrlSchema.default(''),
+  url: HttpWebhookUrlSchema.optional(),
+  clear_url: z.boolean().optional(),
   token: z.string().max(2000).optional(),
   clear_token: z.boolean().optional(),
   headers: z
@@ -164,11 +205,46 @@ export interface HumanExecutionWebhookPayload {
   actor_name?: string;
 }
 
+export interface WebhookTestPingPayload {
+  event_type: 'webhook.test_ping';
+  event_id: string;
+  event_key: string;
+  scope: 'global' | 'project';
+  project_id: string | null;
+  project_name?: string;
+  test: true;
+  config_source: HumanWebhookConfigSource;
+  triggered_at: string;
+  actor_role?: string;
+  actor_name?: string;
+  message: string;
+}
+
+export interface WebhookTestPingResultDTO {
+  delivery_id: string;
+  event_id: string;
+  event_type: 'webhook.test_ping';
+  scope: 'global' | 'project';
+  project_id: string | null;
+  status: HumanWebhookDeliveryStatus;
+  http_status: number | null;
+  duration_ms: number;
+  source: HumanWebhookConfigSource;
+  target_url: string | null;
+  response_preview: string | null;
+  error_message: string | null;
+  triggered_at: string;
+  completed_at: string;
+}
+
 export interface HumanWebhookConfigDTO {
   scope: 'global' | 'project';
   project_id: string | null;
   enabled: boolean;
+  /** Masked URL preview (never returns plaintext secret URL). */
   url: string | null;
+  has_url: boolean;
+  url_masked: string | null;
   has_token: boolean;
   token_preview: string | null;
   header_names: string[];
@@ -180,24 +256,36 @@ export interface HumanWebhookConfigDTO {
   updated_at: string | null;
 }
 
+export interface GlobalWebhookConfigResponse {
+  override: HumanWebhookConfigDTO | null;
+  env_default: HumanWebhookConfigDTO;
+  effective: HumanWebhookConfigDTO;
+}
+
+export interface ProjectWebhookConfigResponse {
+  project_id: string;
+  override: HumanWebhookConfigDTO | null;
+  effective: HumanWebhookConfigDTO;
+}
+
 export interface HumanWebhookDeliveryDTO {
   id: string;
   event_id: string;
   event_key: string;
-  event_type: HumanExecutionWebhookEventType;
-  project_id: string;
+  event_type: HumanExecutionWebhookEventType | 'webhook.test_ping' | string;
+  project_id: string | null;
   test_task_id: string | null;
   test_run_id: string;
   execution_id: string;
   case_key: string;
-  human_stage: HumanStage | 'resumed';
+  human_stage: HumanStage | 'resumed' | string;
   target_url: string | null;
   config_source: HumanWebhookConfigSource;
   status: HumanWebhookDeliveryStatus;
   http_status: number | null;
   duration_ms: number | null;
   error_message: string | null;
-  payload: HumanExecutionWebhookPayload;
+  payload: HumanExecutionWebhookPayload | WebhookTestPingPayload | Record<string, unknown>;
   triggered_at: string;
   dispatched_at: string | null;
   completed_at: string | null;

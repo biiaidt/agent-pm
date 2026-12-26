@@ -23,6 +23,7 @@ export type ActiveNavLeafId =
   | 'submissions'
   | 'users'
   | 'tokens'
+  | 'webhooks'
   | 'test_runs'
   | 'test_human_queue'
   | 'test_suites';
@@ -66,6 +67,8 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
       return 'users';
     case 'tokens':
       return 'tokens';
+    case 'webhooks':
+      return 'webhooks';
     case 'task_detail':
     case 'workspace':
     default:
@@ -113,6 +116,8 @@ export function resolveActiveNavLeaf(params: {
       return 'users';
     case 'tokens':
       return 'tokens';
+    case 'webhooks':
+      return 'webhooks';
     case 'cockpit':
     default:
       return 'cockpit';
@@ -132,6 +137,7 @@ export function resolveParentGroupForLeaf(
     case 'pipelines':
     case 'users':
     case 'tokens':
+    case 'webhooks':
       return null;
     case 'cockpit':
     case 'device_test':
@@ -157,7 +163,8 @@ export function resolveParentGroupForRoute(
     route.view === 'knowledge' ||
     route.view === 'pipelines' ||
     route.view === 'users' ||
-    route.view === 'tokens'
+    route.view === 'tokens' ||
+    route.view === 'webhooks'
   ) {
     return null;
   }

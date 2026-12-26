@@ -27,8 +27,14 @@ import type {
   DeleteTestRunResponse,
   DerivedSuitePreviewDTO,
   FailureHandoffDTO,
+  GlobalWebhookConfigResponse,
   HumanQueueResponse,
   HumanStage,
+  HumanWebhookConfigDTO,
+  HumanWebhookDeliveryDTO,
+  ProjectWebhookConfigResponse,
+  UpsertHumanWebhookConfigInput,
+  WebhookTestPingResultDTO,
   ImportTestSuiteInput,
   ImportTestSuitesInput,
   KnowledgeKind,
@@ -1053,6 +1059,73 @@ export const api = {
       request<WorkflowPipelineDetailResponse>(
         `/api/pipelines/${encodeURIComponent(pipelineId)}/cancel`,
         { method: 'POST', body: input },
+      ),
+  },
+
+  webhooks: {
+    getGlobalConfig: () =>
+      request<GlobalWebhookConfigResponse>('/api/webhooks/human-execution/config'),
+
+    upsertGlobalConfig: (input: UpsertHumanWebhookConfigInput) =>
+      request<HumanWebhookConfigDTO>('/api/webhooks/human-execution/config', {
+        method: 'PUT',
+        body: input,
+      }),
+
+    deleteGlobalConfig: () =>
+      request<{ deleted: boolean; effective: HumanWebhookConfigDTO }>(
+        '/api/webhooks/human-execution/config',
+        { method: 'DELETE' },
+      ),
+
+    testGlobal: () =>
+      request<WebhookTestPingResultDTO>('/api/webhooks/human-execution/test', {
+        method: 'POST',
+        body: {},
+      }),
+
+    getProjectConfig: (projectId: string) =>
+      request<ProjectWebhookConfigResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/webhook-config`,
+      ),
+
+    upsertProjectConfig: (projectId: string, input: UpsertHumanWebhookConfigInput) =>
+      request<HumanWebhookConfigDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/webhook-config`,
+        {
+          method: 'PUT',
+          body: input,
+        },
+      ),
+
+    deleteProjectConfig: (projectId: string) =>
+      request<{ deleted: boolean; effective: HumanWebhookConfigDTO }>(
+        `/api/projects/${encodeURIComponent(projectId)}/webhook-config`,
+        { method: 'DELETE' },
+      ),
+
+    testProject: (projectId: string) =>
+      request<WebhookTestPingResultDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/webhook-config/test`,
+        {
+          method: 'POST',
+          body: {},
+        },
+      ),
+
+    listDeliveries: (params?: {
+      project_id?: string;
+      execution_id?: string;
+      status?: string;
+      limit?: number;
+    }) =>
+      request<{ items: HumanWebhookDeliveryDTO[] }>(
+        `/api/webhooks/human-execution/deliveries${buildQuery({
+          project_id: params?.project_id,
+          execution_id: params?.execution_id,
+          status: params?.status,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+        })}`,
       ),
   },
 };

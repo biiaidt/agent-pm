@@ -166,7 +166,8 @@ cp -R skills/agent-pm-ticket ~/.hermes/skills/productivity/
   - `AGENTPM_HUMAN_WEBHOOK_HEADERS_JSON`：可选附加请求头 JSON（如 `{"X-Webhook-Secret":"..."}`）
   - `AGENTPM_HUMAN_WEBHOOK_TIMEOUT_MS`：单次推送超时（默认 `4500`，硬上限 `<= 5000`）
   - `AGENTPM_HUMAN_WEBHOOK_DEDUPE_WINDOW_MS`：同事件幂等去重窗口（默认 `5000`，范围 `0..60000`）
-- **配置优先级**：项目级 DB 覆盖（`PUT /api/projects/:id/webhook-config`）> 全局 DB 覆盖（`PUT /api/webhooks/human-execution/config`）> 环境变量；查询接口仅返回脱敏状态（`has_token` / `token_preview` / `header_names`），严禁明文回显凭据。
+- **配置优先级与脱敏保存**：项目级 DB 覆盖（`PUT /api/projects/:id/webhook-config`）> 全局 DB 覆盖（`PUT /api/webhooks/human-execution/config`）> 环境变量；Web 控制台提供「Webhook 设置」页面（`/webhooks`），编辑其他字段留空 URL 时保留已保存密文，查询/保存接口仅返回脱敏地址与状态（`url_masked` / `has_url` / `has_token` / `token_preview` / `header_names`），严禁明文回显凭据。
+- **一键测试推送（APM-39）**：支持受控探测接口 `POST /api/projects/:id/webhook-config/test` 与 `POST /api/webhooks/human-execution/test`，仅基于已落库/环境变量生效配置发起短超时（`<= 5000ms`）`webhook.test_ping` 探测，返回真实 `status` / `http_status` / `duration_ms` / `delivery_id` 并同步落库审计。
 - **投递审计与兜底**：所有投递记录持久化于 `webhook_deliveries`（`GET /api/webhooks/human-execution/deliveries`），且推送状态/错误摘要实时暴露于 `get_human_test_queue` 与 `get_project_snapshot.waiting_human_executions`，单次推送超时或失败绝不影响核心状态机落库。
 
 ## 公网部署（Docker Compose + Nginx HTTPS）
