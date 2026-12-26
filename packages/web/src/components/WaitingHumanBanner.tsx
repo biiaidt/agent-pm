@@ -7,9 +7,7 @@ import {
   CheckSquare,
   Clock,
   ExternalLink,
-  Eye,
   Hand,
-  Image as ImageIcon,
   Loader2,
   PauseCircle,
   Play,
@@ -40,7 +38,9 @@ import {
   HUMAN_WEBHOOK_STATUS_META,
 } from '../utils';
 import { FormattedText } from './FormattedText';
+import { HumanArtifactList } from './HumanArtifactList';
 import type { LightboxImageItem } from './ImageLightbox';
+import { resolveHumanTaskArtifacts } from '../humanArtifacts';
 
 interface ManualSignoffDraft {
   status: TestCheckpointResultStatus | '';
@@ -100,44 +100,11 @@ export function HumanTaskCard({
     [exec],
   );
 
-  const imageItems: LightboxImageItem[] = useMemo(() => {
-    const list: LightboxImageItem[] = [];
-    const seenSrc = new Set<string>();
-    const ids = item.waiting_artifact_ids?.length > 0 ? item.waiting_artifact_ids : item.artifact_ids;
-    for (const artId of ids) {
-      const art = artifactsById.get(artId);
-      if (art) {
-        const isImage =
-          art.mime_type.startsWith('image/') ||
-          art.kind === 'screenshot' ||
-          art.kind === 'storyboard';
-        if (isImage && !seenSrc.has(art.download_url)) {
-          seenSrc.add(art.download_url);
-          list.push({
-            id: art.id,
-            src: art.download_url,
-            filename: art.filename,
-            kindLabel: '人工配合截图 / 二维码',
-            sizeBytes: art.size_bytes,
-          });
-        }
-      }
-    }
-    if (list.length === 0 && item.artifact_urls.length > 0) {
-      item.artifact_urls.forEach((url, idx) => {
-        if (!seenSrc.has(url)) {
-          seenSrc.add(url);
-          list.push({
-            id: ids[idx],
-            src: url,
-            filename: `human-step-${idx + 1}.png`,
-            kindLabel: '人工配合截图 / 二维码',
-          });
-        }
-      });
-    }
-    return list;
-  }, [item, artifactsById]);
+  const resolvedArtifacts = useMemo(
+    () => resolveHumanTaskArtifacts(item, artifactsById),
+    [item, artifactsById],
+  );
+  const hasVisibleArtifacts = resolvedArtifacts.all.length > 0;
 
   const pausedDuration = item.paused_at ? formatElapsedClock(item.paused_at, nowTick) : '00:00';
   const startingElapsed = formatElapsedClock(item.human_started_at ?? item.paused_at, nowTick);
@@ -455,9 +422,7 @@ export function HumanTaskCard({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 min-w-0">
         <div
           className={`${
-            imageItems.length > 0 && stage !== 'awaiting_start'
-              ? 'lg:col-span-7'
-              : 'lg:col-span-12'
+            hasVisibleArtifacts ? 'lg:col-span-7' : 'lg:col-span-12'
           } space-y-2 min-w-0`}
         >
           <div className="text-[11px] font-semibold text-amber-200 uppercase tracking-wider">
@@ -476,56 +441,15 @@ export function HumanTaskCard({
           </div>
         </div>
 
-        {/* Inline QR / Screenshot Preview (shown once ready / refreshing / revoked if present) */}
-        {imageItems.length > 0 && stage !== 'awaiting_start' && (
-          <div className="lg:col-span-5 space-y-2 min-w-0">
-            <div className="text-[11px] font-semibold text-sky-300 flex items-center gap-1.5">
-              <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                最新实操画面 / 二维码 ({imageItems.length} 张 · 点击全屏放大)
-              </span>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
-              {imageItems.map((img, idx) => (
-                <button
-                  key={img.id ?? `${img.filename}-${idx}`}
-                  type="button"
-                  disabled={isRevoked}
-                  data-testid={`waiting-human-qr-thumb-${idx}`}
-                  onClick={() => {
-                    if (!isRevoked) onOpenImageGallery(imageItems, idx);
-                  }}
-                  className={`group relative w-full rounded-xl overflow-hidden border bg-black/75 text-left min-h-[44px] ${
-                    isRevoked || stage === 'refresh_requested'
-                      ? 'border-slate-700 opacity-50 cursor-not-allowed'
-                      : 'border-sky-400/50 hover:border-sky-300 cursor-zoom-in'
-                  }`}
-                >
-                  <img
-                    src={img.src}
-                    alt={img.filename}
-                    className="w-full max-h-56 object-contain mx-auto p-2"
-                  />
-                  {stage === 'refresh_requested' && (
-                    <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center">
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-cyan-500/20 border border-cyan-400/55 text-xs font-semibold text-cyan-200">
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        正在生成新图...
-                      </span>
-                    </div>
-                  )}
-                  <div className="px-3 py-2 bg-[#11161f]/95 border-t border-[#232c3d] flex items-center justify-between gap-2 min-h-[44px]">
-                    <span className="font-mono text-[11px] text-slate-200 truncate">
-                      {img.filename}
-                    </span>
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 shrink-0 whitespace-nowrap">
-                      <Eye className="w-3.5 h-3.5" />
-                      放大查看
-                    </span>
-                  </div>
-                </button>
-              ))}
-            </div>
+        {/* Categorized Attachment Cards: image/* preview, text inline preview, binary download */}
+        {hasVisibleArtifacts && (
+          <div className="lg:col-span-5 min-w-0">
+            <HumanArtifactList
+              grouped={resolvedArtifacts}
+              stage={stage}
+              isRevoked={isRevoked}
+              onOpenImageGallery={onOpenImageGallery}
+            />
           </div>
         )}
       </div>

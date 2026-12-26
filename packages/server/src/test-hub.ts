@@ -38,6 +38,7 @@ import {
   type DerivedSuitePreviewDTO,
   type FrozenTestCheckpoint,
   type HumanActionType,
+  type HumanExecutionArtifactDTO,
   type HumanExecutionWebhookEventType,
   type HumanExecutionWebhookPayload,
   type HumanOutcome,
@@ -195,6 +196,16 @@ const ALLOWED_TEST_ARTIFACT_TEXT_EXTS = new Set([
   '.trace',
   '.html',
 ]);
+const ALLOWED_TEST_ARTIFACT_BINARY_EXTS = new Set([
+  '.zip',
+  '.apk',
+  '.ipa',
+  '.dmg',
+  '.pdf',
+  '.gz',
+  '.tgz',
+  '.tar',
+]);
 const EXT_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -206,6 +217,7 @@ const EXT_MIME: Record<string, string> = {
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
   '.mkv': 'video/x-matroska',
+  '.txt': 'text/plain',
   '.json': 'application/json',
   '.md': 'text/markdown',
   '.csv': 'text/csv',
@@ -213,6 +225,14 @@ const EXT_MIME: Record<string, string> = {
   '.yaml': 'application/x-yaml',
   '.yml': 'application/x-yaml',
   '.html': 'text/plain',
+  '.zip': 'application/zip',
+  '.apk': 'application/vnd.android.package-archive',
+  '.ipa': 'application/octet-stream',
+  '.dmg': 'application/x-apple-diskimage',
+  '.pdf': 'application/pdf',
+  '.gz': 'application/gzip',
+  '.tgz': 'application/gzip',
+  '.tar': 'application/x-tar',
 };
 
 // --- Small helpers ---
@@ -573,6 +593,93 @@ function toTestArtifactDTO(row: Row): TestArtifactDTO {
     download_url: `/api/test-artifacts/${String(row.id)}`,
     created_at: String(row.created_at),
   };
+}
+
+function toHumanExecutionArtifactDTO(src: Row | TestArtifactDTO): HumanExecutionArtifactDTO {
+  const id = String(src.id);
+  const filename = String(src.filename);
+  const kind = String(src.kind) as TestArtifactKind;
+  const mimeType = String(src.mime_type);
+  const sizeBytes = Number(src.size_bytes);
+  const downloadUrl = `/api/test-artifacts/${id}`;
+  const mappedKind = kind === 'log' || kind === 'report_json' ? 'test_log' : 'other';
+  const isText = isTextArtifact(filename, mimeType, mappedKind);
+  return {
+    id,
+    filename,
+    kind,
+    mime_type: mimeType,
+    size_bytes: sizeBytes,
+    download_url: downloadUrl,
+    content_url: isText ? `${downloadUrl}/content` : null,
+    created_at: src.created_at ? String(src.created_at) : undefined,
+  };
+}
+
+function loadHumanArtifactMetadata(
+  db: Db,
+  execIds: string[],
+  extraArtifactIds: string[] = [],
+): {
+  byId: Map<string, HumanExecutionArtifactDTO>;
+  idsByExecId: Map<string, string[]>;
+} {
+  const byId = new Map<string, HumanExecutionArtifactDTO>();
+  const idsByExecId = new Map<string, string[]>();
+  const uniqueExecIds = Array.from(new Set(execIds.filter(Boolean)));
+  const uniqueExtraIds = Array.from(new Set(extraArtifactIds.filter(Boolean)));
+  if (uniqueExecIds.length === 0 && uniqueExtraIds.length === 0) {
+    return { byId, idsByExecId };
+  }
+
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (uniqueExecIds.length > 0) {
+    clauses.push(`execution_id IN (${uniqueExecIds.map(() => '?').join(',')})`);
+    params.push(...uniqueExecIds);
+  }
+  if (uniqueExtraIds.length > 0) {
+    clauses.push(`id IN (${uniqueExtraIds.map(() => '?').join(',')})`);
+    params.push(...uniqueExtraIds);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT id, execution_id, kind, filename, mime_type, size_bytes, created_at
+       FROM test_artifacts
+       WHERE ${clauses.join(' OR ')}
+       ORDER BY created_at ASC`,
+    )
+    .all(...params) as Row[];
+
+  for (const row of rows) {
+    const dto = toHumanExecutionArtifactDTO(row);
+    byId.set(dto.id, dto);
+    if (row.execution_id) {
+      const eid = String(row.execution_id);
+      const list = idsByExecId.get(eid) ?? [];
+      list.push(dto.id);
+      idsByExecId.set(eid, list);
+    }
+  }
+  return { byId, idsByExecId };
+}
+
+function resolveArtifactsForIds(
+  ids: string[],
+  byId: Map<string, HumanExecutionArtifactDTO>,
+): HumanExecutionArtifactDTO[] {
+  const result: HumanExecutionArtifactDTO[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    const dto = byId.get(id);
+    if (dto) {
+      seen.add(id);
+      result.push(dto);
+    }
+  }
+  return result;
 }
 
 function normSha256(val?: string): string | null {
@@ -2768,11 +2875,17 @@ export class TestHubService {
       .prepare('SELECT * FROM test_artifacts WHERE run_id = ? ORDER BY created_at ASC')
       .all(baseRun.id) as Row[]).map(toTestArtifactDTO);
     const artifactUrlsByExecId = new Map<string, string[]>();
+    const humanArtifactById = new Map<string, HumanExecutionArtifactDTO>();
+    const artIdsByExecId = new Map<string, string[]>();
     for (const art of artifacts) {
+      humanArtifactById.set(art.id, toHumanExecutionArtifactDTO(art));
       if (art.execution_id) {
         const list = artifactUrlsByExecId.get(art.execution_id) ?? [];
         list.push(art.download_url);
         artifactUrlsByExecId.set(art.execution_id, list);
+        const idList = artIdsByExecId.get(art.execution_id) ?? [];
+        idList.push(art.id);
+        artIdsByExecId.set(art.execution_id, idList);
       }
     }
 
@@ -2805,7 +2918,12 @@ export class TestHubService {
           const waitArtIds =
             e.waiting_artifact_ids.length > 0
               ? Array.from(new Set(e.waiting_artifact_ids))
-              : Array.from(new Set(e.artifact_ids));
+              : Array.from(
+                  new Set([
+                    ...e.artifact_ids,
+                    ...(artIdsByExecId.get(e.id) ?? []),
+                  ]),
+                );
           const stageVal: HumanStage = e.human_stage ?? 'awaiting_action';
           waitingHumanExecutions.push({
             project_id: baseRun.project_id,
@@ -2831,6 +2949,7 @@ export class TestHubService {
             waiting_artifact_ids: waitArtIds,
             artifact_ids: waitArtIds,
             artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+            artifacts: resolveArtifactsForIds(waitArtIds, humanArtifactById),
             human_refresh_count: e.human_refresh_count,
             paused_at: e.paused_at,
             human_started_at: e.human_started_at,
@@ -3661,7 +3780,11 @@ export class TestHubService {
   getTestExecution(
     executionId: string,
     actor: AuthActor,
-  ): { execution: TestExecutionDTO; run_status: TestRunStatus } {
+  ): {
+    execution: TestExecutionDTO;
+    run_status: TestRunStatus;
+    artifacts: HumanExecutionArtifactDTO[];
+  } {
     assertRole(actor, RUN_STATUS_ROLES);
     const e = this.requireExecutionRow(executionId);
     assertProjectAccess(actor, String(e.project_id));
@@ -3669,9 +3792,25 @@ export class TestHubService {
     const stageRow = this.db
       .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
       .get(String(run.id), String(e.stage_key)) as { name: string } | undefined;
+    const dto = toExecutionDTO(e, String(run.test_task_id), Date.now(), stageRow?.name);
+    const { byId, idsByExecId } = loadHumanArtifactMetadata(
+      this.db,
+      [dto.id],
+      [...dto.waiting_artifact_ids, ...dto.artifact_ids],
+    );
+    const orderedIds = Array.from(
+      new Set([
+        ...dto.waiting_artifact_ids,
+        ...dto.artifact_ids,
+        ...(idsByExecId.get(dto.id) ?? []),
+      ]),
+    );
+    const artifacts = resolveArtifactsForIds(orderedIds, byId);
+    dto.artifacts = artifacts;
     return {
-      execution: toExecutionDTO(e, String(run.test_task_id), Date.now(), stageRow?.name),
+      execution: dto,
       run_status: String(run.status) as TestRunStatus,
+      artifacts,
     };
   }
 
@@ -4018,10 +4157,20 @@ export class TestHubService {
         executions.push(dto);
 
         const baseRun = toTestRunDTO(run);
+        const { byId: startArtById, idsByExecId: startArtIdsByExec } = loadHumanArtifactMetadata(
+          this.db,
+          [dto.id],
+          [...dto.waiting_artifact_ids, ...dto.artifact_ids],
+        );
         const waitArtIds =
           dto.waiting_artifact_ids.length > 0
             ? Array.from(new Set(dto.waiting_artifact_ids))
-            : Array.from(new Set(dto.artifact_ids));
+            : Array.from(
+                new Set([
+                  ...dto.artifact_ids,
+                  ...(startArtIdsByExec.get(dto.id) ?? []),
+                ]),
+              );
         items.push({
           project_id: baseRun.project_id,
           project_name: projectName,
@@ -4046,6 +4195,7 @@ export class TestHubService {
           waiting_artifact_ids: waitArtIds,
           artifact_ids: waitArtIds,
           artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+          artifacts: resolveArtifactsForIds(waitArtIds, startArtById),
           human_refresh_count: dto.human_refresh_count,
           paused_at: dto.paused_at,
           human_started_at: dto.human_started_at,
@@ -4628,22 +4778,16 @@ export class TestHubService {
 
     const authorizedRows = rows.filter((row) => hasProjectAccess(actor, String(row.project_id)));
     const execIds = authorizedRows.map((r) => String(r.id));
-    const artIdsByExecId = new Map<string, string[]>();
-    if (execIds.length > 0) {
-      const ph = execIds.map(() => '?').join(',');
-      const artRows = this.db
-        .prepare(
-          `SELECT id, execution_id FROM test_artifacts WHERE execution_id IN (${ph}) ORDER BY created_at ASC`,
-        )
-        .all(...execIds) as Row[];
-      for (const a of artRows) {
-        if (!a.execution_id) continue;
-        const eid = String(a.execution_id);
-        const list = artIdsByExecId.get(eid) ?? [];
-        list.push(String(a.id));
-        artIdsByExecId.set(eid, list);
-      }
+    const referencedArtIds: string[] = [];
+    for (const row of authorizedRows) {
+      referencedArtIds.push(...parseJson<string[]>(row.waiting_artifact_ids_json, []));
+      referencedArtIds.push(...parseJson<string[]>(row.artifact_ids_json, []));
     }
+    const { byId: artById, idsByExecId: artIdsByExecId } = loadHumanArtifactMetadata(
+      this.db,
+      execIds,
+      referencedArtIds,
+    );
 
     const allDtos: WaitingHumanExecutionDTO[] = [];
     for (const row of authorizedRows) {
@@ -4718,6 +4862,7 @@ export class TestHubService {
         waiting_artifact_ids: waitArtIds,
         artifact_ids: waitArtIds,
         artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+        artifacts: resolveArtifactsForIds(waitArtIds, artById),
         human_refresh_count:
           row.human_refresh_count === null || row.human_refresh_count === undefined
             ? 0
@@ -5077,11 +5222,15 @@ export class TestHubService {
         rawMime === 'application/xml' ||
         rawMime === 'application/x-yaml' ||
         rawMime === 'application/octet-stream');
-    if (!isImage && !isVideo && !isText) {
+    const isBinaryPackage =
+      ALLOWED_TEST_ARTIFACT_BINARY_EXTS.has(ext) &&
+      rawMime !== 'text/html' &&
+      rawMime !== 'image/svg+xml';
+    if (!isImage && !isVideo && !isText && !isBinaryPackage) {
       throw new HttpError(
         415,
         'UNSUPPORTED_ARTIFACT_TYPE',
-        `Unsupported test artifact type (${ext || 'no extension'} / ${rawMime}). Allowed: images, videos (.mp4/.webm/.mov/.mkv) and text/log/report files.`,
+        `Unsupported test artifact type (${ext || 'no extension'} / ${rawMime}). Allowed: images, videos (.mp4/.webm/.mov/.mkv), text/log/report files, and archive/package attachments (.zip/.apk/.ipa/.dmg/.pdf/.tar/.gz).`,
       );
     }
     if (isText) {
@@ -5090,9 +5239,11 @@ export class TestHubService {
     // Text artifacts are always served as plain/JSON types (never as active HTML).
     const resolvedMime = isText
       ? (EXT_MIME[ext] ?? 'text/plain')
-      : rawMime !== 'application/octet-stream'
-        ? rawMime
-        : (EXT_MIME[ext] ?? 'application/octet-stream');
+      : isBinaryPackage
+        ? (EXT_MIME[ext] ?? (rawMime || 'application/octet-stream'))
+        : rawMime !== 'application/octet-stream'
+          ? rawMime
+          : (EXT_MIME[ext] ?? 'application/octet-stream');
 
     const id = crypto.randomUUID();
     const sha256 = crypto.createHash('sha256').update(payload.buffer).digest('hex');
@@ -5388,14 +5539,19 @@ export function buildTestHubProjectSnapshot(
   }
 
   const artifactRows = db
-    .prepare('SELECT id, execution_id FROM test_artifacts WHERE project_id = ? ORDER BY created_at ASC')
+    .prepare(
+      'SELECT id, execution_id, kind, filename, mime_type, size_bytes, created_at FROM test_artifacts WHERE project_id = ? ORDER BY created_at ASC',
+    )
     .all(projectId) as Row[];
   const artIdsByExecId = new Map<string, string[]>();
+  const artById = new Map<string, HumanExecutionArtifactDTO>();
   for (const a of artifactRows) {
+    const dto = toHumanExecutionArtifactDTO(a);
+    artById.set(dto.id, dto);
     if (a.execution_id) {
       const eid = String(a.execution_id);
       const list = artIdsByExecId.get(eid) ?? [];
-      list.push(String(a.id));
+      list.push(dto.id);
       artIdsByExecId.set(eid, list);
     }
   }
@@ -5521,6 +5677,7 @@ export function buildTestHubProjectSnapshot(
           waiting_artifact_ids: waitArtIds,
           artifact_ids: waitArtIds,
           artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+          artifacts: resolveArtifactsForIds(waitArtIds, artById),
           human_refresh_count:
             e.human_refresh_count === null || e.human_refresh_count === undefined
               ? 0
