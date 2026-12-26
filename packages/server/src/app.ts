@@ -31,6 +31,7 @@ import {
 import { loadConfig, type ServerConfig } from './config.js';
 import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
 import { HttpError, isHttpError } from './errors.js';
+import { HumanWebhookDispatcher } from './human-webhook.js';
 import { handleMcpRequest } from './mcp.js';
 import {
   AgentPmService,
@@ -130,6 +131,7 @@ export interface AppInstance {
   db: Db;
   service: AgentPmService;
   testHub: TestHubService;
+  webhookDispatcher: HumanWebhookDispatcher;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
 }
@@ -150,7 +152,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   const service = new AgentPmService(db, config.artifactsDir);
-  const testHub = new TestHubService(db, config.artifactsDir);
+  const webhookDispatcher = new HumanWebhookDispatcher(db, config);
+  const testHub = new TestHubService(db, config.artifactsDir, webhookDispatcher);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -1429,6 +1432,51 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     );
   });
 
+  // APM-32: Human execution webhook configuration & delivery logs
+  app.get('/api/webhooks/human-execution/config', requireAuth, (c) => {
+    return c.json(webhookDispatcher.getGlobalConfig(c.get('actor')));
+  });
+
+  app.put('/api/webhooks/human-execution/config', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(webhookDispatcher.upsertGlobalConfig(body, c.get('actor')));
+  });
+
+  app.delete('/api/webhooks/human-execution/config', requireAuth, (c) => {
+    return c.json(webhookDispatcher.deleteGlobalConfig(c.get('actor')));
+  });
+
+  app.get('/api/webhooks/human-execution/deliveries', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+    return c.json(
+      webhookDispatcher.listDeliveries(
+        {
+          project_id: c.req.query('project_id') || undefined,
+          execution_id: c.req.query('execution_id') || undefined,
+          status: c.req.query('status') || undefined,
+          limit: Number.isFinite(limit) ? limit : undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/webhook-config', requireAuth, (c) => {
+    return c.json(webhookDispatcher.getProjectConfig(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.put('/api/projects/:id/webhook-config', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      webhookDispatcher.upsertProjectConfig(requireParam(c, 'id'), body, c.get('actor')),
+    );
+  });
+
+  app.delete('/api/projects/:id/webhook-config', requireAuth, (c) => {
+    return c.json(webhookDispatcher.deleteProjectConfig(requireParam(c, 'id'), c.get('actor')));
+  });
+
   // Executions (static human batch-start route registered before :executionId)
   app.post('/api/test-executions/human/start', requireAuth, async (c) => {
     const body = await readJsonBody(c);
@@ -1723,8 +1771,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     db,
     service,
     testHub,
+    webhookDispatcher,
     loginRateLimiter,
     close: () => {
+      webhookDispatcher.close();
       db.close();
     },
   };

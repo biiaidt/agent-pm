@@ -511,12 +511,19 @@ CREATE TABLE IF NOT EXISTS test_executions (
   human_action_type TEXT,
   human_refresh_count INTEGER NOT NULL DEFAULT 0,
   human_started_at TEXT,
+  human_refresh_requested_at TEXT,
   human_outcome TEXT,
   human_revoked_at TEXT,
   human_revoked_reason TEXT,
   human_response_note TEXT,
   human_resumed INTEGER NOT NULL DEFAULT 0,
   manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]',
+  webhook_status TEXT,
+  webhook_event_type TEXT,
+  webhook_event_id TEXT,
+  webhook_dispatched_at TEXT,
+  webhook_last_http_status INTEGER,
+  webhook_last_error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(run_id, case_key),
@@ -550,6 +557,54 @@ CREATE INDEX IF NOT EXISTS idx_test_executions_run_status ON test_executions(run
 CREATE INDEX IF NOT EXISTS idx_test_executions_status_lease ON test_executions(status, lease_expires_at);
 CREATE INDEX IF NOT EXISTS idx_test_artifacts_run ON test_artifacts(run_id);
 CREATE INDEX IF NOT EXISTS idx_test_artifacts_execution ON test_artifacts(execution_id);
+
+CREATE TABLE IF NOT EXISTS webhook_configs (
+  scope_key TEXT PRIMARY KEY,
+  project_id TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  url TEXT NOT NULL DEFAULT '',
+  token TEXT,
+  headers_json TEXT NOT NULL DEFAULT '{}',
+  timeout_ms INTEGER NOT NULL DEFAULT 4500,
+  dedupe_window_ms INTEGER NOT NULL DEFAULT 5000,
+  updated_by_role TEXT,
+  updated_by_name TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL,
+  event_key TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  test_task_id TEXT,
+  test_run_id TEXT NOT NULL,
+  execution_id TEXT NOT NULL,
+  case_key TEXT NOT NULL,
+  human_stage TEXT NOT NULL,
+  target_url TEXT,
+  config_source TEXT NOT NULL,
+  status TEXT NOT NULL,
+  http_status INTEGER,
+  duration_ms INTEGER,
+  error_message TEXT,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  triggered_at TEXT NOT NULL,
+  dispatched_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_exec_created
+  ON webhook_deliveries(execution_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_project_created
+  ON webhook_deliveries(project_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event_key
+  ON webhook_deliveries(event_key, created_at DESC);
 `;
 
 /**
@@ -1091,9 +1146,27 @@ function runAdditiveMigrations(db: Db): void {
     'human_refresh_count INTEGER NOT NULL DEFAULT 0',
   );
   ensureColumn(db, 'test_executions', 'human_started_at', 'human_started_at TEXT');
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_refresh_requested_at',
+    'human_refresh_requested_at TEXT',
+  );
   ensureColumn(db, 'test_executions', 'human_outcome', 'human_outcome TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_at', 'human_revoked_at TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_reason', 'human_revoked_reason TEXT');
+  // APM-32: Human execution webhook observability columns (strictly additive)
+  ensureColumn(db, 'test_executions', 'webhook_status', 'webhook_status TEXT');
+  ensureColumn(db, 'test_executions', 'webhook_event_type', 'webhook_event_type TEXT');
+  ensureColumn(db, 'test_executions', 'webhook_event_id', 'webhook_event_id TEXT');
+  ensureColumn(db, 'test_executions', 'webhook_dispatched_at', 'webhook_dispatched_at TEXT');
+  ensureColumn(
+    db,
+    'test_executions',
+    'webhook_last_http_status',
+    'webhook_last_http_status INTEGER',
+  );
+  ensureColumn(db, 'test_executions', 'webhook_last_error', 'webhook_last_error TEXT');
   // APM-31: Test Hub atomic concurrency dedupe & idempotency key (strictly additive)
   ensureColumn(db, 'test_runs', 'idempotency_key', 'idempotency_key TEXT');
   db.exec(`

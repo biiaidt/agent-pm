@@ -292,7 +292,7 @@ export function TestHubHumanQueueView({
   }, [hasFastPollingStage, fetchQueue]);
 
   useEffect(() => {
-    const id = window.setInterval(() => setNowTick(Date.now()), 5000);
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
@@ -376,8 +376,16 @@ export function TestHubHumanQueueView({
       const res = await api.testHub.executions.startHuman({ execution_ids: targetIds });
       if (activeProjectIdRef.current !== targetProjectId) return;
       setSelectionState({ projectId: targetProjectId, ids: [] });
+      const anyWebhookTriggered = (res.items ?? []).some(
+        (i) =>
+          i.webhook_status === 'pending' ||
+          i.webhook_status === 'delivered' ||
+          i.webhook_status === 'deduped',
+      );
       setToast(
-        `已批量开始 ${res.started_count} 项任务，正在唤醒项目 Worker 实时发起（每 2 秒自动轮询更新）`,
+        anyWebhookTriggered
+          ? `已批量开始 ${res.started_count} 项任务，已触发执行器唤醒（Webhook 秒级推送，每 2 秒自动轮询更新）`
+          : `已批量开始 ${res.started_count} 项任务，已切入巡检兜底等待执行器接单（每 2 秒自动轮询更新）`,
       );
       await fetchQueue(true);
       await onResumed();

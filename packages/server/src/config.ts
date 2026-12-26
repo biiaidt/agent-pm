@@ -26,6 +26,11 @@ export interface ServerConfig {
   loginRateLimitMaxPerIp: number;
   webDistDir: string;
   staleSweepIntervalMs: number;
+  humanWebhookUrl: string | null;
+  humanWebhookToken: string | null;
+  humanWebhookHeaders: Record<string, string>;
+  humanWebhookTimeoutMs: number;
+  humanWebhookDedupeWindowMs: number;
 }
 
 function parsePositiveInt(
@@ -47,6 +52,53 @@ function parseBool(raw: string | undefined, fallback: boolean): boolean {
   if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
   if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
   return fallback;
+}
+
+function parseNonNegativeInt(
+  raw: string | undefined,
+  fallback: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  if (raw === undefined || raw === '') return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > max) {
+    return fallback;
+  }
+  return parsed;
+}
+
+function parseWebhookUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed;
+    }
+  } catch {
+    // Ignore invalid URL in env so server still boots safely
+  }
+  return null;
+}
+
+function parseWebhookHeadersJson(raw: string | undefined): Record<string, string> {
+  if (!raw || !raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const key = k.trim();
+      if (!key || v === null || v === undefined) continue;
+      result[key] = String(v);
+    }
+    return result;
+  } catch {
+    return {};
+  }
 }
 
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
@@ -86,5 +138,33 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
       parsePositiveInt(process.env.LOGIN_RATE_LIMIT_MAX_PER_IP, 15),
     webDistDir,
     staleSweepIntervalMs: overrides.staleSweepIntervalMs ?? 60_000,
+    humanWebhookUrl:
+      overrides.humanWebhookUrl !== undefined
+        ? parseWebhookUrl(overrides.humanWebhookUrl)
+        : parseWebhookUrl(process.env.AGENTPM_HUMAN_WEBHOOK_URL),
+    humanWebhookToken:
+      overrides.humanWebhookToken !== undefined
+        ? overrides.humanWebhookToken?.trim() || null
+        : process.env.AGENTPM_HUMAN_WEBHOOK_TOKEN?.trim() || null,
+    humanWebhookHeaders:
+      overrides.humanWebhookHeaders !== undefined
+        ? overrides.humanWebhookHeaders
+        : parseWebhookHeadersJson(process.env.AGENTPM_HUMAN_WEBHOOK_HEADERS_JSON),
+    humanWebhookTimeoutMs: Math.min(
+      5000,
+      Math.max(
+        100,
+        overrides.humanWebhookTimeoutMs ??
+          parsePositiveInt(process.env.AGENTPM_HUMAN_WEBHOOK_TIMEOUT_MS, 4500, 5000),
+      ),
+    ),
+    humanWebhookDedupeWindowMs: Math.min(
+      60_000,
+      Math.max(
+        0,
+        overrides.humanWebhookDedupeWindowMs ??
+          parseNonNegativeInt(process.env.AGENTPM_HUMAN_WEBHOOK_DEDUPE_WINDOW_MS, 5000, 60_000),
+      ),
+    ),
   };
 }
