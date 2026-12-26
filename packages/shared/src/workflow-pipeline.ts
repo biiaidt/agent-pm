@@ -89,6 +89,7 @@ export const WorkflowExternalRefsSchema = z
     build_number: z.string().trim().max(120).optional(),
     version: z.string().trim().max(80).optional(),
     channel: z.string().trim().max(80).optional(),
+    variant_key: z.string().trim().max(120).optional(),
     test_run_id: z.string().trim().max(120).optional(),
     test_task_id: z.string().trim().max(120).optional(),
     worker_dispatch_id: z.string().trim().max(200).optional(),

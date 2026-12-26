@@ -808,7 +808,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'create_test_run',
     {
       description:
-        'Create a Test Run for a released build: derives Base + Variant (variant_key, spec_ref, scope[full|delta_plus_smoke]), freezes 100% concrete checkpoints & enabled stages/cases, and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). Atomically blocks concurrent duplicate runs (409 ACTIVE_TEST_RUN_EXISTS / DUPLICATE_RERUN_CONFLICT with existing_run summary; no seq burned) unless force_new/allow_concurrent=true. Supports optional idempotency_key (replays return the same run with deduplicated=true). Admin/orchestrator only.',
+        'Create a Test Run for a released build: derives Base + Variant (variant_key, spec_ref, scope[full|delta_plus_smoke]), freezes 100% concrete checkpoints & enabled stages/cases, automatically creates or links an idempotent WP-* workflow pipeline (auto_stages -> human_signoff -> release_summary, or attaches explicit pipeline_id), and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). Atomically blocks concurrent duplicate runs (409 ACTIVE_TEST_RUN_EXISTS / DUPLICATE_RERUN_CONFLICT with existing_run summary; no seq burned) unless force_new/allow_concurrent=true. Supports optional idempotency_key (replays return the same run with deduplicated=true). Admin/orchestrator only.',
       inputSchema: { project_id: z.string().min(1), ...CreateTestRunSchema.shape },
     },
     async ({ project_id, ...input }) => runTool(() => testHub.createTestRun(project_id, input, actor)),
@@ -958,6 +958,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
           .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
           .optional(),
         commits: RerunTestRunSchema.shape.commits,
+        pipeline_id: RerunTestRunSchema.shape.pipeline_id,
         idempotency_key: RerunTestRunSchema.shape.idempotency_key,
         force_new: RerunTestRunSchema.shape.force_new,
         allow_concurrent: RerunTestRunSchema.shape.allow_concurrent,

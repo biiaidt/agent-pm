@@ -195,7 +195,10 @@ import {
 } from './submission-triage.js';
 import { buildTestHubProjectSnapshot } from './test-hub.js';
 import type { HumanWebhookDispatcher } from './human-webhook.js';
-import { buildWorkflowPipelineProjectSnapshot } from './workflow-pipeline.js';
+import {
+  buildWorkflowPipelineProjectSnapshot,
+  syncWorkflowPipelineLinkedTasksInTx,
+} from './workflow-pipeline.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
 export const MAX_SUBMISSION_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -2578,6 +2581,16 @@ export class AgentPmService {
         },
         created_at: now,
       });
+
+      if (targetRunRow && targetRunRow.pipeline_id) {
+        syncWorkflowPipelineLinkedTasksInTx(
+          this.db,
+          String(targetRunRow.pipeline_id),
+          [key],
+          actor,
+          now,
+        );
+      }
 
       if (targetExecRow && targetRunRow && sourceTestExecutionId) {
         const existingKeys = parseJson<string[]>(targetExecRow.linked_task_keys_json, []);
