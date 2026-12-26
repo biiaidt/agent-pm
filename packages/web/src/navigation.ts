@@ -30,9 +30,10 @@ export type ActiveNavLeafId =
 export type ProductSubNavLeafId =
   | 'cockpit'
   | 'device_test'
-  | 'submissions'
-  | 'users'
-  | 'tokens';
+  | 'submissions';
+
+export const FOOTER_ADMIN_NAV_ITEMS = ['users', 'tokens'] as const;
+export type FooterAdminNavLeafId = (typeof FOOTER_ADMIN_NAV_ITEMS)[number];
 
 export interface NavExpandedState {
   product: boolean;
@@ -120,7 +121,8 @@ export function resolveActiveNavLeaf(params: {
 
 /**
  * Returns the collapsible parent group that owns the given leaf, or `null` for
- * standalone top-level modules (`knowledge`, `pipelines`).
+ * standalone top-level modules (`knowledge`, `pipelines`) and bottom-left system
+ * admin entries (`users`, `tokens`).
  */
 export function resolveParentGroupForLeaf(
   leaf: ActiveNavLeafId,
@@ -128,12 +130,12 @@ export function resolveParentGroupForLeaf(
   switch (leaf) {
     case 'knowledge':
     case 'pipelines':
+    case 'users':
+    case 'tokens':
       return null;
     case 'cockpit':
     case 'device_test':
     case 'submissions':
-    case 'users':
-    case 'tokens':
       return 'product';
     case 'test_runs':
     case 'test_human_queue':
@@ -151,7 +153,12 @@ export function resolveParentGroupForRoute(
   if (route.workbench === 'test_hub') {
     return 'test_hub';
   }
-  if (route.view === 'knowledge' || route.view === 'pipelines') {
+  if (
+    route.view === 'knowledge' ||
+    route.view === 'pipelines' ||
+    route.view === 'users' ||
+    route.view === 'tokens'
+  ) {
     return null;
   }
   return 'product';
@@ -249,12 +256,22 @@ export function computeMobileBottomTestHubBadge(
 }
 
 /**
- * Returns visible secondary navigation items under "产品研发台" respecting RBAC.
+ * Returns visible secondary navigation items under "产品研发台".
+ * System admin items (`users`, `tokens`) are placed in the bottom-left footer
+ * adjacent to the user profile section (APM-37), never inside "产品研发台".
  */
 export function getVisibleProductSubItems(
-  isAdmin: boolean,
+  _isAdmin?: boolean,
 ): readonly ProductSubNavLeafId[] {
-  return isAdmin
-    ? (['cockpit', 'device_test', 'submissions', 'users', 'tokens'] as const)
-    : (['cockpit', 'device_test', 'submissions'] as const);
+  return ['cockpit', 'device_test', 'submissions'] as const;
+}
+
+/**
+ * Returns visible bottom-left footer admin navigation items adjacent to user info (APM-37).
+ * Strictly visible to `admin` role and hidden for `member`.
+ */
+export function getVisibleFooterAdminNavItems(
+  isAdmin: boolean,
+): readonly FooterAdminNavLeafId[] {
+  return isAdmin ? FOOTER_ADMIN_NAV_ITEMS : [];
 }
