@@ -10,6 +10,7 @@ export const TOP_LEVEL_NAV_MODULES = [
   'pipelines',
   'product',
   'test_hub',
+  'project_config',
 ] as const;
 
 export type TopLevelNavModuleId = (typeof TOP_LEVEL_NAV_MODULES)[number];
@@ -18,6 +19,7 @@ export type NavGroupId = 'product' | 'test_hub';
 export type ActiveNavLeafId =
   | 'knowledge'
   | 'pipelines'
+  | 'project_config'
   | 'cockpit'
   | 'device_test'
   | 'submissions'
@@ -59,6 +61,8 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
       return 'context';
     case 'pipelines':
       return 'pipelines';
+    case 'project_config':
+      return 'project_config';
     case 'submissions':
       return 'submissions';
     case 'device_test':
@@ -77,7 +81,7 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
 }
 
 /**
- * Resolves the single active leaf item in the unified 4-module navigation tree.
+ * Resolves the single active leaf item in the unified 5-module navigation tree.
  * Guarantees exactly one active item at any time (never double-highlights parent + child).
  */
 export function resolveActiveNavLeaf(params: {
@@ -108,6 +112,8 @@ export function resolveActiveNavLeaf(params: {
       return 'knowledge';
     case 'pipelines':
       return 'pipelines';
+    case 'project_config':
+      return 'project_config';
     case 'device_test':
       return 'device_test';
     case 'submissions':
@@ -126,8 +132,8 @@ export function resolveActiveNavLeaf(params: {
 
 /**
  * Returns the collapsible parent group that owns the given leaf, or `null` for
- * standalone top-level modules (`knowledge`, `pipelines`) and bottom-left system
- * admin entries (`users`, `tokens`).
+ * standalone top-level modules (`knowledge`, `pipelines`, `project_config`) and
+ * bottom-left / global entries (`users`, `tokens`, `webhooks`).
  */
 export function resolveParentGroupForLeaf(
   leaf: ActiveNavLeafId,
@@ -135,6 +141,7 @@ export function resolveParentGroupForLeaf(
   switch (leaf) {
     case 'knowledge':
     case 'pipelines':
+    case 'project_config':
     case 'users':
     case 'tokens':
     case 'webhooks':
@@ -162,6 +169,7 @@ export function resolveParentGroupForRoute(
   if (
     route.view === 'knowledge' ||
     route.view === 'pipelines' ||
+    route.view === 'project_config' ||
     route.view === 'users' ||
     route.view === 'tokens' ||
     route.view === 'webhooks'

@@ -63,12 +63,13 @@ describe('APM-37: Relocate Users & Tokens out of Product Workbench into bottom-l
     }
   });
 
-  it('AC-4: Preserves APM-36 4-module ordering, initial expand state, and Test Hub mutually-exclusive human badge', () => {
+  it('AC-4: Preserves top-level module ordering, initial expand state, and Test Hub mutually-exclusive human badge', () => {
     assert.deepEqual([...TOP_LEVEL_NAV_MODULES], [
       'knowledge',
       'pipelines',
       'product',
       'test_hub',
+      'project_config',
     ]);
     assert.deepEqual(getInitialExpandedGroups({ workbench: 'product', view: 'users' }), {
       product: true,

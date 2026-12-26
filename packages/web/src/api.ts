@@ -292,6 +292,10 @@ export const api = {
 
   projects: {
     list: () => request<{ projects: ProjectDTO[] }>('/api/projects'),
+    get: (id: string, requestOptions?: { signal?: AbortSignal }) =>
+      request<ProjectDTO>(`/api/projects/${encodeURIComponent(id)}`, {
+        signal: requestOptions?.signal,
+      }),
     create: (input: CreateProjectInput) =>
       request<ProjectDTO>('/api/projects', {
         method: 'POST',

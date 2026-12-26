@@ -7,7 +7,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Settings,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -25,7 +24,6 @@ import {
 import { formatRelativeTime, PRIORITY_META } from '../utils';
 import { KnowledgeEntryDetail } from './KnowledgeEntryDetail';
 import { KnowledgeProposalPanel } from './KnowledgeProposalPanel';
-import { ProjectConfigSection } from './ProjectConfigSection';
 
 interface ProjectContextViewProps {
   project: ProjectDTO;
@@ -33,12 +31,9 @@ interface ProjectContextViewProps {
   /** Primitive pending proposals counter from App snapshot (prevents APM-17 5s polling resets) */
   pendingKnowledgeProposalsCount: number;
   onSelectTask: (taskKey: string) => void;
-  onProjectUpdated: (project: ProjectDTO) => void;
-  onProjectDeleted: (projectId: string) => void;
   onKnowledgeMutated?: () => void;
 }
 
-type SubTab = 'knowledge' | 'config';
 type RightMode = 'entry' | 'proposals';
 type MobilePane = 'list' | 'detail';
 
@@ -47,12 +42,8 @@ export function ProjectContextView({
   isAdmin,
   pendingKnowledgeProposalsCount,
   onSelectTask,
-  onProjectUpdated,
-  onProjectDeleted,
   onKnowledgeMutated,
 }: ProjectContextViewProps) {
-  // Flipped default sub-tab: Knowledge Base first, Project Config preserved second (AC-1)
-  const [subTab, setSubTab] = useState<SubTab>('knowledge');
 
   // --- Knowledge Base List & Filter State (NO 5s polling!) ---
   const [cards, setCards] = useState<ContextCardDTO[]>([]);
@@ -220,19 +211,17 @@ export function ProjectContextView({
     [isAdmin, project.id, proposalStatusFilter],
   );
 
-  // Load cards when entering knowledge sub-tab or changing filters
+  // Load cards on mount or when filters change
   useEffect(() => {
-    if (subTab === 'knowledge') {
-      void loadCards();
-    }
-  }, [subTab, loadCards]);
+    void loadCards();
+  }, [loadCards]);
 
   // Load proposals when opening proposals queue or changing status filter (admin only)
   useEffect(() => {
-    if (isAdmin && subTab === 'knowledge' && rightMode === 'proposals') {
+    if (isAdmin && rightMode === 'proposals') {
       void loadProposals();
     }
-  }, [isAdmin, subTab, rightMode, loadProposals]);
+  }, [isAdmin, rightMode, loadProposals]);
 
   // Also fetch initial pending count once per project mount to align baseline cleanly (admin only)
   useEffect(() => {
@@ -261,7 +250,6 @@ export function ProjectContextView({
   // Auto-select first card on desktop when no entry is selected and not creating
   useEffect(() => {
     if (
-      subTab === 'knowledge' &&
       rightMode === 'entry' &&
       !isCreating &&
       !selectedSlug &&
@@ -271,7 +259,7 @@ export function ProjectContextView({
       setSelectedSlug(first.slug);
       void loadBlockDetail(first.slug);
     }
-  }, [subTab, rightMode, isCreating, selectedSlug, cards, loadBlockDetail]);
+  }, [rightMode, isCreating, selectedSlug, cards, loadBlockDetail]);
 
   const tierGroups = useMemo(() => groupContextCardsByTier(cards), [cards]);
 
@@ -349,42 +337,18 @@ export function ProjectContextView({
 
   return (
     <div data-testid="project-knowledge-view" className="space-y-4 min-w-0 max-w-full">
-      {/* Sub-tab switcher: 知识库 (default) + 项目配置 (preserved) */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
-        <div className="grid grid-cols-2 sm:inline-flex w-full sm:w-auto bg-[#11161f] border border-[#232c3d] rounded-xl p-1 gap-1">
-          <button
-            type="button"
-            data-testid="kb-subtab-knowledge"
-            aria-pressed={subTab === 'knowledge'}
-            onClick={() => setSubTab('knowledge')}
-            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              subTab === 'knowledge'
-                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <BookOpen className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-            <span className="truncate">知识库</span>
-            {isAdmin && displayedPendingCount > 0 && (
-              <span className="font-mono text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums">
-                {displayedPendingCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            data-testid="kb-subtab-config"
-            aria-pressed={subTab === 'config'}
-            onClick={() => setSubTab('config')}
-            className={`min-h-[44px] md:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 sm:px-3.5 py-2 md:py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-              subTab === 'config'
-                ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                : 'text-slate-400 hover:text-slate-200 border border-transparent'
-            }`}
-          >
-            <Settings className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">项目配置</span>
-          </button>
+      {/* Pure Knowledge Base Header (Project Config is now a standalone top-level module, APM-40) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
+          <h2 className="text-sm font-semibold text-slate-100 truncate">
+            项目知识库
+          </h2>
+          {isAdmin && displayedPendingCount > 0 && (
+            <span className="font-mono text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums">
+              {displayedPendingCount}
+            </span>
+          )}
         </div>
 
         <span className="font-mono text-xs text-slate-500 truncate">
@@ -398,12 +362,12 @@ export function ProjectContextView({
           data-testid="kb-member-readonly-banner"
           className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85"
         >
-          只读模式：普通成员仅可浏览项目知识库与项目配置，管理员负责编辑与提案审阅。
+          只读模式：普通成员仅可浏览项目知识库，管理员负责编辑与提案审阅。
         </div>
       )}
 
       {/* Soft new-proposal notification bar (AC-4: non-intrusive, never auto-wipes edits) */}
-      {isAdmin && subTab === 'knowledge' && hasNewProposalNotice && (
+      {isAdmin && hasNewProposalNotice && (
         <div
           data-testid="kb-new-proposals-banner"
           className="px-3.5 py-2.5 rounded-xl bg-indigo-500/12 border border-indigo-400/40 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-100"
@@ -428,16 +392,8 @@ export function ProjectContextView({
         </div>
       )}
 
-      {subTab === 'config' ? (
-        <ProjectConfigSection
-          project={project}
-          isAdmin={isAdmin}
-          onProjectUpdated={onProjectUpdated}
-          onProjectDeleted={onProjectDeleted}
-        />
-      ) : (
-        /* Knowledge Base Split (Desktop lg:grid-cols-12) / Master-Detail Drill-Down (Mobile < lg) */
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[560px] min-w-0 max-w-full">
+      {/* Knowledge Base Split (Desktop lg:grid-cols-12) / Master-Detail Drill-Down (Mobile < lg) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 min-h-[560px] min-w-0 max-w-full">
           {/* Left Navigation & L0-L3 Grouped List */}
           <aside
             data-testid="kb-left-pane"
@@ -817,7 +773,6 @@ export function ProjectContextView({
             )}
           </section>
         </div>
-      )}
     </div>
   );
 }

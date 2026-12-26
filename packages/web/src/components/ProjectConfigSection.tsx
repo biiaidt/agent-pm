@@ -3,19 +3,23 @@ import {
   AlertCircle,
   CheckCircle2,
   GitFork,
+  Loader2,
   Plus,
   Save,
+  Settings,
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import type { ProjectDTO, RepoMapping } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { isAbortError } from '../humanQueueState';
 
 interface ProjectConfigSectionProps {
   project: ProjectDTO;
   isAdmin: boolean;
   onProjectUpdated: (project: ProjectDTO) => void;
   onProjectDeleted: (projectId: string) => void;
+  onProjectSynced?: (project: ProjectDTO) => void;
 }
 
 export function ProjectConfigSection({
@@ -23,6 +27,7 @@ export function ProjectConfigSection({
   isAdmin,
   onProjectUpdated,
   onProjectDeleted,
+  onProjectSynced,
 }: ProjectConfigSectionProps) {
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description);
@@ -34,6 +39,7 @@ export function ProjectConfigSection({
   const [redlines, setRedlines] = useState<string[]>(project.redlines);
   const [redlineDraft, setRedlineDraft] = useState('');
   const [repos, setRepos] = useState<RepoMapping[]>(project.repos);
+  const [loadingConfig, setLoadingConfig] = useState(false);
   const [savingProject, setSavingProject] = useState(false);
   const [projectMsg, setProjectMsg] = useState<{
     type: 'success' | 'error';
@@ -41,22 +47,74 @@ export function ProjectConfigSection({
   } | null>(null);
   const [confirmDeleteProject, setConfirmDeleteProject] = useState(false);
 
-  // Fix APM-17 / AC-4 form reset trap: only reset state when switching to a
-  // different project ID (never on every parent re-render or object churn).
-  const syncedProjectIdRef = useRef<string>(project.id);
-  useEffect(() => {
-    if (syncedProjectIdRef.current === project.id) return;
-    syncedProjectIdRef.current = project.id;
-    setName(project.name);
-    setDescription(project.description);
-    setMaxConcurrency(project.max_concurrency);
-    setDefaultLeaseMinutes(project.default_lease_minutes);
-    setMaxRetries(project.max_retries);
-    setRedlines(project.redlines);
+  const activeProjectIdRef = useRef<string>(project.id);
+  activeProjectIdRef.current = project.id;
+  const projectRef = useRef<ProjectDTO>(project);
+  projectRef.current = project;
+  const onProjectSyncedRef = useRef(onProjectSynced);
+  onProjectSyncedRef.current = onProjectSynced;
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const fetchSeqRef = useRef(0);
+  const isDirtyRef = useRef(false);
+
+  function applyProjectFields(target: ProjectDTO) {
+    setName(target.name);
+    setDescription(target.description);
+    setMaxConcurrency(target.max_concurrency);
+    setDefaultLeaseMinutes(target.default_lease_minutes);
+    setMaxRetries(target.max_retries);
+    setRedlines(target.redlines);
     setRedlineDraft('');
-    setRepos(project.repos);
+    setRepos(target.repos);
+  }
+
+  // Strictly bound to project.id:
+  // - Never resets unsaved edits on 5s parent polling re-renders (APM-17/APM-40).
+  // - Immediately refreshes when switching projects with AbortController + monotonic
+  //   sequence guard so stale responses from a previous project can never overwrite.
+  useEffect(() => {
+    const targetProjectId = project.id;
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const seq = ++fetchSeqRef.current;
+
+    isDirtyRef.current = false;
+    applyProjectFields(projectRef.current);
     setProjectMsg(null);
     setConfirmDeleteProject(false);
+    setLoadingConfig(true);
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      fetchSeqRef.current !== seq ||
+      activeProjectIdRef.current !== targetProjectId;
+
+    void api.projects
+      .get(targetProjectId, { signal: controller.signal })
+      .then((fresh) => {
+        if (isStale()) return;
+        if (!isDirtyRef.current) {
+          applyProjectFields(fresh);
+        }
+        onProjectSyncedRef.current?.(fresh);
+      })
+      .catch((err) => {
+        if (isAbortError(err) || isStale()) return;
+        setProjectMsg({
+          type: 'error',
+          text: err instanceof ApiError ? err.message : '加载项目最新配置失败',
+        });
+      })
+      .finally(() => {
+        if (!isStale()) {
+          setLoadingConfig(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
   }, [project.id]);
 
   async function handleSaveProject() {
@@ -71,10 +129,11 @@ export function ProjectConfigSection({
       return;
     }
 
+    const targetProjectId = project.id;
     setSavingProject(true);
     setProjectMsg(null);
     try {
-      const updated = await api.projects.update(project.id, {
+      const updated = await api.projects.update(targetProjectId, {
         name: name.trim(),
         description: description.trim(),
         max_concurrency: maxConcurrency,
@@ -94,31 +153,32 @@ export function ProjectConfigSection({
           test_cmd: r.test_cmd?.trim() || undefined,
         })),
       });
-      setName(updated.name);
-      setDescription(updated.description);
-      setMaxConcurrency(updated.max_concurrency);
-      setDefaultLeaseMinutes(updated.default_lease_minutes);
-      setMaxRetries(updated.max_retries);
-      setRedlines(updated.redlines);
-      setRepos(updated.repos);
+      if (activeProjectIdRef.current !== targetProjectId) return;
+      isDirtyRef.current = false;
+      applyProjectFields(updated);
       onProjectUpdated(updated);
       setProjectMsg({ type: 'success', text: '项目配置已保存' });
     } catch (err) {
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setProjectMsg({
         type: 'error',
         text: err instanceof ApiError ? err.message : '保存项目配置失败',
       });
     } finally {
-      setSavingProject(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setSavingProject(false);
+      }
     }
   }
 
   async function handleDeleteProject() {
     if (!isAdmin) return;
+    const targetProjectId = project.id;
     try {
-      await api.projects.delete(project.id);
-      onProjectDeleted(project.id);
+      await api.projects.delete(targetProjectId);
+      onProjectDeleted(targetProjectId);
     } catch (err) {
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setProjectMsg({
         type: 'error',
         text: err instanceof ApiError ? err.message : '删除项目失败',
@@ -129,6 +189,7 @@ export function ProjectConfigSection({
 
   function addRepo() {
     if (!isAdmin) return;
+    isDirtyRef.current = true;
     setRepos((prev) => [
       ...prev,
       {
@@ -144,6 +205,7 @@ export function ProjectConfigSection({
 
   function updateRepo(idx: number, patch: Partial<RepoMapping>) {
     if (!isAdmin) return;
+    isDirtyRef.current = true;
     setRepos((prev) =>
       prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)),
     );
@@ -155,6 +217,7 @@ export function ProjectConfigSection({
     value: string,
   ) {
     if (!isAdmin) return;
+    isDirtyRef.current = true;
     setRepos((prev) =>
       prev.map((r, i) =>
         i === idx ? { ...r, paths: { ...r.paths, [os]: value } } : r,
@@ -166,6 +229,7 @@ export function ProjectConfigSection({
     if (!isAdmin) return;
     const trimmed = redlineDraft.trim();
     if (!trimmed) return;
+    isDirtyRef.current = true;
     setRedlines((prev) => [...prev, trimmed]);
     setRedlineDraft('');
   }
@@ -175,7 +239,44 @@ export function ProjectConfigSection({
     : '';
 
   return (
-    <div data-testid="project-config-section" className="space-y-4 min-w-0">
+    <div
+      data-testid="project-config-section"
+      data-project-id={project.id}
+      className="space-y-4 min-w-0 max-w-full"
+    >
+      {/* Standalone Project Config Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <Settings className="w-4 h-4 text-teal-400 shrink-0" />
+          <h2 className="text-sm font-semibold text-slate-100 truncate">
+            项目配置
+          </h2>
+          {loadingConfig && (
+            <span
+              data-testid="project-config-loading"
+              className="inline-flex items-center gap-1 text-[11px] text-slate-400"
+            >
+              <Loader2 className="w-3 h-3 animate-spin text-teal-400" />
+              同步中...
+            </span>
+          )}
+        </div>
+        <span
+          data-testid="project-config-meta"
+          className="font-mono text-xs text-slate-500 truncate"
+        >
+          {project.id} · {project.key_prefix}
+        </span>
+      </div>
+
+      {!isAdmin && (
+        <div
+          data-testid="config-member-readonly-banner"
+          className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85"
+        >
+          只读模式：普通成员仅可查看项目配置，管理员负责编辑与保存。
+        </div>
+      )}
       {projectMsg && (
         <div
           data-testid="project-config-msg"
@@ -205,7 +306,10 @@ export function ProjectConfigSection({
               disabled={!isAdmin}
               readOnly={!isAdmin}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                isDirtyRef.current = true;
+                setName(e.target.value);
+              }}
               className={`w-full min-h-[44px] md:min-h-0 px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70 ${readOnlyInputCls}`}
             />
           </div>
@@ -220,7 +324,10 @@ export function ProjectConfigSection({
                 disabled={!isAdmin}
                 readOnly={!isAdmin}
                 value={maxConcurrency}
-                onChange={(e) => setMaxConcurrency(Number(e.target.value) || 1)}
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  setMaxConcurrency(Number(e.target.value) || 1);
+                }}
                 className={`w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70 ${readOnlyInputCls}`}
               />
             </div>
@@ -234,9 +341,10 @@ export function ProjectConfigSection({
                 disabled={!isAdmin}
                 readOnly={!isAdmin}
                 value={defaultLeaseMinutes}
-                onChange={(e) =>
-                  setDefaultLeaseMinutes(Number(e.target.value) || 30)
-                }
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  setDefaultLeaseMinutes(Number(e.target.value) || 30);
+                }}
                 className={`w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70 ${readOnlyInputCls}`}
               />
             </div>
@@ -250,7 +358,10 @@ export function ProjectConfigSection({
                 disabled={!isAdmin}
                 readOnly={!isAdmin}
                 value={maxRetries}
-                onChange={(e) => setMaxRetries(Number(e.target.value))}
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  setMaxRetries(Number(e.target.value));
+                }}
                 className={`w-full min-h-[44px] md:min-h-0 px-2.5 sm:px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500/70 ${readOnlyInputCls}`}
               />
             </div>
@@ -265,7 +376,10 @@ export function ProjectConfigSection({
             disabled={!isAdmin}
             readOnly={!isAdmin}
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => {
+              isDirtyRef.current = true;
+              setDescription(e.target.value);
+            }}
             className={`w-full px-3 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-base md:text-xs text-slate-100 focus:outline-none focus:border-sky-500/70 ${readOnlyInputCls}`}
           />
         </div>
@@ -318,19 +432,21 @@ export function ProjectConfigSection({
                   disabled={!isAdmin}
                   readOnly={!isAdmin}
                   value={line}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    isDirtyRef.current = true;
                     setRedlines((prev) =>
                       prev.map((item, i) => (i === idx ? e.target.value : item)),
-                    )
-                  }
+                    );
+                  }}
                   className={`flex-1 min-w-0 bg-transparent focus:outline-none text-xs ${readOnlyInputCls}`}
                 />
                 {isAdmin && (
                   <button
                     type="button"
-                    onClick={() =>
-                      setRedlines((prev) => prev.filter((_, i) => i !== idx))
-                    }
+                    onClick={() => {
+                      isDirtyRef.current = true;
+                      setRedlines((prev) => prev.filter((_, i) => i !== idx));
+                    }}
                     className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 inline-flex items-center justify-center text-slate-500 hover:text-red-400 cursor-pointer shrink-0"
                     aria-label="删除红线"
                   >
@@ -408,9 +524,10 @@ export function ProjectConfigSection({
                   {isAdmin && (
                     <button
                       type="button"
-                      onClick={() =>
-                        setRepos((prev) => prev.filter((_, i) => i !== idx))
-                      }
+                      onClick={() => {
+                        isDirtyRef.current = true;
+                        setRepos((prev) => prev.filter((_, i) => i !== idx));
+                      }}
                       className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 inline-flex items-center justify-center p-1.5 text-slate-500 hover:text-red-400 cursor-pointer shrink-0"
                       title="移除仓库"
                       aria-label="移除仓库"

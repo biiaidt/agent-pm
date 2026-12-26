@@ -91,6 +91,7 @@ describe('APM-36: Unified 4-module navigation layout, routing & mutually-exclusi
       'pipelines',
       'product',
       'test_hub',
+      'project_config',
     ]);
 
     assert.equal(getProductNavFromRoute({ workbench: 'product', view: 'knowledge' }), 'context');

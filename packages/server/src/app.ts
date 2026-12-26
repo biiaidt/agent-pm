@@ -1864,7 +1864,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   // --- Static Web UI + SPA fallback ---
   // Serves index.html for all unified navigation SPA routes:
-  // - Standalone top-level modules: /knowledge, /pipelines
+  // - Standalone top-level modules: /knowledge, /pipelines, /project-config
   // - Product Workbench: /, /workspace/*, /submissions, /device-test, /users, /tokens, /webhooks,
   //   /tasks/:key, /projects/:projectId/tasks/:key
   // - Test Hub: /test-hub, /test-hub/runs, /test-hub/runs/:testTaskId,

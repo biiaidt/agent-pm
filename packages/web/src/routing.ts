@@ -6,6 +6,7 @@ export type ProductNavView =
   | 'submissions'
   | 'device_test'
   | 'context'
+  | 'project_config'
   | 'users'
   | 'tokens'
   | 'webhooks';
@@ -19,6 +20,7 @@ export type ParsedAppRoute =
   | { workbench: 'product'; view: 'workspace' }
   | { workbench: 'product'; view: 'knowledge' }
   | { workbench: 'product'; view: 'pipelines' }
+  | { workbench: 'product'; view: 'project_config' }
   | { workbench: 'product'; view: 'submissions' }
   | { workbench: 'product'; view: 'device_test' }
   | { workbench: 'product'; view: 'users' }
@@ -88,9 +90,9 @@ export function parseTaskRoute(pathname: string): ParsedTaskRoute | null {
 
 /**
  * Parses top-level unified navigation SPA routes (backward-compatible with APM-16 Scheme A):
- * - Standalone top-level modules: `/knowledge`, `/pipelines`
+ * - Standalone top-level modules: `/knowledge`, `/pipelines`, `/project-config`
  * - Product Workbench: `/`, `/workspace`, `/workspace/*`, `/submissions`, `/device-test`,
- *   `/users`, `/tokens`, `/tasks/:key`, `/projects/:projectId/tasks/:key`
+ *   `/users`, `/tokens`, `/webhooks`, `/tasks/:key`, `/projects/:projectId/tasks/:key`
  * - Test Hub: `/test-hub`, `/test-hub/runs`, `/test-hub/runs/:testTaskId`,
  *   `/test-hub/human-queue`, `/test-hub/suites`, `/test-hub/suites/:suiteId`
  *
@@ -160,6 +162,10 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'product', view: 'pipelines' };
   }
 
+  if (/^\/project-config(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'project_config' };
+  }
+
   if (/^\/submissions(?:\/.*)?$/.test(clean)) {
     return { workbench: 'product', view: 'submissions' };
   }
@@ -205,6 +211,13 @@ export function buildPipelinesHref(): string {
 }
 
 /**
+ * Builds canonical Project Config href.
+ */
+export function buildProjectConfigHref(): string {
+  return '/project-config';
+}
+
+/**
  * Builds canonical SPA href for any product/top-level nav view.
  */
 export function buildProductSectionHref(nav: ProductNavView): string {
@@ -213,6 +226,8 @@ export function buildProductSectionHref(nav: ProductNavView): string {
       return '/knowledge';
     case 'pipelines':
       return '/pipelines';
+    case 'project_config':
+      return '/project-config';
     case 'submissions':
       return '/submissions';
     case 'device_test':

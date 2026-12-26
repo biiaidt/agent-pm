@@ -21,6 +21,7 @@ import {
   Workflow,
   ChevronDown,
   ChevronRight,
+  Settings,
   Webhook,
 } from 'lucide-react';
 import type {
@@ -71,6 +72,7 @@ import { SubmissionsView } from './components/SubmissionsView';
 import { CockpitView, type QueueTab } from './components/CockpitView';
 import { TestHubView } from './components/TestHubView';
 import { TaskDetailPage } from './components/TaskDetailPage';
+import { ProjectConfigSection } from './components/ProjectConfigSection';
 import { ProjectContextView } from './components/ProjectContextView';
 import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
@@ -331,6 +333,8 @@ export default function App() {
       document.title = 'Agent PM · 项目知识库';
     } else if (productNav === 'pipelines') {
       document.title = 'Agent PM · 流程记忆池';
+    } else if (productNav === 'project_config') {
+      document.title = 'Agent PM · 项目配置';
     } else if (productNav === 'users') {
       document.title = 'Agent PM · 成员管理';
     } else if (productNav === 'tokens') {
@@ -695,6 +699,16 @@ export default function App() {
     [loadProjectData],
   );
 
+  const handleProjectSynced = useCallback((synced: ProjectDTO) => {
+    setProjects((prev) => {
+      const existing = prev.find((p) => p.id === synced.id);
+      if (existing && existing.updated_at === synced.updated_at) {
+        return prev;
+      }
+      return prev.map((p) => (p.id === synced.id ? synced : p));
+    });
+  }, []);
+
   const handleProjectDeleted = useCallback(
     (deletedId: string) => {
       setProjects((prev) => {
@@ -845,7 +859,9 @@ export default function App() {
             ? 'Webhook 设置'
             : productNav === 'pipelines'
             ? `${activeProject?.name ?? '项目'} · 流程记忆池`
-            : productNav === 'submissions'
+            : productNav === 'project_config'
+              ? `${activeProject?.name ?? '项目'} · 项目配置`
+              : productNav === 'submissions'
               ? `${activeProject?.name ?? '项目'} · 问题收件箱`
               : productNav === 'context'
                 ? `${activeProject?.name ?? '项目'} · 项目知识库`
@@ -1331,6 +1347,26 @@ export default function App() {
               </div>
             )}
           </div>
+
+          {/* 5. 项目配置 (Standalone Top-Level Entry, Sibling Below 测试中心, APM-40) */}
+          <button
+            type="button"
+            data-testid="nav-project-config-btn"
+            data-top-level-module="project_config"
+            data-nav-leaf="project_config"
+            aria-current={activeNavLeaf === 'project_config' ? 'page' : undefined}
+            onClick={() => navigateProductNav('project_config')}
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              activeNavLeaf === 'project_config'
+                ? 'bg-teal-500/18 text-teal-100 border border-teal-400/50'
+                : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/60 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 whitespace-nowrap">
+              <Settings className="w-4 h-4 text-teal-400 shrink-0" />
+              项目配置
+            </span>
+          </button>
         </nav>
 
         {/* Bottom-Left Fixed Footer: System Admin Entries (admin-only) + User Info (APM-37) */}
@@ -1845,9 +1881,15 @@ export default function App() {
                 isAdmin={isAdmin}
                 pendingKnowledgeProposalsCount={pendingKnowledgeProposalsCount}
                 onSelectTask={navigateToTask}
+                onKnowledgeMutated={handleKnowledgeMutated}
+              />
+            ) : productNav === 'project_config' ? (
+              <ProjectConfigSection
+                project={activeProject}
+                isAdmin={isAdmin}
                 onProjectUpdated={handleProjectUpdated}
                 onProjectDeleted={handleProjectDeleted}
-                onKnowledgeMutated={handleKnowledgeMutated}
+                onProjectSynced={handleProjectSynced}
               />
             ) : (
               <CockpitView
@@ -1895,7 +1937,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Unified Bottom Navigation Bar (< md) — 4 Top-Level Modules in Strict Order */}
+        {/* Mobile Unified Bottom Navigation Bar (< md) — 5 Top-Level Modules in Strict Order (APM-40) */}
         <nav
           data-testid="mobile-bottom-nav"
           aria-label="移动端主导航"
@@ -1903,7 +1945,7 @@ export default function App() {
         >
           <div
             data-testid="mobile-bottom-nav-unified"
-            className="grid grid-cols-4 px-1.5 py-1 gap-1"
+            className="grid grid-cols-5 px-1 py-1 gap-0.5"
           >
             {/* 1. 项目知识库 */}
             <button
@@ -2024,6 +2066,22 @@ export default function App() {
                 )}
               </span>
               <span>测试中心</span>
+            </button>
+
+            {/* 5. 项目配置 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-project-config"
+              aria-current={activeNavLeaf === 'project_config' ? 'page' : undefined}
+              onClick={() => navigateProductNav('project_config')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeNavLeaf === 'project_config'
+                  ? 'text-teal-200 bg-teal-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <Settings className="w-5 h-5" />
+              <span>项目配置</span>
             </button>
           </div>
         </nav>
