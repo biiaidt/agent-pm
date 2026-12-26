@@ -293,6 +293,7 @@ export const api = {
         detail_level?: SnapshotDetailLevel;
         include_awaiting_device_test?: boolean;
       },
+      requestOptions?: { signal?: AbortSignal },
     ) =>
       request<ProjectSnapshot>(
         `/api/projects/${encodeURIComponent(id)}/snapshot${buildQuery({
@@ -304,6 +305,7 @@ export const api = {
               ? String(options.include_awaiting_device_test)
               : undefined,
         })}`,
+        { signal: requestOptions?.signal },
       ),
   },
 
@@ -455,6 +457,7 @@ export const api = {
         search?: string;
         reporter?: string;
       },
+      requestOptions?: { signal?: AbortSignal },
     ) =>
       request<{ tasks: TaskDTO[] }>(
         `/api/projects/${encodeURIComponent(projectId)}/tasks${buildQuery({
@@ -464,6 +467,7 @@ export const api = {
           search: filters?.search,
           reporter: filters?.reporter,
         })}`,
+        { signal: requestOptions?.signal },
       ),
     create: (projectId: string, input: CreateTaskInput) =>
       request<TaskDTO>(`/api/projects/${encodeURIComponent(projectId)}/tasks`, {
@@ -492,11 +496,12 @@ export const api = {
   },
 
   andon: {
-    get: (projectId?: string) =>
+    get: (projectId?: string, requestOptions?: { signal?: AbortSignal }) =>
       request<AndonStatusDTO>(
         projectId
           ? `/api/projects/${encodeURIComponent(projectId)}/andon`
           : '/api/andon',
+        { signal: requestOptions?.signal },
       ),
     raise: (input: RaiseAndonInput) =>
       request<AndonStatusDTO>(
@@ -699,12 +704,15 @@ export const api = {
 
   testHub: {
     suites: {
-      list: (projectId: string) =>
+      list: (projectId: string, requestOptions?: { signal?: AbortSignal }) =>
         request<{ suites: TestSuiteDTO[] }>(
           `/api/projects/${encodeURIComponent(projectId)}/test-suites`,
+          { signal: requestOptions?.signal },
         ),
-      get: (suiteId: string) =>
-        request<TestSuiteDTO>(`/api/test-suites/${encodeURIComponent(suiteId)}`),
+      get: (suiteId: string, requestOptions?: { signal?: AbortSignal }) =>
+        request<TestSuiteDTO>(`/api/test-suites/${encodeURIComponent(suiteId)}`, {
+          signal: requestOptions?.signal,
+        }),
       create: (projectId: string, input: CreateTestSuiteInput) =>
         request<TestSuiteDTO>(`/api/projects/${encodeURIComponent(projectId)}/test-suites`, {
           method: 'POST',
@@ -803,6 +811,7 @@ export const api = {
       list: (
         projectId: string,
         filters?: { suite_id?: string; status?: string; limit?: number },
+        requestOptions?: { signal?: AbortSignal },
       ) =>
         request<{ runs: TestRunDTO[] }>(
           `/api/projects/${encodeURIComponent(projectId)}/test-runs${buildQuery({
@@ -810,6 +819,7 @@ export const api = {
             status: filters?.status,
             limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
           })}`,
+          { signal: requestOptions?.signal },
         ),
       create: (projectId: string, input: CreateTestRunInput) =>
         request<TestRunStatusResponse>(
@@ -819,9 +829,10 @@ export const api = {
             body: input,
           },
         ),
-      status: (testTaskId: string) =>
+      status: (testTaskId: string, requestOptions?: { signal?: AbortSignal }) =>
         request<TestRunStatusResponse>(
           `/api/test-runs/${encodeURIComponent(testTaskId)}`,
+          { signal: requestOptions?.signal },
         ),
       lineageByRun: (testTaskId: string) =>
         request<TestRunLineageResponse>(
@@ -871,17 +882,21 @@ export const api = {
         }),
     },
 
-    humanQueue: (params?: {
-      project_id?: string;
-      human_stage?: HumanStage;
-      include_revoked?: boolean;
-    }) =>
+    humanQueue: (
+      params?: {
+        project_id?: string;
+        human_stage?: HumanStage;
+        include_revoked?: boolean;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
       request<HumanQueueResponse>(
         `/api/test-hub/human-queue${buildQuery({
           project_id: params?.project_id,
           human_stage: params?.human_stage,
           include_revoked: params?.include_revoked ? 'true' : undefined,
         })}`,
+        { signal: requestOptions?.signal },
       ),
 
     executions: {

@@ -5062,7 +5062,12 @@ export function buildTestHubProjectSnapshot(
       runFailedCps.push(...cpSummary.failed_checkpoints);
       runWarningCps.push(...cpSummary.warning_checkpoints);
 
-      if (String(e.status) === 'waiting_for_human') {
+      const rawHumanStage = resolveEffectiveHumanStage(e);
+      if (
+        String(e.status) === 'waiting_for_human' &&
+        rawHumanStage !== 'revoked' &&
+        !TERMINAL_RUN_STATUSES.has(status)
+      ) {
         runWaitingHumanCount += 1;
         const explicitWaitArts = parseJson<string[]>(e.waiting_artifact_ids_json, []);
         const waitArtIds =
@@ -5078,7 +5083,7 @@ export function buildTestHubProjectSnapshot(
           e.waiting_checkpoint_key === null || e.waiting_checkpoint_key === undefined
             ? null
             : String(e.waiting_checkpoint_key);
-        const stageVal = resolveEffectiveHumanStage(e) ?? 'awaiting_action';
+        const stageVal = rawHumanStage ?? 'awaiting_action';
         waitingHumanExecutions.push({
           project_id: projectId,
           project_name: projectName,
