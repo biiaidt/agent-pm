@@ -194,6 +194,8 @@ import {
   type SubmissionTriageSnapshot,
 } from './submission-triage.js';
 import { buildTestHubProjectSnapshot } from './test-hub.js';
+import type { HumanWebhookDispatcher } from './human-webhook.js';
+import { buildWorkflowPipelineProjectSnapshot } from './workflow-pipeline.js';
 
 export const MAX_ARTIFACT_BYTES = 25 * 1024 * 1024;
 export const MAX_SUBMISSION_ATTACHMENT_BYTES = 10 * 1024 * 1024;
@@ -964,6 +966,7 @@ export class AgentPmService {
   constructor(
     public readonly db: Db,
     public readonly artifactsDir: string,
+    private readonly webhookDispatcher?: HumanWebhookDispatcher,
   ) {}
 
   private requireProjectRow(projectId: string): Row {
@@ -1870,6 +1873,12 @@ export class AgentPmService {
       ? Number(pendingProposalsRow.cnt)
       : 0;
     const testHubSnapshot = buildTestHubProjectSnapshot(this.db, projectId, nowMs);
+    const pipelineSnapshot = buildWorkflowPipelineProjectSnapshot(
+      this.db,
+      projectId,
+      nowMs,
+      this.webhookDispatcher,
+    );
 
     const formatTask = (task: TaskDTO): SnapshotTaskItem =>
       detailLevel === 'full' ? task : toTaskSummaryDTO(task);
@@ -1914,6 +1923,7 @@ export class AgentPmService {
       pending_knowledge_proposals_count: pendingKnowledgeProposalsCount,
       context_index: contextIndex,
       ...testHubSnapshot,
+      ...pipelineSnapshot,
     };
   }
 

@@ -39,6 +39,7 @@ import {
   MAX_SUBMISSION_ATTACHMENT_BYTES,
 } from './service.js';
 import { TestHubService } from './test-hub.js';
+import { WorkflowPipelineService } from './workflow-pipeline.js';
 
 type Variables = {
   actor: AuthActor;
@@ -131,6 +132,7 @@ export interface AppInstance {
   db: Db;
   service: AgentPmService;
   testHub: TestHubService;
+  workflowPipelines: WorkflowPipelineService;
   webhookDispatcher: HumanWebhookDispatcher;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
@@ -151,9 +153,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     silent: silentBootstrap,
   });
 
-  const service = new AgentPmService(db, config.artifactsDir);
   const webhookDispatcher = new HumanWebhookDispatcher(db, config);
+  const service = new AgentPmService(db, config.artifactsDir, webhookDispatcher);
   const testHub = new TestHubService(db, config.artifactsDir, webhookDispatcher);
+  const workflowPipelines = new WorkflowPipelineService(db, webhookDispatcher);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -165,14 +168,16 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.onError((err, c) => {
     if (isHttpError(err)) {
       const extra: Record<string, unknown> = {};
-      if (
-        err.details &&
-        typeof err.details === 'object' &&
-        !Array.isArray(err.details) &&
-        'existing_run' in (err.details as Record<string, unknown>)
-      ) {
-        extra.code = err.code;
-        extra.existing_run = (err.details as Record<string, unknown>).existing_run;
+      if (err.details && typeof err.details === 'object' && !Array.isArray(err.details)) {
+        const detailsObj = err.details as Record<string, unknown>;
+        if ('existing_run' in detailsObj) {
+          extra.code = err.code;
+          extra.existing_run = detailsObj.existing_run;
+        }
+        if ('existing_pipeline' in detailsObj) {
+          extra.code = err.code;
+          extra.existing_pipeline = detailsObj.existing_pipeline;
+        }
       }
       return c.json(
         {
@@ -1681,6 +1686,132 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     });
   });
 
+  // --- Workflow Pipelines & Recovery Memory Pool (APM-33) ---
+  app.get('/api/projects/:id/pipelines', requireAuth, (c) => {
+    const status = c.req.query('status') || undefined;
+    const actionableRaw = c.req.query('actionable_only');
+    let actionable_only: boolean | undefined;
+    if (actionableRaw !== undefined && actionableRaw !== '') {
+      const norm = actionableRaw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') actionable_only = true;
+      else if (norm === 'false' || norm === '0') actionable_only = false;
+      else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"actionable_only" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+    const includeTermRaw = c.req.query('include_terminal');
+    let include_terminal: boolean | undefined;
+    if (includeTermRaw !== undefined && includeTermRaw !== '') {
+      const norm = includeTermRaw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') include_terminal = true;
+      else if (norm === 'false' || norm === '0') include_terminal = false;
+      else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"include_terminal" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+    const limitRaw = c.req.query('limit');
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw !== '') {
+      const parsed = Number.parseInt(limitRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"limit" must be an integer');
+      }
+      limit = parsed;
+    }
+    const offsetRaw = c.req.query('offset');
+    let offset: number | undefined;
+    if (offsetRaw !== undefined && offsetRaw !== '') {
+      const parsed = Number.parseInt(offsetRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"offset" must be an integer');
+      }
+      offset = parsed;
+    }
+
+    return c.json(
+      workflowPipelines.listPipelines(
+        requireParam(c, 'id'),
+        { status, actionable_only, include_terminal, limit, offset },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/pipelines', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = workflowPipelines.createPipeline(
+      requireParam(c, 'id'),
+      body,
+      c.get('actor'),
+    );
+    return c.json(result, result.deduplicated ? 200 : 201);
+  });
+
+  app.get('/api/pipelines/:pipelineId', requireAuth, (c) => {
+    return c.json(
+      workflowPipelines.getPipeline(requireParam(c, 'pipelineId'), c.get('actor')),
+    );
+  });
+
+  app.post('/api/pipelines/:pipelineId/advance', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      workflowPipelines.advanceStep(requireParam(c, 'pipelineId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/pipelines/:pipelineId/heartbeat', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      workflowPipelines.heartbeatPipeline(requireParam(c, 'pipelineId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/pipelines/:pipelineId/fail', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      workflowPipelines.failStep(requireParam(c, 'pipelineId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/pipelines/:pipelineId/recover', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      workflowPipelines.recoverPipeline(requireParam(c, 'pipelineId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/pipelines/:pipelineId/cancel', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      workflowPipelines.cancelPipeline(requireParam(c, 'pipelineId'), body, c.get('actor')),
+    );
+  });
+
   // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
     const actor = authenticateBearer(db, c.req.header('authorization'));
@@ -1690,7 +1821,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         401,
       );
     }
-    return handleMcpRequest(c.req.raw, service, actor, testHub);
+    return handleMcpRequest(c.req.raw, service, actor, testHub, workflowPipelines);
   });
 
   app.all('/mcp/*', (c) => {
@@ -1771,6 +1902,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     db,
     service,
     testHub,
+    workflowPipelines,
     webhookDispatcher,
     loginRateLimiter,
     close: () => {

@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 53 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools + 3 APM-25 knowledge base tools + 4 APM-29 Test Hub tools)
+    // tools/list -> verify all 61 tools (53 prior + 8 APM-33 workflow pipeline tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1107,7 +1107,9 @@ describe('agent-pm server API & MCP', () => {
     const names = (toolsList.result.tools as Array<{ name: string }>).map((t) => t.name).sort();
     assert.deepEqual(names, [
       'abort_run',
+      'advance_workflow_step',
       'cancel_test_run',
+      'cancel_workflow_pipeline',
       'claim_next_test_case',
       'claim_task',
       'clear_andon',
@@ -1115,9 +1117,11 @@ describe('agent-pm server API & MCP', () => {
       'create_submission',
       'create_task',
       'create_test_run',
+      'create_workflow_pipeline',
       'dedupe_check_submission',
       'delete_test_suite',
       'export_test_suites',
+      'fail_workflow_step',
       'get_andon_status',
       'get_human_test_queue',
       'get_project_context',
@@ -1129,14 +1133,17 @@ describe('agent-pm server API & MCP', () => {
       'get_test_run_lineage',
       'get_test_run_status',
       'get_test_suite',
+      'get_workflow_pipeline',
       'heartbeat_run',
       'heartbeat_test_execution',
+      'heartbeat_workflow_pipeline',
       'import_test_suites',
       'link_test_execution_task',
       'list_projects',
       'list_submissions',
       'list_test_runs',
       'list_test_suites',
+      'list_workflow_pipelines',
       'pause_test_execution_for_human',
       'preview_derived_suite',
       'propose_knowledge_entry',
@@ -1145,6 +1152,7 @@ describe('agent-pm server API & MCP', () => {
       'record_submission_repro_attempt',
       'recover_stale_run',
       'recover_stale_test_execution',
+      'recover_workflow_pipeline',
       'report_test_result',
       'request_human_execution_refresh',
       'rerun_test_run',

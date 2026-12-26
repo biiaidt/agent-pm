@@ -79,6 +79,16 @@ import type {
   UserDTO,
   VerificationGateResult,
   WaitingHumanExecutionDTO,
+  AdvanceWorkflowStepInput,
+  CancelWorkflowPipelineInput,
+  CreateWorkflowPipelineInput,
+  CreateWorkflowPipelineResponse,
+  FailWorkflowStepInput,
+  HeartbeatWorkflowPipelineInput,
+  RecoverWorkflowPipelineInput,
+  WorkflowPipelineDetailResponse,
+  WorkflowPipelineListResponse,
+  WorkflowPipelineStatus,
 } from '@agent-pm/shared';
 
 export class ApiError extends Error {
@@ -977,5 +987,72 @@ export const api = {
           })}`,
         ),
     },
+  },
+
+  pipelines: {
+    list: (
+      projectId: string,
+      params?: {
+        status?: WorkflowPipelineStatus;
+        actionable_only?: boolean;
+        include_terminal?: boolean;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<WorkflowPipelineListResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/pipelines${buildQuery({
+          status: params?.status,
+          actionable_only: params?.actionable_only ? 'true' : undefined,
+          include_terminal:
+            params?.include_terminal === false ? 'false' : undefined,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    create: (projectId: string, input: CreateWorkflowPipelineInput) =>
+      request<CreateWorkflowPipelineResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/pipelines`,
+        { method: 'POST', body: input },
+      ),
+
+    get: (pipelineId: string, requestOptions?: { signal?: AbortSignal }) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    advance: (pipelineId: string, input: AdvanceWorkflowStepInput) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/advance`,
+        { method: 'POST', body: input },
+      ),
+
+    heartbeat: (pipelineId: string, input: HeartbeatWorkflowPipelineInput) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/heartbeat`,
+        { method: 'POST', body: input },
+      ),
+
+    fail: (pipelineId: string, input: FailWorkflowStepInput) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/fail`,
+        { method: 'POST', body: input },
+      ),
+
+    recover: (pipelineId: string, input: Partial<RecoverWorkflowPipelineInput> = {}) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/recover`,
+        { method: 'POST', body: input },
+      ),
+
+    cancel: (pipelineId: string, input: Partial<CancelWorkflowPipelineInput> = {}) =>
+      request<WorkflowPipelineDetailResponse>(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/cancel`,
+        { method: 'POST', body: input },
+      ),
   },
 };

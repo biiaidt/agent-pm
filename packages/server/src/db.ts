@@ -715,6 +715,100 @@ CREATE INDEX IF NOT EXISTS idx_context_revisions_context
   ON project_context_revisions(context_id, version DESC);
 `;
 
+/**
+ * APM-33: Cross-project Workflow Pipelines & Recovery Memory Pool tables.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ */
+const WORKFLOW_PIPELINE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS workflow_pipelines (
+  id TEXT PRIMARY KEY,
+  pipeline_key TEXT NOT NULL UNIQUE,
+  project_id TEXT NOT NULL,
+  idempotency_key TEXT,
+  name TEXT NOT NULL,
+  pipeline_type TEXT NOT NULL DEFAULT 'release',
+  status TEXT NOT NULL DEFAULT 'pending',
+  current_step_key TEXT,
+  external_refs_json TEXT NOT NULL DEFAULT '{}',
+  linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  heartbeat_at TEXT,
+  stall_timeout_seconds INTEGER NOT NULL DEFAULT 1800,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER NOT NULL DEFAULT 3,
+  needs_human_attention INTEGER NOT NULL DEFAULT 0,
+  recovery_hint TEXT,
+  recovery_action TEXT NOT NULL DEFAULT 'none',
+  last_error TEXT,
+  claimed_by_role TEXT,
+  claimed_by_name TEXT,
+  claimed_dispatch_id TEXT,
+  created_by_role TEXT NOT NULL,
+  created_by_name TEXT NOT NULL,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  started_at TEXT,
+  completed_at TEXT,
+  canceled_at TEXT,
+  canceled_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS workflow_steps (
+  id TEXT PRIMARY KEY,
+  pipeline_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  step_order INTEGER NOT NULL,
+  step_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  stage_type TEXT NOT NULL DEFAULT 'action',
+  status TEXT NOT NULL DEFAULT 'pending',
+  external_refs_json TEXT NOT NULL DEFAULT '{}',
+  heartbeat_at TEXT,
+  stall_timeout_seconds INTEGER NOT NULL DEFAULT 1800,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  max_retries INTEGER NOT NULL DEFAULT 3,
+  recovery_hint TEXT,
+  last_error TEXT,
+  result_summary TEXT,
+  worker_dispatch_id TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(pipeline_id, step_key),
+  FOREIGN KEY (pipeline_id) REFERENCES workflow_pipelines(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS workflow_pipeline_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pipeline_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  step_key TEXT,
+  event_type TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (pipeline_id) REFERENCES workflow_pipelines(id) ON DELETE CASCADE,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_pipelines_project_idempotency
+  ON workflow_pipelines(project_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_workflow_pipelines_project_status
+  ON workflow_pipelines(project_id, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_steps_pipeline_order
+  ON workflow_steps(pipeline_id, step_order ASC);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_pipeline_events_pipeline
+  ON workflow_pipeline_events(pipeline_id, id DESC);
+`;
+
 function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some((c) => c.name === column);
@@ -1208,6 +1302,15 @@ function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'project_contexts', 'verified_at', 'verified_at TEXT');
   db.exec(KNOWLEDGE_BASE_SCHEMA_SQL);
   backfillProjectContextsAndFts(db, !hadKnowledgeKindBefore);
+
+  // APM-33: Cross-project Workflow Pipelines & Recovery Memory Pool (strictly additive)
+  ensureColumn(
+    db,
+    'projects',
+    'next_pipeline_seq',
+    'next_pipeline_seq INTEGER NOT NULL DEFAULT 1',
+  );
+  db.exec(WORKFLOW_PIPELINE_SCHEMA_SQL);
 }
 
 export function openDatabase(dbPath: string): Db {

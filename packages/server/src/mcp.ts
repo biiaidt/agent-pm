@@ -62,12 +62,20 @@ import {
   TestRerunModeSchema,
   TestRunStatusSchema,
   TestVariantScopeSchema,
+  AdvanceWorkflowStepSchema,
+  CancelWorkflowPipelineSchema,
+  CreateWorkflowPipelineSchema,
+  FailWorkflowStepSchema,
+  HeartbeatWorkflowPipelineSchema,
+  ListWorkflowPipelinesQuerySchema,
+  RecoverWorkflowPipelineSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
 import { HttpError, isHttpError } from './errors.js';
 import { MAX_ARTIFACT_BYTES, type AgentPmService } from './service.js';
 import type { TestHubService } from './test-hub.js';
+import type { WorkflowPipelineService } from './workflow-pipeline.js';
 
 function jsonResult(data: unknown) {
   return {
@@ -79,14 +87,16 @@ function errorResult(err: unknown) {
   let payload: Record<string, unknown>;
   if (isHttpError(err)) {
     const extra: Record<string, unknown> = {};
-    if (
-      err.details &&
-      typeof err.details === 'object' &&
-      !Array.isArray(err.details) &&
-      'existing_run' in (err.details as Record<string, unknown>)
-    ) {
-      extra.code = err.code;
-      extra.existing_run = (err.details as Record<string, unknown>).existing_run;
+    if (err.details && typeof err.details === 'object' && !Array.isArray(err.details)) {
+      const detailsObj = err.details as Record<string, unknown>;
+      if ('existing_run' in detailsObj) {
+        extra.code = err.code;
+        extra.existing_run = detailsObj.existing_run;
+      }
+      if ('existing_pipeline' in detailsObj) {
+        extra.code = err.code;
+        extra.existing_pipeline = detailsObj.existing_pipeline;
+      }
     }
     payload = {
       error: err.code,
@@ -119,6 +129,7 @@ export function createMcpServer(
   service: AgentPmService,
   actor: AuthActor,
   testHub?: TestHubService,
+  workflowPipelines?: WorkflowPipelineService,
 ): McpServer {
   const server = new McpServer({
     name: 'agent-pm',
@@ -140,7 +151,7 @@ export function createMcpServer(
     'get_project_snapshot',
     {
       description:
-        'Return compact orchestrator snapshot: capacity, active/stale runs, queues (default detail_level="summary" with lightweight task/run fields excluding description & acceptance_criteria; queues.awaiting_device_test defaults to [] unless include_awaiting_device_test=true while counts.awaiting_device_test stays exact; pass detail_level="full" for legacy full records), counts, pending_submissions_count, context_index, plus Test Hub active_test_runs, blocked_test_runs, unlinked_failed_executions, and waiting_human_executions.',
+        'Return compact orchestrator snapshot: capacity, active/stale runs, queues (default detail_level="summary" with lightweight task/run fields excluding description & acceptance_criteria; queues.awaiting_device_test defaults to [] unless include_awaiting_device_test=true while counts.awaiting_device_test stays exact; pass detail_level="full" for legacy full records), counts, pending_submissions_count, context_index, Test Hub active/blocked/unlinked/waiting_human summaries, plus APM-33 compact workflow pipeline recovery summaries (active_pipelines, stalled_pipelines, actionable_pipelines, pipeline_counts).',
       inputSchema: {
         project_id: z.string().min(1),
         capabilities: z.array(z.string()).optional(),
@@ -731,6 +742,9 @@ export function createMcpServer(
   if (testHub) {
     registerTestHubTools(server, testHub, actor);
   }
+  if (workflowPipelines) {
+    registerWorkflowPipelineTools(server, workflowPipelines, actor);
+  }
 
   return server;
 }
@@ -1067,11 +1081,134 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
   );
 }
 
+/**
+ * APM-33 Cross-project Workflow Pipelines & Recovery Memory Pool MCP tools (8).
+ * Role/project-scope & 422 secret scanning live in WorkflowPipelineService so REST
+ * and MCP share identical semantics.
+ */
+function registerWorkflowPipelineTools(
+  server: McpServer,
+  workflowPipelines: WorkflowPipelineService,
+  actor: AuthActor,
+): void {
+  server.registerTool(
+    'create_workflow_pipeline',
+    {
+      description:
+        'Create (or idempotently retrieve by idempotency_key) a persistent multi-stage workflow pipeline in the project memory pool. Supports arbitrary stages, external metadata (commit, build_number, test_run_id, worker_dispatch_id, linked_task_keys), stall_timeout_seconds, max_retries, and on_duplicate ("return_existing" | "conflict" -> 409). Enforces 422 secret scanning. Admin/orchestrator only.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        ...CreateWorkflowPipelineSchema._def.schema.shape,
+      },
+    },
+    async ({ project_id, ...input }) =>
+      runTool(() => workflowPipelines.createPipeline(project_id, input, actor)),
+  );
+
+  server.registerTool(
+    'list_workflow_pipelines',
+    {
+      description:
+        'List workflow pipelines for a project with authoritative live stall/recovery evaluation. Supports optional status, actionable_only, include_terminal, limit, and offset filters.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        ...ListWorkflowPipelinesQuerySchema.shape,
+      },
+    },
+    async ({ project_id, ...query }) =>
+      runTool(() => workflowPipelines.listPipelines(project_id, query, actor)),
+  );
+
+  server.registerTool(
+    'get_workflow_pipeline',
+    {
+      description:
+        'Fetch full workflow pipeline detail by UUID or pipeline_key (e.g., WP-APM-1), including ordered steps, external metadata, authoritative stall/recovery status, and event audit trail.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+      },
+    },
+    async ({ pipeline_id }) =>
+      runTool(() => workflowPipelines.getPipeline(pipeline_id, actor)),
+  );
+
+  server.registerTool(
+    'advance_workflow_step',
+    {
+      description:
+        'Advance a workflow pipeline step (action: "start" | "waiting_external" | "complete"), attach external metadata receipts (commit/build_number/test_run_id/linked_task_keys) and result_summary, optionally auto-starting the next step. If a step completes without auto_start_next, the server authoritatively marks the next pending step as actionable ("trigger_next_step"). Admin/orchestrator/worker allowed; enforces 422 secret scanning.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+        ...AdvanceWorkflowStepSchema.shape,
+      },
+    },
+    async ({ pipeline_id, ...input }) =>
+      runTool(() => workflowPipelines.advanceStep(pipeline_id, input, actor)),
+  );
+
+  server.registerTool(
+    'heartbeat_workflow_pipeline',
+    {
+      description:
+        'Refresh pipeline/step heartbeat_at to prevent stall timeout and attach incremental external artifact receipts (build_number, test_run_id, worker_dispatch_id, linked_task_keys, status). Admin/orchestrator/worker allowed; enforces 422 secret scanning.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+        ...HeartbeatWorkflowPipelineSchema.shape,
+      },
+    },
+    async ({ pipeline_id, ...input }) =>
+      runTool(() => workflowPipelines.heartbeatPipeline(pipeline_id, input, actor)),
+  );
+
+  server.registerTool(
+    'fail_workflow_step',
+    {
+      description:
+        'Record a failure on a workflow step, increment retry_count, and auto-evaluate circuit breaking: retryable failures under max_retries expose recovery_action="retry_failed_step"; exceeding max_retries or retryable=false automatically trips needs_human_attention=true ("escalate_human") and dispatches an async APM-32 wakeup webhook. Admin/orchestrator/worker allowed; enforces 422 secret scanning.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+        ...FailWorkflowStepSchema.shape,
+      },
+    },
+    async ({ pipeline_id, ...input }) =>
+      runTool(() => workflowPipelines.failStep(pipeline_id, input, actor)),
+  );
+
+  server.registerTool(
+    'recover_workflow_pipeline',
+    {
+      description:
+        'Claim recovery or trigger retry on a stalled/failed/untriggered workflow pipeline step, refreshing heartbeat_at and recording the recovery actor/dispatch_id. Circuit-broken pipelines (needs_human_attention=true) require reset_retries=true to prevent runaway auto-loops. Optionally dispatches APM-32 wakeup webhook. Admin/orchestrator only.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+        ...RecoverWorkflowPipelineSchema.shape,
+      },
+    },
+    async ({ pipeline_id, ...input }) =>
+      runTool(() => workflowPipelines.recoverPipeline(pipeline_id, input, actor)),
+  );
+
+  server.registerTool(
+    'cancel_workflow_pipeline',
+    {
+      description:
+        'Cancel an active workflow pipeline and mark all unfinished steps as canceled with an optional reason. Admin/orchestrator only.',
+      inputSchema: {
+        pipeline_id: z.string().min(1),
+        ...CancelWorkflowPipelineSchema.shape,
+      },
+    },
+    async ({ pipeline_id, ...input }) =>
+      runTool(() => workflowPipelines.cancelPipeline(pipeline_id, input, actor)),
+  );
+}
+
 export async function handleMcpRequest(
   request: Request,
   service: AgentPmService,
   actor: AuthActor,
   testHub?: TestHubService,
+  workflowPipelines?: WorkflowPipelineService,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response(
@@ -1093,7 +1230,7 @@ export async function handleMcpRequest(
     );
   }
 
-  const server = createMcpServer(service, actor, testHub);
+  const server = createMcpServer(service, actor, testHub, workflowPipelines);
   // Allow up to 25MB binary (base64 ~33.4MB) + JSON-RPC framing so upload_run_artifact
   // and upload_test_artifact honor MAX_ARTIFACT_BYTES (25MB) rather than MCP SDK's 4MB default.
   const transport = new WebStandardStreamableHTTPServerTransport({

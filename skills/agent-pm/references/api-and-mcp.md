@@ -1329,10 +1329,16 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **Test Hub `HumanExecutionWebhookEventType`（3 类）**：`human_execution.started | human_execution.refresh_requested | human_execution.resumed`
 - **Test Hub `HumanWebhookDeliveryStatus`（5 态）**：`not_configured | pending | delivered | failed | deduped`
 
-### 9.1.1 待人工配合 Webhook 配置与投递日志 REST 端点（`admin` / `orchestrator`）
-- `GET / PUT / DELETE /api/webhooks/human-execution/config` — 查询/覆盖/恢复全局人工唤醒 Webhook 配置（优先于环境变量，响应严格脱敏，仅返回 `has_token` / `token_preview` / `header_names`）。
+### 9.1.1 待人工配合与流程记忆池 Webhook 配置及投递日志 REST 端点（`admin` / `orchestrator`）
+- `GET / PUT / DELETE /api/webhooks/human-execution/config` — 查询/覆盖/恢复全局唤醒 Webhook 配置（优先于环境变量，响应严格脱敏，仅返回 `has_token` / `token_preview` / `header_names`）。
 - `GET / PUT / DELETE /api/projects/:id/webhook-config` — 查询/覆盖/恢复单项目级 Webhook 配置（优先级：`project_db > global_db > env`）。
-- `GET /api/webhooks/human-execution/deliveries?project_id=&execution_id=&status=&limit=` — 查询异步 Webhook 投递审计日志与失败原因。
+- `GET /api/webhooks/human-execution/deliveries?project_id=&execution_id=&status=&limit=` — 查询异步 Webhook 投递审计日志与失败原因（同时记录 `human_execution.*` 与 APM-33 `workflow_pipeline.*` 唤醒事件）。
+
+### 9.1.2 跨项目流程记忆池（Workflow Pipelines，APM-33）REST 与 MCP 工具（#54 ~ #61）
+- **MCP 工具（8 个）**：`create_workflow_pipeline`、`list_workflow_pipelines`、`get_workflow_pipeline`、`advance_workflow_step`、`heartbeat_workflow_pipeline`、`fail_workflow_step`、`recover_workflow_pipeline`、`cancel_workflow_pipeline`。
+- **REST 端点**：`GET/POST /api/projects/:id/pipelines`、`GET /api/pipelines/:pipelineId`、`POST /api/pipelines/:pipelineId/{advance,heartbeat,fail,recover,cancel}`。
+- **Snapshot 紧凑摘要**：`get_project_snapshot` 附加 `active_pipelines`、`stalled_pipelines`、`actionable_pipelines`、`pipeline_counts`（严守 APM-18 瘦身红线，不含事件流与大日志）。
+- **错误码补充**：`404 PIPELINE_NOT_FOUND` / `PIPELINE_STEP_NOT_FOUND`；`409 PIPELINE_IDEMPOTENCY_CONFLICT` / `PIPELINE_CIRCUIT_BROKEN` / `PIPELINE_ALREADY_TERMINAL` / `PIPELINE_STEP_CANCELED`；`422 SECRET_LEAK_DETECTED`。
 
 ### 9.2 HTTP 错误码与业务 `error` 标识对照
 - **`400`**（请求或关联校验错误）：

@@ -8,6 +8,7 @@ import {
   type HumanWebhookConfigSource,
   type HumanWebhookDeliveryDTO,
   type HumanWebhookDeliveryStatus,
+  type WorkflowPipelineWebhookPayload,
 } from '@agent-pm/shared';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import type { ServerConfig } from './config.js';
@@ -563,6 +564,259 @@ export class HumanWebhookDispatcher {
     while (this.inflight.size > 0) {
       await Promise.allSettled(Array.from(this.inflight));
     }
+  }
+
+  /**
+   * APM-33: Reuse APM-32 webhook configuration, dedupe window, and delivery logging
+   * to wake up external orchestrators / alert channels on workflow pipeline stalls,
+   * retryable failures, circuit-breaks, or manual recovery triggers.
+   * NEVER throws — failures/timeouts are recorded asynchronously without blocking state transitions.
+   */
+  dispatchPipelineEvent(payload: WorkflowPipelineWebhookPayload): WebhookDispatchEnqueueResult {
+    const deliveryId = crypto.randomUUID();
+    const now = nowIso();
+    const nowMs = Date.parse(now);
+    const eventKey = payload.event_key;
+
+    try {
+      const target = this.resolveEffectiveTarget(payload.project_id);
+
+      if (!target.enabled || !target.url) {
+        this.recordPipelineDeliveryRow({
+          id: deliveryId,
+          payload,
+          targetUrl: null,
+          configSource: target.source,
+          status: 'not_configured',
+          httpStatus: null,
+          durationMs: 0,
+          errorMessage: null,
+          dispatchedAt: null,
+          completedAt: now,
+          createdAt: now,
+        });
+        return {
+          delivery_id: deliveryId,
+          event_id: payload.event_id,
+          event_key: eventKey,
+          status: 'not_configured',
+          dispatched_at: null,
+          config_source: target.source,
+        };
+      }
+
+      if (this.isDuplicateWithinWindow(eventKey, target.dedupeWindowMs, nowMs)) {
+        const sanitizedTarget = sanitizeUrlForLog(target.url);
+        this.recordPipelineDeliveryRow({
+          id: deliveryId,
+          payload,
+          targetUrl: sanitizedTarget,
+          configSource: target.source,
+          status: 'deduped',
+          httpStatus: null,
+          durationMs: 0,
+          errorMessage: `Deduplicated within ${target.dedupeWindowMs}ms window`,
+          dispatchedAt: null,
+          completedAt: now,
+          createdAt: now,
+        });
+        return {
+          delivery_id: deliveryId,
+          event_id: payload.event_id,
+          event_key: eventKey,
+          status: 'deduped',
+          dispatched_at: null,
+          config_source: target.source,
+        };
+      }
+
+      if (target.dedupeWindowMs > 0) {
+        this.markDedupeKey(eventKey, nowMs, target.dedupeWindowMs);
+      }
+
+      const sanitizedTarget = sanitizeUrlForLog(target.url);
+      this.recordPipelineDeliveryRow({
+        id: deliveryId,
+        payload,
+        targetUrl: sanitizedTarget,
+        configSource: target.source,
+        status: 'pending',
+        httpStatus: null,
+        durationMs: null,
+        errorMessage: null,
+        dispatchedAt: now,
+        completedAt: null,
+        createdAt: now,
+      });
+
+      const task = this.sendPipelineAsync(deliveryId, payload, target, sanitizedTarget).finally(
+        () => {
+          this.inflight.delete(task);
+        },
+      );
+      this.inflight.add(task);
+
+      return {
+        delivery_id: deliveryId,
+        event_id: payload.event_id,
+        event_key: eventKey,
+        status: 'pending',
+        dispatched_at: now,
+        config_source: target.source,
+      };
+    } catch (err) {
+      const msg = sanitizeErrorMessage(err);
+      console.warn(`[agent-pm] Pipeline webhook enqueue error (${payload.event_type}): ${msg}`);
+      return {
+        delivery_id: deliveryId,
+        event_id: payload.event_id,
+        event_key: eventKey,
+        status: 'failed',
+        dispatched_at: null,
+        config_source: 'none',
+      };
+    }
+  }
+
+  private async sendPipelineAsync(
+    deliveryId: string,
+    payload: WorkflowPipelineWebhookPayload,
+    target: ResolvedWebhookTarget,
+    sanitizedTarget: string | null,
+  ): Promise<void> {
+    const startMs = Date.now();
+    const targetUrl = target.url!;
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'agent-pm-webhook/1.0',
+      'X-AgentPM-Event': payload.event_type,
+      'X-AgentPM-Event-Id': payload.event_id,
+      'X-AgentPM-Event-Key': payload.event_key,
+      'X-AgentPM-Project-Id': payload.project_id,
+      'X-AgentPM-Pipeline-Key': payload.pipeline_key,
+      'X-AgentPM-Delivery-Id': deliveryId,
+      ...target.headers,
+    };
+    const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+    if (target.token && !hasAuthHeader) {
+      headers.Authorization = `Bearer ${target.token}`;
+    }
+
+    let httpStatus: number | null = null;
+    let errorMessage: string | null = null;
+    let finalStatus: HumanWebhookDeliveryStatus = 'failed';
+
+    try {
+      const res = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(target.timeoutMs),
+      });
+      httpStatus = res.status;
+      if (res.ok) {
+        finalStatus = 'delivered';
+      } else {
+        const bodyPreview = (await res.text().catch(() => '')).trim().slice(0, 200);
+        errorMessage = sanitizeErrorMessage(
+          `Webhook responded with HTTP ${res.status}${bodyPreview ? `: ${bodyPreview}` : ''}`,
+        );
+      }
+    } catch (err) {
+      errorMessage = sanitizeErrorMessage(err);
+    }
+
+    const durationMs = Math.max(0, Date.now() - startMs);
+    const completedAt = nowIso();
+    if (this.closed) return;
+
+    try {
+      this.db
+        .prepare(
+          `UPDATE webhook_deliveries
+           SET status = ?,
+               http_status = ?,
+               duration_ms = ?,
+               error_message = ?,
+               completed_at = ?
+           WHERE id = ?`,
+        )
+        .run(finalStatus, httpStatus, durationMs, errorMessage, completedAt, deliveryId);
+
+      this.db
+        .prepare(
+          `INSERT INTO workflow_pipeline_events
+            (pipeline_id, project_id, step_key, event_type, actor_role, actor_name, payload_json, created_at)
+           VALUES (?, ?, ?, ?, 'orchestrator', 'pipeline-webhook-dispatcher', ?, ?)`,
+        )
+        .run(
+          payload.pipeline_id,
+          payload.project_id,
+          payload.target_step_key ?? payload.step_key,
+          finalStatus === 'delivered' ? 'pipeline_webhook_delivered' : 'pipeline_webhook_failed',
+          JSON.stringify({
+            delivery_id: deliveryId,
+            event_id: payload.event_id,
+            event_type: payload.event_type,
+            target_url: sanitizedTarget,
+            config_source: target.source,
+            http_status: httpStatus,
+            duration_ms: durationMs,
+            error_message: errorMessage,
+          }),
+          completedAt,
+        );
+    } catch {
+      // Ignore safely if database closed during shutdown/test teardown.
+    }
+  }
+
+  private recordPipelineDeliveryRow(args: {
+    id: string;
+    payload: WorkflowPipelineWebhookPayload;
+    targetUrl: string | null;
+    configSource: HumanWebhookConfigSource;
+    status: HumanWebhookDeliveryStatus;
+    httpStatus: number | null;
+    durationMs: number | null;
+    errorMessage: string | null;
+    dispatchedAt: string | null;
+    completedAt: string | null;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+          (id, event_id, event_key, event_type, project_id, test_task_id, test_run_id,
+           execution_id, case_key, human_stage, target_url, config_source, status,
+           http_status, duration_ms, error_message, payload_json, triggered_at,
+           dispatched_at, completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        args.id,
+        args.payload.event_id,
+        args.payload.event_key,
+        args.payload.event_type,
+        args.payload.project_id,
+        args.payload.pipeline_key,
+        args.payload.pipeline_id,
+        args.payload.pipeline_key,
+        args.payload.target_step_key ?? args.payload.step_key ?? 'pipeline',
+        args.payload.recovery_action,
+        args.targetUrl,
+        args.configSource,
+        args.status,
+        args.httpStatus,
+        args.durationMs,
+        args.errorMessage,
+        JSON.stringify(args.payload),
+        args.payload.triggered_at,
+        args.dispatchedAt,
+        args.completedAt,
+        args.createdAt,
+      );
   }
 
   close(): void {

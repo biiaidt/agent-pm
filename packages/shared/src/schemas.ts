@@ -36,6 +36,10 @@ import type {
   UnlinkedFailedExecutionSnapshotDTO,
   WaitingHumanExecutionDTO,
 } from './test-hub.js';
+import type {
+  WorkflowPipelineCountsDTO,
+  WorkflowPipelineSnapshotDTO,
+} from './workflow-pipeline.js';
 import {
   KNOWLEDGE_ONE_LINER_MAX_CHARS,
   KnowledgeAppliesToSchema,
@@ -1014,6 +1018,10 @@ export interface ProjectSnapshot {
   blocked_test_runs: BlockedTestRunSnapshotDTO[];
   unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
   waiting_human_executions: WaitingHumanExecutionDTO[];
+  active_pipelines: WorkflowPipelineSnapshotDTO[];
+  stalled_pipelines: WorkflowPipelineSnapshotDTO[];
+  actionable_pipelines: WorkflowPipelineSnapshotDTO[];
+  pipeline_counts: WorkflowPipelineCountsDTO;
 }
 
 export interface RunDetailBundle {

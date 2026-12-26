@@ -19,6 +19,7 @@ import {
   UserCircle2,
   Hand,
   Layers,
+  Workflow,
 } from 'lucide-react';
 import type {
   ActorRole,
@@ -58,9 +59,11 @@ import { TokensMcpView } from './components/TokensMcpView';
 import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AndonBanner } from './components/AndonBanner';
+import { WorkflowPipelinesView } from './components/WorkflowPipelinesView';
 
 type ProductNavView =
   | 'cockpit'
+  | 'pipelines'
   | 'submissions'
   | 'device_test'
   | 'context'
@@ -622,6 +625,9 @@ export default function App() {
   const pendingKnowledgeProposalsCount = isAdmin
     ? (activeSnapshot?.pending_knowledge_proposals_count ?? 0)
     : 0;
+  const activePipelinesCount = activeSnapshot?.pipeline_counts?.active ?? activeSnapshot?.active_pipelines?.length ?? 0;
+  const actionablePipelinesCount = activeSnapshot?.pipeline_counts?.actionable ?? activeSnapshot?.actionable_pipelines?.length ?? 0;
+  const stalledPipelinesCount = activeSnapshot?.pipeline_counts?.stalled ?? activeSnapshot?.stalled_pipelines?.length ?? 0;
   const activeTestRunsCount = activeSnapshot?.active_test_runs?.length ?? 0;
   const blockedTestRunsCount = activeSnapshot?.blocked_test_runs?.length ?? 0;
   const waitingHumanExecutions = (activeSnapshot?.waiting_human_executions ?? []).filter(
@@ -666,13 +672,15 @@ export default function App() {
         ? '成员管理'
         : productNav === 'tokens'
           ? 'Token 管理'
-          : productNav === 'submissions'
-            ? `${activeProject?.name ?? '项目'} · 问题收件箱`
-            : productNav === 'context'
-              ? `${activeProject?.name ?? '项目'} · 项目知识库`
-              : productNav === 'device_test'
-                ? `${activeProject?.name ?? '项目'} · 待真机试测`
-                : `${activeProject?.name ?? 'Agent PM'} · 总览看板`;
+          : productNav === 'pipelines'
+            ? `${activeProject?.name ?? '项目'} · 流程记忆池`
+            : productNav === 'submissions'
+              ? `${activeProject?.name ?? '项目'} · 问题收件箱`
+              : productNav === 'context'
+                ? `${activeProject?.name ?? '项目'} · 项目知识库`
+                : productNav === 'device_test'
+                  ? `${activeProject?.name ?? '项目'} · 待真机试测`
+                  : `${activeProject?.name ?? 'Agent PM'} · 总览看板`;
 
   return (
     <div
@@ -955,6 +963,43 @@ export default function App() {
                   {activeAgentCount}
                 </span>
               )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="nav-pipelines-btn"
+              aria-current={!routeTaskKey && productNav === 'pipelines' ? 'page' : undefined}
+              onClick={() => navigateProductNav('pipelines')}
+              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                !routeTaskKey && productNav === 'pipelines'
+                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                <Workflow className="w-4 h-4 text-cyan-400 shrink-0" />
+                流程记忆池
+              </span>
+              {actionablePipelinesCount > 0 ? (
+                <span
+                  data-testid="nav-pipelines-alert-badge"
+                  className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums ${
+                    stalledPipelinesCount > 0
+                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                      : 'bg-red-500/25 text-red-200 border border-red-400/50'
+                  }`}
+                >
+                  {actionablePipelinesCount}
+                </span>
+              ) : activePipelinesCount > 0 ? (
+                <span
+                  data-testid="nav-pipelines-active-badge"
+                  className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 tabular-nums"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse-soft" />
+                  {activePipelinesCount}
+                </span>
+              ) : null}
             </button>
 
             <button
@@ -1433,6 +1478,17 @@ export default function App() {
                   </button>
                 )}
               </div>
+            ) : productNav === 'pipelines' ? (
+              <WorkflowPipelinesView
+                project={activeProject}
+                isAdmin={isAdmin}
+                pipelineCounts={activeSnapshot?.pipeline_counts ?? null}
+                onSelectTask={navigateToTask}
+                onSelectTestRun={navigateToTestRun}
+                onDataMutated={() => {
+                  if (activeProjectId) void loadProjectData(activeProjectId, true);
+                }}
+              />
             ) : productNav === 'submissions' ? (
               <SubmissionsView
                 project={activeProject}
