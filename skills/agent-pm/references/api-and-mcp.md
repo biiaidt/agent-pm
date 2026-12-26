@@ -53,8 +53,8 @@
 | 33 | `import_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suites`（`1..50` 个套件树，含 `variants[]`、`stages[].smoke`、`cases[].smoke` 与 `cases[].checkpoints[]`）, `prune?`（默认 `false`） | 返回 `{ project_id, prune, suites: [{ suite_id, suite_key, created, stages: {created,updated,pruned}, cases: {created,updated,pruned} }] }`；按 `suite_key/stage_key/case_key` 幂等 Upsert，校验 `failure_policy`、`depends_on` DAG、`variants[]` 继承环/父节点存在性、`when` 表达式与敏感扫描（`400`/`422`） |
 | 34 | `export_test_suites` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`） | 返回 `{ format: "agent-pm.test-suites/v1", exported_at, project_id, suites }`（完整保留 `variants[]`、`smoke` 与 `checkpoints[]`），可直接回传 `import_test_suites` |
 | 35 | `delete_test_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `suite_id`（套件 UUID） | 返回 `{ deleted: true, id }`；删除模板不影响既有 Test Run 已冻结的快照 |
-| 36 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?` | 返回 `TestRunStatusResponse`；执行 Base+Variant Derive（渲染 `{{params.*}}`、评估 `when`、按 `scope` 裁剪）并冻结 100% 确定值检查点快照，原子分配唯一 `test_task_id`（`TR-<KEY_PREFIX>-<SEQ>`）；变体不存在返 `404 VARIANT_NOT_FOUND`，未解析参数返 `422 UNRESOLVED_TEMPLATE_PARAM`，禁用套件返 `409 TEST_SUITE_DISABLED`，无适用用例返 `422 TEST_SUITE_EMPTY` |
-| 37 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，含 `variant_key`/`spec_ref`/`scope` 与 `counts`） |
+| 36 | `create_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id`（UUID 或 `suite_key`）, `artifact` (`{ version, build_number?, channel?, installer_url?, sha256?, commits? }`), `round?`, `parent_run_id?`, `rerun_mode?` (`full\|from_failed`), `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `idempotency_key?`, `force_new?` (`false`), `allow_concurrent?` (`false`) | 返回 `TestRunStatusResponse`；在 SQLite `BEGIN IMMEDIATE` 原子事务内执行幂等查重（命中 `(project_id, idempotency_key)` 直接返回原单并标记 `deduplicated: true`，REST 返回 `200`）与默认并发防重门禁（同 `(project_id, suite_id, variant_key)` 存在 `queued`/`running` 活跃单返 `409 ACTIVE_TEST_RUN_EXISTS`，同 `parent_run_id` 存在非 `canceled` 且同 `sha256`/`build_number` 子单返 `409 DUPLICATE_RERUN_CONFLICT`，均附完整 `existing_run` 摘要且**不消耗 `next_test_run_seq`**；已 `canceled` 单不阻塞；仅显式 `force_new: true` 或 `allow_concurrent: true` 放行）；随后执行 Base+Variant Derive 冻结检查点快照并分配 `TR-<KEY_PREFIX>-<SEQ>` |
+| 37 | `list_test_runs` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `suite_id?`（UUID 或 `suite_key`）, `status?` (`queued\|running\|blocked\|canceled\|passed\|passed_with_warnings`), `limit?` (`1..200`, 默认 `50`) | 返回 `{ runs: TestRunDTO[] }`（按 `seq DESC` 倒序，含 `variant_key`/`spec_ref`/`scope`/`idempotency_key` 与 `counts`） |
 | 38 | `get_test_run_status` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`（`TR-<PREFIX>-<SEQ>` 或 Run UUID，大小写不敏感） | 返回 `TestRunStatusResponse`：包含 `run`（含 `variant_key`/`spec_ref`/`scope`）、`release_qualified`、`warnings_summary`、`checkpoint_stats`、`failed_checkpoints[]`、`warning_checkpoints[]`、`waiting_human_executions[]`、`progress`、`current_stage_key`、分组 `stages[].executions[]`、`warnings`、`failures`、`pending_block`、`blocked`、`stale_executions`、`artifacts` |
 | 39 | `claim_next_test_case` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `test_task_id`, `agent_name`, `host`, `capabilities?` (`string[]`), `lease_minutes?` (`1..240`) | 返回 `ClaimTestCaseResponse`：`status` 为 `assigned`（附带 `execution`［`snapshot.checkpoints[]` 全部为已渲染确定值］与 `artifact`）\| `wait_dependencies`（含 `reason`: `waiting_for_human` / `serial_in_progress` / `depends_on_pending` / `capability_mismatch` / `parallel_stage_converging` / `stage_converging_to_block`）\| `pipeline_blocked` \| `run_completed` |
 | 40 | `heartbeat_test_execution` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `phase_note?`, `extend_minutes?` (`1..240`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus, should_abort: boolean }`；非 `running` 状态（含 `waiting_for_human`）返 `409 EXECUTION_NOT_RUNNING`；当 `run_status === "blocked"` 时 `should_abort: true` |
@@ -62,7 +62,7 @@
 | 42 | `recover_stale_test_execution` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id?`, `test_task_id?`（二选一）, `action?` (`requeue\|fail`, 默认 `requeue`), `force?`（默认 `false`）, `reason` | 返回 `{ recovered: TestExecutionDTO[], run: TestRunDTO \| null }`；**严格跳过 `waiting_for_human` 执行项**（按 `execution_id` 定向调用返回 **`409 EXECUTION_WAITING_FOR_HUMAN`**）；未过期且 `force=false` 返 `409 LEASE_NOT_EXPIRED`；`attempt >= 3` 或 `action="fail"` 自动记为 `failed` |
 | 43 | `upload_test_artifact` | `agent-pm-worker` | `admin` / `orchestrator` / **`worker`** | `execution_id`, `filename`, `mime_type?`, `kind?` (`screenshot\|storyboard\|video\|log\|report_json\|other`), `content_base64` | 返回 `{ artifact: TestArtifactDTO }`（含 `id`、`sha256`、`download_url`）；单文件上限 **25MB**（`413`），空文件 `400 EMPTY_ARTIFACT`，非法扩展名 `415 UNSUPPORTED_ARTIFACT_TYPE`，文本类自动敏感扫描（`422`） |
 | 44 | `link_test_execution_task` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `execution_id`, `task_key`, `note?` | 返回 `{ execution, task_key, linked_task_keys, already_linked }`；将已有修复 Ticket 双向绑定到 `failed` 执行项（非 `failed` 返 `409 EXECUTION_NOT_FAILED`，已取消单返 `409 TASK_CANCELED`） |
-| 45 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?` | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`（均可显式覆写）、`round = parent.round + 1`；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
+| 45 | `rerun_test_run` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `parent_run_id`（Run UUID 或 `TR-<PREFIX>-<SEQ>`）, `rerun_mode?` (`full\|from_failed`, 默认 `full`), `round?`, `variant_key?`, `spec_ref?`, `scope?` (`full\|delta_plus_smoke`), `note?`, `artifact?`, `version?`, `build_number?`, `channel?`, `installer_url?`, `sha256?`, `commits?`, `idempotency_key?`, `force_new?` (`false`), `allow_concurrent?` (`false`) | 返回新轮次的 `TestRunStatusResponse`；自动继承 `suite_id`、`root_run_id`、`variant_key`、`spec_ref` 与 `scope`（均可显式覆写）、`round = parent.round + 1`；内置与 `create_test_run` 同源的 `BEGIN IMMEDIATE` 原子幂等（`idempotency_key` 命中返 `deduplicated: true`）与默认 `409` 防重（`DUPLICATE_RERUN_CONFLICT` / `ACTIVE_TEST_RUN_EXISTS` + `existing_run`，不消耗单号，已 `canceled` 单不阻塞）；`from_failed` 要求父 Run 为 `blocked`（否则返 `409 PARENT_NOT_BLOCKED`） |
 | 46 | `get_test_run_lineage` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id`, `root_run_id?`（Run UUID 或任意轮次 `TR-KEY`）, `version?`, `suite_id?`（`root_run_id` 与 `version` 至少传一个） | 返回 `TestRunLineageResponse`：串联 R1 失败项、关联修复 Ticket 实时状态（`status`、`human_verification`）、R2..RN 重测结果、`warnings_summary` 与 `release_qualified` 门禁结论 |
 | 47 | `preview_derived_suite` | `agent-pm-orchestrator` | `admin` / `orchestrator`（REST 含 `member`；`worker` `403`） | `suite_id`（套件 UUID）, `variant_key?`, `scope?` (`full\|delta_plus_smoke`) | 返回 `DerivedSuitePreviewDTO`（只读预览）：解析多层 `inheritance_chain`、合并 `effective_params`、计算 `changed_params`、渲染 `{{params.*}}`、评估 `when`、应用 `overrides` 并输出 `pruned_stage_keys`、`summary` 与每个检查点的 `applicable` / `derivation_source` / `matched_by` |
 | 48 | `pause_test_execution_for_human` | `agent-pm-worker`（或 `orchestrator`） | `admin` / `orchestrator` / **`worker`**（`member` `403`） | `execution_id`, `checkpoint_key?`, `instruction_for_human`（必填）, `artifact_ids?` (`string[]`) | 返回 `{ execution: TestExecutionDTO, run_status: TestRunStatus }`；将 `running` 执行项置为 **`waiting_for_human`**，记录 `paused_at` 与 `remaining_lease_seconds`，将 **`lease_expires_at` 冻结为 `null`**（僵死回收自动跳过）；非 `running` 返 `409 EXECUTION_NOT_RUNNING`，非法 `checkpoint_key` 返 `422 CHECKPOINT_INVALID_KEY` |
@@ -510,6 +510,59 @@ sequenceDiagram
    - `restored_lease_seconds = Math.max(remaining_lease_seconds ?? 0, 600)`（至少保障 **10 分钟 / 600 秒** 宽裕续跑窗口），更新 `lease_expires_at = now + restored_lease_seconds`、`resumed_at = now`、`last_heartbeat_at = now`、`human_resumed = true`。
 5. **`waiting_human_executions[]` 推送字段说明**（同时出现在 `get_project_snapshot` 与 `get_test_run_status`）：
    - `test_task_id`、`test_run_id`、`execution_id`、`stage_key`、`stage_name`、`case_key`、`case_title`、`checkpoint_key`、`instruction_for_human`、`artifact_ids`、`artifact_urls`、`paused_at`、`remaining_lease_seconds`、`variant_key`、`spec_ref`。
+
+### 4.4.5 Test Hub 并发防重互斥、`idempotency_key` 幂等与 `409` 复用协作协议（APM-31）
+
+`create_test_run` 与 `rerun_test_run`（REST 与 MCP）在 SQLite `BEGIN IMMEDIATE` 原子写事务内内置双层防重保护，且全部冲突拦截均在分配 `next_test_run_seq` 之前执行（**绝不产生脏单、绝不跳号**）：
+
+1. **可选 `idempotency_key` 幂等键（强烈推荐巡检与构建回调必传）**：
+   - 在 `(project_id, idempotency_key)` 上建有 SQLite 唯一部分索引（`WHERE idempotency_key IS NOT NULL`）；
+   - 推荐命名规范：`<action>:<suite_or_parent>:<variant_or_base>:<sha256_prefix_or_build>`（例如 `rerun:TR-UNINST-26:channel-dev-primary:build-89`）；
+   - 并发或重复请求携带相同 `idempotency_key` 时，服务端原子返回同一张已存在 Test Run，响应包含 **`deduplicated: true`**（REST 返回 `200 OK`，首次创建返回 `201 Created`），不重复建单、不消耗单号。
+2. **默认开启的并发互斥与同包防重测（`force_new=false` & `allow_concurrent=false`）**：
+   - **同父单同包防重测（`409 DUPLICATE_RERUN_CONFLICT`）**：当传入 `parent_run_id` 时，若同 `(project_id, parent_run_id, variant_key)` 下已存在非 `canceled` 且制品指纹相同（双方均提供 `artifact.sha256` 时比对 `sha256`；否则比对 `artifact.build_number`）的子测试单，直接返回 `409`。
+   - **活跃单互斥（`409 ACTIVE_TEST_RUN_EXISTS`）**：同 `(project_id, suite_id, variant_key)` 若已存在 `status IN ('queued', 'running')` 的活跃测试单，直接返回 `409`。
+   - **已取消单不阻塞**：`status = 'canceled'` 的测试单不参与上述两条冲突拦截，允许正常重新发起。
+   - **显式逃生开关**：仅在人工明确需要并行同变体/同包重测时显式传 `force_new: true`（或兼容别名 `allow_concurrent: true`）放行。
+3. **`409 Conflict` 结构化响应体（REST 与 MCP 一致）**：
+   ```json
+   {
+     "error": "ACTIVE_TEST_RUN_EXISTS",
+     "code": "ACTIVE_TEST_RUN_EXISTS",
+     "message": "Active test run TR-UNINST-27 (status=running, round=15, variant=channel-dev-primary) already exists for suite \"release-gate\"...",
+     "existing_run": {
+       "id": "<RUN_UUID>",
+       "key": "TR-UNINST-27",
+       "test_task_id": "TR-UNINST-27",
+       "project_id": "uninstaller",
+       "suite_id": "<SUITE_UUID>",
+       "suite_key": "release-gate",
+       "suite_name": "Release Gate",
+       "status": "running",
+       "variant_key": "channel-dev-primary",
+       "scope": "full",
+       "spec_ref": null,
+       "round": 15,
+       "round_no": 15,
+       "parent_run_id": "<PARENT_UUID>",
+       "parent_test_task_id": "TR-UNINST-26",
+       "root_run_id": "<ROOT_UUID>",
+       "root_test_task_id": "TR-UNINST-1",
+       "artifact": { "version": "2.5.0", "build_number": "89", "sha256": "..." },
+       "idempotency_key": "rerun:TR-UNINST-26:channel-dev-primary:build-89",
+       "created_at": "2026-12-26T02:00:00.000Z",
+       "updated_at": "2026-12-26T02:00:10.000Z"
+     },
+     "details": {
+       "conflict_type": "active_run",
+       "existing_run": { "...": "同上" },
+       "hint": "Reuse existing_run via get_test_run_status / claim_next_test_case instead of creating a duplicate run and canceling it."
+     }
+   }
+   ```
+4. **AI 协作协议（强制）**：
+   - 定时巡检与构建回调发起测试/重测时，**优先构造确定性 `idempotency_key`**；
+   - 一旦命中 `409 ACTIVE_TEST_RUN_EXISTS` 或 `409 DUPLICATE_RERUN_CONFLICT`，**直接读取 `existing_run.test_task_id` 复用并跟进（调用 `get_test_run_status` / 派发 Worker 执行 `claim_next_test_case`）**，**严禁使用 `force_new: true` 强建第二单后再调用 `cancel_test_run` 擦屁股**。
 
 ### 4.5 Test Hub 状态机流转图与 RBAC 权限矩阵
 

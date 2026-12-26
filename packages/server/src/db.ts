@@ -442,6 +442,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
   note TEXT,
   blocked_reason TEXT,
   blocked_detail_json TEXT,
+  idempotency_key TEXT,
   created_by_role TEXT NOT NULL,
   created_by_name TEXT NOT NULL,
   created_by_user_id TEXT,
@@ -1093,10 +1094,19 @@ function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'test_executions', 'human_outcome', 'human_outcome TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_at', 'human_revoked_at TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_reason', 'human_revoked_reason TEXT');
+  // APM-31: Test Hub atomic concurrency dedupe & idempotency key (strictly additive)
+  ensureColumn(db, 'test_runs', 'idempotency_key', 'idempotency_key TEXT');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_run ON tasks(source_test_run_id);
     CREATE INDEX IF NOT EXISTS idx_test_runs_root ON test_runs(project_id, root_run_id, round);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_test_runs_project_idempotency_key
+      ON test_runs(project_id, idempotency_key)
+      WHERE idempotency_key IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_test_runs_active_scope
+      ON test_runs(project_id, suite_id, COALESCE(variant_key, ''), status);
+    CREATE INDEX IF NOT EXISTS idx_test_runs_parent_variant
+      ON test_runs(project_id, parent_run_id, COALESCE(variant_key, ''), status);
     CREATE INDEX IF NOT EXISTS idx_submissions_project_permalink ON submissions(project_id, source_permalink);
     CREATE INDEX IF NOT EXISTS idx_test_executions_human_stage ON test_executions(status, human_stage);
   `);

@@ -161,9 +161,20 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.onError((err, c) => {
     if (isHttpError(err)) {
+      const extra: Record<string, unknown> = {};
+      if (
+        err.details &&
+        typeof err.details === 'object' &&
+        !Array.isArray(err.details) &&
+        'existing_run' in (err.details as Record<string, unknown>)
+      ) {
+        extra.code = err.code;
+        extra.existing_run = (err.details as Record<string, unknown>).existing_run;
+      }
       return c.json(
         {
           error: err.code,
+          ...extra,
           message: err.message,
           ...(err.details !== undefined ? { details: err.details } : {}),
         },
@@ -1295,10 +1306,12 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.post('/api/projects/:id/test-runs/rerun', requireAuth, async (c) => {
     const body = await readJsonBody(c);
-    return c.json(
-      testHub.rerunTestRun({ projectId: requireParam(c, 'id') }, body, c.get('actor')),
-      201,
+    const created = testHub.rerunTestRun(
+      { projectId: requireParam(c, 'id') },
+      body,
+      c.get('actor'),
     );
+    return c.json(created, created.deduplicated ? 200 : 201);
   });
 
   app.get('/api/projects/:id/test-runs', requireAuth, (c) => {
@@ -1318,7 +1331,8 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.post('/api/projects/:id/test-runs', requireAuth, async (c) => {
     const body = await readJsonBody(c);
-    return c.json(testHub.createTestRun(requireParam(c, 'id'), body, c.get('actor')), 201);
+    const created = testHub.createTestRun(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(created, created.deduplicated ? 200 : 201);
   });
 
   app.get('/api/test-runs/:testTaskId', requireAuth, (c) => {
@@ -1343,10 +1357,12 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     if (contentType.includes('application/json')) {
       body = await readJsonBody(c);
     }
-    return c.json(
-      testHub.rerunTestRun({ parentRunId: requireParam(c, 'testTaskId') }, body, c.get('actor')),
-      201,
+    const created = testHub.rerunTestRun(
+      { parentRunId: requireParam(c, 'testTaskId') },
+      body,
+      c.get('actor'),
     );
+    return c.json(created, created.deduplicated ? 200 : 201);
   });
 
   app.post('/api/test-runs/:testTaskId/claim', requireAuth, async (c) => {

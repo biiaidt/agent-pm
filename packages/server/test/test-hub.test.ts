@@ -589,8 +589,8 @@ describe('APM-6 Test Hub', () => {
     });
     assert.equal(noParent.status, 400);
 
-    // default rerun_mode with parent = full (all pending)
-    const run3 = await createRun(env, 'alpha', { suite_id: 'release-smoke', artifact: ARTIFACT, parent_run_id: tt1 });
+    // default rerun_mode with parent = full (all pending); force_new overrides APM-31 duplicate-rerun mutex for this fixture
+    const run3 = await createRun(env, 'alpha', { suite_id: 'release-smoke', artifact: ARTIFACT, parent_run_id: tt1, force_new: true });
     assert.equal(run3.run.rerun_mode, 'full');
     assert.equal(run3.progress.counts.pending, 7);
     assert.equal(run3.progress.counts.inherited, 0);
@@ -607,11 +607,11 @@ describe('APM-6 Test Hub', () => {
     assert.equal(st3.progress.total, 7);
     assert.equal(execByKey(st3, 'first-launch').title, 'First launch');
     assert.equal(execByKey(st3, 'feat-c').status, 'pending');
-    const run4 = await createRun(env, 'alpha', { suite_id: suiteId, artifact: { ...ARTIFACT, version: '2.5.0' } });
+    const run4 = await createRun(env, 'alpha', { suite_id: suiteId, artifact: { ...ARTIFACT, version: '2.5.0' }, force_new: true });
     assert.equal(run4.progress.total, 7); // -feat-c +feat-e
     assert.equal(execByKey(run4, 'first-launch').title, 'First launch (changed)');
     assert.equal(run4.run.round, 1); // new version starts a new round sequence
-    const run5 = await createRun(env, 'alpha', { suite_id: suiteId, artifact: { ...ARTIFACT, version: '2.5.0' } });
+    const run5 = await createRun(env, 'alpha', { suite_id: suiteId, artifact: { ...ARTIFACT, version: '2.5.0' }, force_new: true });
     assert.equal(run5.run.round, 2); // auto-increment per suite + version
     // Deleting the template keeps frozen runs readable
     assert.equal((await req(env, `/api/test-suites/${suiteId}`, { method: 'DELETE', token: env.orchestratorToken })).status, 200);
@@ -901,7 +901,7 @@ describe('APM-6 Test Hub', () => {
     }
 
     // worker (alpha-only) forbidden template/run-management actions
-    const alphaRun = await createRun(env, 'alpha', { suite_id: 'release-smoke', artifact: ARTIFACT });
+    const alphaRun = await createRun(env, 'alpha', { suite_id: 'release-smoke', artifact: ARTIFACT, force_new: true });
     const alphaTT = alphaRun.run.test_task_id;
     const forbidden: Array<[string, string, unknown]> = [
       ['GET', '/api/projects/alpha/test-suites', undefined],

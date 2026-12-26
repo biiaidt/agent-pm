@@ -431,6 +431,9 @@ export const CreateTestRunSchema = z.object({
   spec_ref: z.string().trim().min(1).max(200).optional(),
   scope: TestVariantScopeSchema.optional(),
   note: z.string().max(5000).optional(),
+  idempotency_key: z.string().trim().min(1).max(200).optional(),
+  force_new: z.boolean().optional(),
+  allow_concurrent: z.boolean().optional(),
 });
 export type CreateTestRunInput = z.infer<typeof CreateTestRunSchema>;
 
@@ -544,6 +547,9 @@ export const RerunTestRunSchema = z.object({
     .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
     .optional(),
   commits: z.array(TestCommitItemSchema).max(200).optional(),
+  idempotency_key: z.string().trim().min(1).max(200).optional(),
+  force_new: z.boolean().optional(),
+  allow_concurrent: z.boolean().optional(),
 });
 export type RerunTestRunInput = z.infer<typeof RerunTestRunSchema>;
 
@@ -805,12 +811,39 @@ export interface TestRunDTO {
   note: string | null;
   blocked_reason: string | null;
   blocked_detail: TestRunBlockedDetail | null;
+  idempotency_key?: string | null;
   created_by_role: string;
   created_by_name: string;
   created_at: string;
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+}
+
+export type TestRunConflictCode = 'ACTIVE_TEST_RUN_EXISTS' | 'DUPLICATE_RERUN_CONFLICT';
+
+export interface TestRunConflictExistingDTO {
+  id: string;
+  key: string;
+  test_task_id: string;
+  project_id: string;
+  suite_id: string;
+  suite_key: string;
+  suite_name: string;
+  status: TestRunStatus;
+  variant_key: string | null;
+  scope: TestVariantScope;
+  spec_ref: string | null;
+  round: number;
+  round_no: number;
+  parent_run_id: string | null;
+  parent_test_task_id: string | null;
+  root_run_id: string;
+  root_test_task_id: string;
+  artifact: TestBuildArtifact;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface DeleteTestRunResponse {
@@ -941,6 +974,7 @@ export interface TestStageProgress {
 
 export interface TestRunStatusResponse {
   generated_at: string;
+  deduplicated?: boolean;
   run: TestRunDTO;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];

@@ -265,6 +265,7 @@ describe('APM-28: Test Hub safe test run deletion (API, atomic cleanup, lineage,
         variant_key: opts.variant_key,
         artifact: { version, build_number: '101', channel: 'rc' },
         note: opts.note,
+        force_new: true,
       },
     });
     assert.equal(res.status, 201, JSON.stringify(res.data));
@@ -717,11 +718,11 @@ describe('APM-28: Test Hub safe test run deletion (API, atomic cleanup, lineage,
     const r2Key = r2.data.run.test_task_id as string;
     const r2Id = r2.data.run.id as string;
 
-    // Create R3 from R2 and pass with warnings
+    // Create R3 from R2 and pass with warnings (R2 is intentionally left queued for lineage delete fixture)
     const r3 = await req(env.instance.app, `/api/test-runs/${r2Key}/rerun`, {
       method: 'POST',
       token: env.adminToken,
-      body: { rerun_mode: 'full', version: '4.0.0', build_number: '103' },
+      body: { rerun_mode: 'full', version: '4.0.0', build_number: '103', force_new: true },
     });
     assert.equal(r3.status, 201);
     const r3Key = r3.data.run.test_task_id as string;
@@ -814,13 +815,13 @@ describe('APM-28: Test Hub safe test run deletion (API, atomic cleanup, lineage,
     const s2 = await req(env.instance.app, `/api/test-runs/${s1Key}/rerun`, {
       method: 'POST',
       token: env.adminToken,
-      body: { rerun_mode: 'full', version: '5.0.0', build_number: '202' },
+      body: { rerun_mode: 'full', version: '5.0.0', build_number: '202', force_new: true },
     });
     const s2Key = s2.data.run.test_task_id as string;
     const s3 = await req(env.instance.app, `/api/test-runs/${s2Key}/rerun`, {
       method: 'POST',
       token: env.adminToken,
-      body: { rerun_mode: 'full', version: '5.0.0', build_number: '203' },
+      body: { rerun_mode: 'full', version: '5.0.0', build_number: '203', force_new: true },
     });
     const s3Key = s3.data.run.test_task_id as string;
     const s3Id = s3.data.run.id as string;

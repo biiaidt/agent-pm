@@ -29,6 +29,7 @@ const VALID_TEST_RUN_STATUSES = new Set([
   'queued',
   'running',
   'blocked',
+  'canceled',
   'passed',
   'passed_with_warnings',
 ]);
@@ -618,17 +619,21 @@ Usage:
   node ticket-cli.mjs test-suite-import [--project ID] (--file JSON_FILE | --json-stdin) [--prune [true|false]]
   node ticket-cli.mjs test-suite-export [--project ID] [--suite SUITE_ID_OR_KEY] [--out JSON_FILE]
   node ticket-cli.mjs test-runs [--project ID] [--suite SUITE_ID_OR_KEY]
-                                [--status queued|running|blocked|passed|passed_with_warnings] [--limit 1..200]
+                                [--status queued|running|blocked|canceled|passed|passed_with_warnings] [--limit 1..200]
   node ticket-cli.mjs test-run-create [--project ID] --suite SUITE_ID_OR_KEY --version VER
                                       [--build-number STR] [--channel STR] [--installer-url URL] [--sha256 HEX64]
                                       [--commit SHA]... [--round N] [--parent-run-id ID_OR_TR_KEY]
                                       [--rerun-mode full|from_failed] [--variant VARIANT_KEY]
-                                      [--scope full|delta_plus_smoke] [--spec-ref STR] [--note STR] [--json-stdin]
+                                      [--scope full|delta_plus_smoke] [--spec-ref STR] [--note STR]
+                                      [--idempotency-key STR] [--force-new [true|false]] [--allow-concurrent [true|false]]
+                                      [--json-stdin]
   node ticket-cli.mjs test-run-status --test-task-id TR_KEY_OR_UUID [--out JSON_FILE]
   node ticket-cli.mjs test-run-rerun --parent-run-id TR_KEY_OR_UUID [--project ID] [--rerun-mode full|from_failed]
                                      [--round N] [--variant VARIANT_KEY] [--scope full|delta_plus_smoke]
                                      [--spec-ref STR] [--version VER] [--build-number STR] [--channel STR]
-                                     [--installer-url URL] [--sha256 HEX64] [--commit SHA]... [--note STR] [--json-stdin]
+                                     [--installer-url URL] [--sha256 HEX64] [--commit SHA]... [--note STR]
+                                     [--idempotency-key STR] [--force-new [true|false]] [--allow-concurrent [true|false]]
+                                     [--json-stdin]
   node ticket-cli.mjs test-run-lineage (--test-task-id TR_KEY_OR_UUID | [--project ID] [--root-run-id ID_OR_TR_KEY] [--version VER] [--suite SUITE_ID_OR_KEY])
                                        [--out JSON_FILE]
   node ticket-cli.mjs test-run-delete --test-task-id TR_KEY_OR_UUID --confirm TR_KEY_OR_UUID (admin only)
@@ -960,6 +965,76 @@ Options:
 Examples:
   node ticket-cli.mjs knowledge-review --project agentpm --id <PROPOSAL_UUID> --decision approve --note "Verified against APM-25" --json
   node ticket-cli.mjs knowledge-review --id <PROPOSAL_UUID> --decision reject --note "Duplicates existing redline entry" --json
+`,
+  'test-run-create': `Usage:
+  node ticket-cli.mjs test-run-create [--project ID] --suite <SUITE_ID_OR_KEY> --version <VER> [options]
+
+Description:
+  Create a frozen Test Run (TR-<PREFIX>-<SEQ>) for a released build (admin/orchestrator ONLY).
+  Atomically blocks concurrent duplicate runs on the same (project_id, suite_id, variant_key)
+  with 409 ACTIVE_TEST_RUN_EXISTS (and 409 DUPLICATE_RERUN_CONFLICT when parent_run_id + same build)
+  returning existing_run without burning next_test_run_seq. Canceled runs never block.
+  On 409, reuse existing_run directly instead of creating a duplicate run and canceling it.
+
+Options:
+  --project <ID>                  Project ID (or default_project)
+  --suite <SUITE_ID_OR_KEY>       Required suite UUID or suite_key (alias: --suite-id)
+  --version <VER>                 Required build version
+  --build-number <STR>            Optional build number
+  --channel <STR>                 Optional release channel
+  --installer-url <URL>           Optional installer URL
+  --sha256 <HEX64>                Optional 64-char hex SHA-256 checksum
+  --commit <SHA>                  Optional commit reference (repeatable)
+  --round <N>                     Optional explicit round number
+  --parent-run-id <ID_OR_TR_KEY>  Optional parent run UUID or TR-KEY
+  --rerun-mode <full|from_failed> Optional rerun mode
+  --variant <VARIANT_KEY>         Optional suite variant key (alias: --variant-key)
+  --scope <full|delta_plus_smoke> Optional derived scope
+  --spec-ref <STR>                Optional spec/commit reference
+  --note <STR>                    Optional run note
+  --idempotency-key <STR>         Optional project-unique idempotency key; concurrent/repeat calls
+                                  return the same Test Run with deduplicated=true (no seq burned)
+  --force-new [true|false]        Explicit escape hatch to bypass 409 concurrency/duplicate mutex (default false)
+  --allow-concurrent [true|false] Alias of --force-new (default false)
+  --json-stdin                    Read base JSON payload from stdin (flags override)
+
+Examples:
+  node ticket-cli.mjs test-run-create --project uninstaller --suite release-gate --version 2.5.0 --build-number 89 --variant channel-dev-primary --idempotency-key "uninst:release-gate:channel-dev-primary:build-89"
+  node ticket-cli.mjs test-run-create --project uninstaller --suite release-gate --version 2.5.0 --build-number 89 --force-new true
+`,
+  'test-run-rerun': `Usage:
+  node ticket-cli.mjs test-run-rerun --parent-run-id <TR_KEY_OR_UUID> [options]
+
+Description:
+  Start Round N+1 rerun inheriting suite_id, root_run_id, variant_key, spec_ref and scope (admin/orchestrator ONLY).
+  Atomically rejects concurrent active runs (409 ACTIVE_TEST_RUN_EXISTS) and same-parent same-build
+  non-canceled reruns (409 DUPLICATE_RERUN_CONFLICT, matching sha256 or build_number) with existing_run
+  summary without consuming next_test_run_seq. Canceled runs never block.
+  Always pass a deterministic --idempotency-key in cron/callback loops and reuse existing_run on 409.
+
+Options:
+  --parent-run-id <TR_KEY_OR_UUID> Required parent run UUID or TR-KEY (aliases: --test-task-id, --id)
+  --project <ID>                   Optional project ID
+  --rerun-mode <full|from_failed>  Rerun mode (default full)
+  --round <N>                      Optional explicit round number
+  --variant <VARIANT_KEY>          Optional variant override (alias: --variant-key)
+  --scope <full|delta_plus_smoke>  Optional scope override
+  --spec-ref <STR>                 Optional spec reference override
+  --version <VER>                  Optional new build version
+  --build-number <STR>             Optional new build number
+  --channel <STR>                  Optional channel
+  --installer-url <URL>            Optional installer URL
+  --sha256 <HEX64>                 Optional 64-char hex SHA-256 checksum
+  --commit <SHA>                   Optional commit reference (repeatable)
+  --note <STR>                     Optional rerun note
+  --idempotency-key <STR>          Optional project-unique idempotency key; replays return deduplicated=true
+  --force-new [true|false]         Explicit escape hatch to bypass 409 concurrency/duplicate mutex (default false)
+  --allow-concurrent [true|false]  Alias of --force-new (default false)
+  --json-stdin                     Read base JSON payload from stdin (flags override)
+
+Examples:
+  node ticket-cli.mjs test-run-rerun --parent-run-id TR-UNINST-26 --version 2.5.0 --build-number 89 --idempotency-key "rerun:TR-UNINST-26:channel-dev-primary:build-89"
+  node ticket-cli.mjs test-run-rerun --parent-run-id TR-UNINST-26 --rerun-mode from_failed --build-number 90 --force-new true
 `,
 };
 
@@ -1772,7 +1847,7 @@ async function main() {
       if (!VALID_TEST_RUN_STATUSES.has(st)) {
         fail(
           'INVALID_TEST_RUN_STATUS',
-          `Invalid status "${st}". Use queued|running|blocked|passed|passed_with_warnings.`,
+          `Invalid status "${st}". Use queued|running|blocked|canceled|passed|passed_with_warnings.`,
           {},
           2,
         );
@@ -1863,6 +1938,17 @@ async function main() {
       payload.spec_ref = String(flags['spec-ref']).trim();
     }
     if (flags.note !== undefined) payload.note = String(flags.note);
+    if (flags['idempotency-key'] !== undefined) {
+      const ik = String(flags['idempotency-key']).trim();
+      if (!ik) fail('INVALID_IDEMPOTENCY_KEY', '--idempotency-key must be non-empty', {}, 2);
+      payload.idempotency_key = ik;
+    }
+    if (flags['force-new'] !== undefined) {
+      payload.force_new = parseBoolFlag(flags['force-new']);
+    }
+    if (flags['allow-concurrent'] !== undefined) {
+      payload.allow_concurrent = parseBoolFlag(flags['allow-concurrent']);
+    }
 
     if (!payload.suite_id || !String(payload.suite_id).trim()) {
       fail('MISSING_SUITE', 'Pass --suite <SUITE_ID_OR_KEY> (or suite_id in stdin JSON)', {}, 2);
@@ -1968,6 +2054,17 @@ async function main() {
       payload.spec_ref = String(flags['spec-ref']).trim();
     }
     if (flags.note !== undefined) payload.note = String(flags.note);
+    if (flags['idempotency-key'] !== undefined) {
+      const ik = String(flags['idempotency-key']).trim();
+      if (!ik) fail('INVALID_IDEMPOTENCY_KEY', '--idempotency-key must be non-empty', {}, 2);
+      payload.idempotency_key = ik;
+    }
+    if (flags['force-new'] !== undefined) {
+      payload.force_new = parseBoolFlag(flags['force-new']);
+    }
+    if (flags['allow-concurrent'] !== undefined) {
+      payload.allow_concurrent = parseBoolFlag(flags['allow-concurrent']);
+    }
     if (flags.version !== undefined) payload.version = String(flags.version).trim();
     if (flags['build-number'] !== undefined) {
       payload.build_number = String(flags['build-number']).trim();
@@ -1978,6 +2075,17 @@ async function main() {
     }
     if (flags.sha256 !== undefined) payload.sha256 = String(flags.sha256).trim();
     if (Array.isArray(flags.commit)) payload.commits = flags.commit;
+    if (flags['idempotency-key'] !== undefined) {
+      const ik = String(flags['idempotency-key']).trim();
+      if (!ik) fail('INVALID_IDEMPOTENCY_KEY', '--idempotency-key must be non-empty', {}, 2);
+      payload.idempotency_key = ik;
+    }
+    if (flags['force-new'] !== undefined) {
+      payload.force_new = parseBoolFlag(flags['force-new']);
+    }
+    if (flags['allow-concurrent'] !== undefined) {
+      payload.allow_concurrent = parseBoolFlag(flags['allow-concurrent']);
+    }
 
     const apiPath = explicitProject
       ? `/api/projects/${encodeURIComponent(String(explicitProject).trim())}/test-runs/rerun`

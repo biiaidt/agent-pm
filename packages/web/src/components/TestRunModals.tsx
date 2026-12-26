@@ -13,6 +13,7 @@ import {
   Trash2,
   Loader2,
   Hand,
+  ArrowRight,
 } from 'lucide-react';
 import type {
   DeleteTestRunResponse,
@@ -24,7 +25,110 @@ import type {
   TestVariantScope,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
-import { TEST_RUN_STATUS_META, TEST_VARIANT_SCOPE_META } from '../utils';
+import {
+  extractTestRunConflict,
+  type ExtractedTestRunConflict,
+} from '../testRunConflict';
+import {
+  formatRelativeTime,
+  TEST_RUN_STATUS_META,
+  TEST_VARIANT_SCOPE_META,
+} from '../utils';
+
+function TestRunConflictCard({
+  conflict,
+  submitting,
+  onJump,
+  onForceNew,
+}: {
+  conflict: ExtractedTestRunConflict;
+  submitting: boolean;
+  onJump?: (testTaskId: string) => void;
+  onForceNew: () => void;
+}) {
+  const existing = conflict.existingRun;
+  const stMeta = TEST_RUN_STATUS_META[existing.status] ?? TEST_RUN_STATUS_META.queued;
+  const isDuplicateRerun = conflict.code === 'DUPLICATE_RERUN_CONFLICT';
+
+  return (
+    <div
+      role="alert"
+      data-testid="test-run-conflict-card"
+      className="rounded-xl bg-amber-500/12 border border-amber-400/50 p-3.5 space-y-2.5 text-xs"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+        <div className="min-w-0 space-y-1">
+          <div className="font-semibold text-amber-100">
+            {isDuplicateRerun
+              ? '同父单同包已存在重测测试单（409 防重拦截）'
+              : '已存在进行中的同套件/变体测试单（409 防重拦截）'}
+          </div>
+          <p className="text-[11px] text-amber-200/85 leading-relaxed">
+            为避免并发重复建单浪费单号与测试槽位，系统已自动拦截本次新建。建议直接复用下方已有测试单：
+          </p>
+        </div>
+      </div>
+
+      <div className="p-2.5 rounded-lg bg-[#0b0e14]/90 border border-amber-400/30 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            data-testid="test-run-conflict-key"
+            className="font-mono text-xs font-bold text-sky-300"
+          >
+            {existing.test_task_id}
+          </span>
+          <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 font-mono text-[10px] font-semibold text-indigo-200">
+            Round {existing.round}
+          </span>
+          <span
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border ${stMeta.bg} ${stMeta.text} ${stMeta.border}`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${stMeta.dot}`} />
+            {stMeta.label}
+          </span>
+          {existing.variant_key && (
+            <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/40 font-mono text-[10px] text-violet-200">
+              {existing.variant_key}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400 font-mono">
+          {existing.artifact.version && (
+            <span>
+              v{existing.artifact.version}
+              {existing.artifact.build_number ? ` #${existing.artifact.build_number}` : ''}
+            </span>
+          )}
+          {existing.created_at && <span>创建于 {formatRelativeTime(existing.created_at)}</span>}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        {onJump && (
+          <button
+            type="button"
+            data-testid="test-run-conflict-jump-btn"
+            onClick={() => onJump(existing.test_task_id)}
+            className="flex-1 sm:flex-none min-h-[44px] md:min-h-[34px] inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-semibold text-xs cursor-pointer whitespace-nowrap"
+          >
+            <span>一键查看 {existing.test_task_id}</span>
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          data-testid="test-run-conflict-force-btn"
+          disabled={submitting}
+          onClick={onForceNew}
+          className="flex-1 sm:flex-none min-h-[44px] md:min-h-[34px] inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] disabled:opacity-50 border border-[#2d394f] text-slate-300 hover:text-slate-100 text-xs cursor-pointer whitespace-nowrap"
+        >
+          仍要强制并行新建
+        </button>
+      </div>
+    </div>
+  );
+}
 
 function serializeCommits(commits: TestBuildArtifact['commits'] | undefined): string {
   if (!commits || commits.length === 0) return '';
@@ -73,6 +177,7 @@ interface CreateTestRunModalProps {
   suites: TestSuiteDTO[];
   defaultSuiteId?: string | null;
   onClose: () => void;
+  onOpenExistingRun?: (testTaskId: string) => void;
   onCreated: (created: TestRunStatusResponse) => void;
 }
 
@@ -82,6 +187,7 @@ export function CreateTestRunModal({
   suites,
   defaultSuiteId,
   onClose,
+  onOpenExistingRun,
   onCreated,
 }: CreateTestRunModalProps) {
   const enabledSuites = suites.filter((s) => s.enabled);
@@ -98,6 +204,7 @@ export function CreateTestRunModal({
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflictInfo, setConflictInfo] = useState<ExtractedTestRunConflict | null>(null);
 
   const selectedSuite = enabledSuites.find((s) => s.id === suiteId) ?? null;
   const availableVariants = selectedSuite?.variants ?? [];
@@ -122,6 +229,7 @@ export function CreateTestRunModal({
     setCommitsText('');
     setNote('');
     setError(null);
+    setConflictInfo(null);
     // Intentionally omit `suites` from deps so background polling never resets user input
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, defaultSuiteId]);
@@ -142,8 +250,7 @@ export function CreateTestRunModal({
     setScope(matched?.test_scope_default ?? 'full');
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function submitCreateRun(forceNew = false) {
     if (!suiteId) {
       setError('请先选择要执行的测试套件 (Suite)');
       return;
@@ -160,6 +267,7 @@ export function CreateTestRunModal({
 
     setSubmitting(true);
     setError(null);
+    setConflictInfo(null);
     try {
       const res = await api.testHub.runs.create(projectId, {
         suite_id: suiteId,
@@ -175,13 +283,24 @@ export function CreateTestRunModal({
           commits: parseCommitsText(commitsText),
         },
         ...(note.trim() ? { note: note.trim() } : {}),
+        ...(forceNew ? { force_new: true } : {}),
       });
       onCreated(res);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '发起测试失败');
+      const conflict = extractTestRunConflict(err);
+      if (conflict) {
+        setConflictInfo(conflict);
+      } else {
+        setError(err instanceof ApiError ? err.message : '发起测试失败');
+      }
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    await submitCreateRun(false);
   }
 
   return (
@@ -430,6 +549,17 @@ export function CreateTestRunModal({
             )}
           </div>
 
+          {conflictInfo && (
+            <div className="shrink-0 px-4 md:px-5 pt-3 pb-1 border-t border-amber-400/25 bg-[#0e131b]">
+              <TestRunConflictCard
+                conflict={conflictInfo}
+                submitting={submitting}
+                onJump={onOpenExistingRun}
+                onForceNew={() => void submitCreateRun(true)}
+              />
+            </div>
+          )}
+
           <div className="shrink-0 px-4 md:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3.5 border-t border-[#232c3d] bg-[#0e131b] flex items-center justify-end gap-2.5">
             <button
               type="button"
@@ -463,6 +593,7 @@ interface RerunTestRunModalProps {
   parentRun: TestRunDTO | null;
   suites?: TestSuiteDTO[];
   onClose: () => void;
+  onOpenExistingRun?: (testTaskId: string) => void;
   onCreated: (created: TestRunStatusResponse) => void;
 }
 
@@ -471,6 +602,7 @@ export function RerunTestRunModal({
   parentRun,
   suites = [],
   onClose,
+  onOpenExistingRun,
   onCreated,
 }: RerunTestRunModalProps) {
   // Initialize state synchronously from parentRun so Frame #1 is pre-populated
@@ -492,6 +624,7 @@ export function RerunTestRunModal({
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conflictInfo, setConflictInfo] = useState<ExtractedTestRunConflict | null>(null);
 
   const canResumeFromFailed = parentRun?.status === 'blocked';
   const parentId = parentRun?.id ?? null;
@@ -512,6 +645,7 @@ export function RerunTestRunModal({
     setCommitsText(serializeCommits(parentRun.artifact.commits));
     setNote('');
     setError(null);
+    setConflictInfo(null);
     // Only reset when switching to a different parentRun id or reopening
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, parentId]);
@@ -528,8 +662,7 @@ export function RerunTestRunModal({
     }
   }
 
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  async function submitRerun(forceNew = false) {
     if (!parentRun) return;
     if (!version.trim()) {
       setError('请填写正式包版本号 (version)');
@@ -543,6 +676,7 @@ export function RerunTestRunModal({
 
     setSubmitting(true);
     setError(null);
+    setConflictInfo(null);
     try {
       const res = await api.testHub.runs.rerun(parentRun.test_task_id, {
         rerun_mode: rerunMode,
@@ -558,13 +692,24 @@ export function RerunTestRunModal({
           commits: parseCommitsText(commitsText),
         },
         ...(note.trim() ? { note: note.trim() } : {}),
+        ...(forceNew ? { force_new: true } : {}),
       });
       onCreated(res);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : '发起新一轮重测失败');
+      const conflict = extractTestRunConflict(err);
+      if (conflict) {
+        setConflictInfo(conflict);
+      } else {
+        setError(err instanceof ApiError ? err.message : '发起新一轮重测失败');
+      }
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    await submitRerun(false);
   }
 
   return (
@@ -872,6 +1017,17 @@ export function RerunTestRunModal({
               </div>
             )}
           </div>
+
+          {conflictInfo && (
+            <div className="shrink-0 px-4 md:px-5 pt-3 pb-1 border-t border-amber-400/25 bg-[#0e131b]">
+              <TestRunConflictCard
+                conflict={conflictInfo}
+                submitting={submitting}
+                onJump={onOpenExistingRun}
+                onForceNew={() => void submitRerun(true)}
+              />
+            </div>
+          )}
 
           <div className="shrink-0 px-4 md:px-5 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3.5 border-t border-[#232c3d] bg-[#0e131b] flex items-center justify-end gap-2.5">
             <button

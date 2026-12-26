@@ -183,13 +183,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       const obj = payload as Record<string, unknown>;
       if (typeof obj.error === 'string') {
         code = obj.error;
+      } else if (typeof obj.code === 'string') {
+        code = obj.code;
       }
       if (typeof obj.message === 'string' && obj.message.trim().length > 0) {
         message = obj.message;
       } else if (typeof obj.error === 'string') {
         message = obj.error;
       }
-      details = obj.details ?? obj.issues;
+      details =
+        obj.details ??
+        obj.issues ??
+        (obj.existing_run !== undefined ? { existing_run: obj.existing_run } : undefined);
       if (typeof obj.retry_after_seconds === 'number') {
         retryAfterSeconds = obj.retry_after_seconds;
       }

@@ -889,7 +889,7 @@ describe('APM-13: Checkpoints, Variants, Derive Engine, 422 Anti-Skip Gate & Hum
     const rerun = await req(env.inst, `/api/test-runs/${run1.data.run.test_task_id}/rerun`, {
       method: 'POST',
       token: env.orchestratorToken,
-      body: { build_number: '5002' },
+      body: { build_number: '5002', force_new: true },
     });
     assert.equal(rerun.status, 201);
     assert.equal(rerun.data.run.variant_key, 'ch-1008');

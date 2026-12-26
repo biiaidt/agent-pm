@@ -76,17 +76,31 @@ function jsonResult(data: unknown) {
 }
 
 function errorResult(err: unknown) {
-  const payload = isHttpError(err)
-    ? {
-        error: err.code,
-        status: err.status,
-        message: err.message,
-        ...(err.details !== undefined ? { details: err.details } : {}),
-      }
-    : {
-        error: 'INTERNAL_ERROR',
-        message: err instanceof Error ? err.message : String(err),
-      };
+  let payload: Record<string, unknown>;
+  if (isHttpError(err)) {
+    const extra: Record<string, unknown> = {};
+    if (
+      err.details &&
+      typeof err.details === 'object' &&
+      !Array.isArray(err.details) &&
+      'existing_run' in (err.details as Record<string, unknown>)
+    ) {
+      extra.code = err.code;
+      extra.existing_run = (err.details as Record<string, unknown>).existing_run;
+    }
+    payload = {
+      error: err.code,
+      ...extra,
+      status: err.status,
+      message: err.message,
+      ...(err.details !== undefined ? { details: err.details } : {}),
+    };
+  } else {
+    payload = {
+      error: 'INTERNAL_ERROR',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
   return {
     isError: true,
     content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
@@ -780,7 +794,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'create_test_run',
     {
       description:
-        'Create a Test Run for a released build: derives Base + Variant (variant_key, spec_ref, scope[full|delta_plus_smoke]), freezes 100% concrete checkpoints & enabled stages/cases, and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). Admin/orchestrator only.',
+        'Create a Test Run for a released build: derives Base + Variant (variant_key, spec_ref, scope[full|delta_plus_smoke]), freezes 100% concrete checkpoints & enabled stages/cases, and returns a unique test_task_id (TR-<KEY_PREFIX>-<SEQ>). Atomically blocks concurrent duplicate runs (409 ACTIVE_TEST_RUN_EXISTS / DUPLICATE_RERUN_CONFLICT with existing_run summary; no seq burned) unless force_new/allow_concurrent=true. Supports optional idempotency_key (replays return the same run with deduplicated=true). Admin/orchestrator only.',
       inputSchema: { project_id: z.string().min(1), ...CreateTestRunSchema.shape },
     },
     async ({ project_id, ...input }) => runTool(() => testHub.createTestRun(project_id, input, actor)),
@@ -909,7 +923,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'rerun_test_run',
     {
       description:
-        'Start Round N+1 rerun from an existing Test Run (parent_run_id accepts run UUID or TR-<PREFIX>-<SEQ>): inherits suite_id, root_run_id, variant_key, spec_ref and scope (unless overridden), auto-increments round, defaults rerun_mode="full", supports rerun_mode="from_failed", and accepts new build artifact metadata. Admin/orchestrator only.',
+        'Start Round N+1 rerun from an existing Test Run (parent_run_id accepts run UUID or TR-<PREFIX>-<SEQ>): inherits suite_id, root_run_id, variant_key, spec_ref and scope (unless overridden), auto-increments round, defaults rerun_mode="full", supports rerun_mode="from_failed", and accepts new build artifact metadata. Atomically rejects concurrent active runs (409 ACTIVE_TEST_RUN_EXISTS) and duplicate same-parent/same-build reruns (409 DUPLICATE_RERUN_CONFLICT) with existing_run summary (canceled runs never block) unless force_new/allow_concurrent=true. Supports optional idempotency_key (replays return deduplicated=true). Admin/orchestrator only.',
       inputSchema: {
         project_id: z.string().min(1).optional(),
         parent_run_id: z.string().min(1),
@@ -930,6 +944,9 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
           .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
           .optional(),
         commits: RerunTestRunSchema.shape.commits,
+        idempotency_key: RerunTestRunSchema.shape.idempotency_key,
+        force_new: RerunTestRunSchema.shape.force_new,
+        allow_concurrent: RerunTestRunSchema.shape.allow_concurrent,
       },
     },
     async ({ project_id, parent_run_id, ...input }) =>

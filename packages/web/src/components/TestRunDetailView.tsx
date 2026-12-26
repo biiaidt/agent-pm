@@ -687,6 +687,21 @@ export function TestRunDetailView({
                   </div>
                 </div>
               </div>
+            ) : run.status === 'canceled' ? (
+              <div
+                data-testid="release-canceled-badge"
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-zinc-500/12 border border-zinc-600/45 text-zinc-200"
+              >
+                <XCircle className="w-5 h-5 text-zinc-400 shrink-0" />
+                <div>
+                  <div className="text-xs font-bold tracking-wide text-zinc-200">
+                    Canceled · 测试单已取消
+                  </div>
+                  <div className="text-[10px] text-zinc-400">
+                    该轮次已主动终止，不阻塞同套件/变体重新发起测试
+                  </div>
+                </div>
+              </div>
             ) : (
               <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-sky-500/12 border border-sky-500/35 text-sky-200">
                 <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
@@ -998,8 +1013,31 @@ export function TestRunDetailView({
         </section>
       )}
 
+      {/* Canceled Callout if Canceled (neutral gray, distinct from red Blocked banner) */}
+      {run.status === 'canceled' && (
+        <section
+          data-testid="testhub-canceled-banner"
+          className="bg-zinc-500/[0.08] border border-zinc-600/45 rounded-xl p-4 space-y-1.5 min-w-0"
+        >
+          <div className="flex items-start gap-2.5">
+            <XCircle className="w-5 h-5 text-zinc-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-1">
+              <h3 className="text-xs sm:text-sm font-semibold text-zinc-200">
+                取消原因
+              </h3>
+              <p className="text-xs text-zinc-300 leading-relaxed break-words">
+                {run.blocked_reason?.trim() || '该测试单已被管理员或调度器主动取消。'}
+              </p>
+              <p className="text-[11px] text-zinc-500">
+                已取消测试单仅作历史留痕，不计入失败阻断，也不会拦截同套件/同变体的新测试单或重测。
+              </p>
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Blocked Callout if Blocked */}
-      {statusData.blocked && (
+      {run.status === 'blocked' && (statusData.blocked || run.blocked_reason) && (
         <section
           data-testid="testhub-blocked-banner"
           className="bg-red-500/[0.08] border border-red-500/45 rounded-xl p-4 space-y-2.5 min-w-0"
@@ -1008,14 +1046,26 @@ export function TestRunDetailView({
             <XCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
             <div className="min-w-0 space-y-1">
               <h3 className="text-xs sm:text-sm font-semibold text-red-200">
-                流水线已在阶段「{statusData.blocked.stage_name} ({statusData.blocked.stage_key})」触发阻断
+                {statusData.blocked
+                  ? `阻断摘要：流水线已在阶段「${statusData.blocked.stage_name} (${statusData.blocked.stage_key})」触发阻断`
+                  : '阻断摘要'}
               </h3>
-              <p className="text-[11px] text-red-200/80 leading-relaxed">
-                调度策略：{TEST_STAGE_MODE_META[statusData.blocked.mode].shortLabel} /{' '}
-                {TEST_FAILURE_POLICY_META[statusData.blocked.failure_policy].label} · 已自动锁定并跳过后续{' '}
-                <strong className="font-mono">{statusData.blocked.skipped_execution_count}</strong>{' '}
-                条待执行用例。
-              </p>
+              {run.blocked_reason && (
+                <p
+                  data-testid="testhub-blocked-reason-text"
+                  className="text-xs text-red-200/90 leading-relaxed break-words"
+                >
+                  {run.blocked_reason}
+                </p>
+              )}
+              {statusData.blocked && (
+                <p className="text-[11px] text-red-200/80 leading-relaxed">
+                  调度策略：{TEST_STAGE_MODE_META[statusData.blocked.mode].shortLabel} /{' '}
+                  {TEST_FAILURE_POLICY_META[statusData.blocked.failure_policy].label} · 已自动锁定并跳过后续{' '}
+                  <strong className="font-mono">{statusData.blocked.skipped_execution_count}</strong>{' '}
+                  条待执行用例。
+                </p>
+              )}
             </div>
           </div>
 

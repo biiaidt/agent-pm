@@ -393,11 +393,11 @@ export const TEST_RUN_STATUS_META: Record<
     dot: 'bg-red-400',
   },
   canceled: {
-    label: '已终止/取消',
-    text: 'text-rose-200',
-    bg: 'bg-rose-500/15',
-    border: 'border-rose-500/40',
-    dot: 'bg-rose-400',
+    label: '已取消',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/12',
+    border: 'border-zinc-600/45',
+    dot: 'bg-zinc-400',
   },
   passed: {
     label: '全绿通过',

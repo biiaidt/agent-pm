@@ -309,7 +309,8 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-suite-preview \
 
 ### B. 发起发版测试、查询实时状态与导出测试报告
 ```bash
-# 为新出包版本创建 Test Run（支持 --variant / --scope / --spec-ref；冻结确定值检查点快照，返回唯一 test_task_id 如 TR-SV-1）
+# 为新出包版本创建 Test Run（支持 --variant / --scope / --spec-ref / --idempotency-key；冻结确定值检查点快照，返回唯一 test_task_id 如 TR-SV-1）
+# 强烈建议巡检/回调构造确定性 --idempotency-key；重复调用幂等返回原单（deduplicated=true）；默认开启 409 并发防重（不消耗单号，已 canceled 单不阻塞）；仅人工明确需并行重测时加 --force-new true / --allow-concurrent true
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-create \
   --project <PROJECT_ID> \
   --suite <SUITE_KEY_OR_UUID> \
@@ -319,11 +320,12 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-create \
   --variant "ch-1008" \
   --scope "delta_plus_smoke" \
   --spec-ref "spec/ch-1008-v2.4.md" \
+  --idempotency-key "create:<SUITE_KEY>:ch-1008:build-2401" \
   --installer-url "https://artifacts.example.invalid/builds/2.4.0-2401.dmg" \
   --commit "a1b2c3d4" \
   --note "2.4.0 RC1 渠道 1008 差量+冒烟提测"
 
-# 列出项目的历史/在跑 Test Run（可按 --suite 和 --status 过滤）
+# 列出项目的历史/在跑 Test Run（可按 --suite 和 --status 过滤，含 canceled）
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-runs --project <PROJECT_ID> --status blocked --limit 20
 
 # 查询单轮 Test Run 实时阶段进度、variant/scope/spec_ref、checkpoint_stats、failed_checkpoints、waiting_human_executions 与告警汇总，并可选 --out 导出完整报告 JSON
@@ -349,6 +351,7 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-execution-resume \
 ### D. 修复重出包后发起 Round N+1 重测与查询版本谱系（Lineage）
 ```bash
 # 默认 full 全量回归重测（自动继承 suite_id、root_run_id、variant_key、spec_ref 与 scope，也可通过 --variant/--scope/--spec-ref 显式覆写）
+# 并发防重规范：建议传入确定性 --idempotency-key；若返回 409 ACTIVE_TEST_RUN_EXISTS / DUPLICATE_RERUN_CONFLICT，直接复用 existing_run.test_task_id，严禁强建新单后再取消
 node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-rerun \
   --parent-run-id TR-SV-1 \
   --rerun-mode full \
@@ -356,6 +359,7 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" test-run-rerun \
   --spec-ref "spec/ch-1008-v2.4-final.md" \
   --version "2.4.0" \
   --build-number "2402" \
+  --idempotency-key "rerun:TR-SV-1:ch-1008:build-2402" \
   --commit "e5f6a7b8" \
   --note "修复导出崩溃后 RC2 全量回归"
 

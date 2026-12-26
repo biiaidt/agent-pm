@@ -29,6 +29,8 @@ import {
   ChevronDown,
   ChevronRight,
   ListChecks,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import type {
   DeleteTestRunResponse,
@@ -45,6 +47,7 @@ import type {
 import { api, ApiError } from '../api';
 import { isAbortError } from '../humanQueueState';
 import { buildTestRunHref, isPlainLeftClick, type TestHubSection } from '../routing';
+import { filterTestHubRuns, getTestRunReasonBanner } from '../testRunConflict';
 import {
   formatRelativeTime,
   TEST_CHECKPOINT_EXECUTION_MODE_META,
@@ -135,6 +138,7 @@ export function TestHubView({
   // Runs filters
   const [runStatusFilter, setRunStatusFilter] = useState<string>('all');
   const [runSuiteFilter, setRunSuiteFilter] = useState<string>('all');
+  const [hideCanceledRuns, setHideCanceledRuns] = useState<boolean>(false);
   const [runSearch, setRunSearch] = useState('');
 
   // Feedback banners
@@ -369,35 +373,33 @@ export function TestHubView({
   const runStats = useMemo(() => {
     const active = scopedRuns.filter((r) => r.status === 'queued' || r.status === 'running').length;
     const blocked = scopedRuns.filter((r) => r.status === 'blocked').length;
+    const canceled = scopedRuns.filter((r) => r.status === 'canceled').length;
     const qualified = scopedRuns.filter((r) => r.release_qualified).length;
     const withWarnings = scopedRuns.filter(
       (r) => (r.counts?.warning ?? r.warnings_summary.length) > 0,
     ).length;
     const waitingHumanRuns = scopedRuns.filter((r) => (r.counts?.waiting_for_human ?? 0) > 0);
-    return { total: scopedRuns.length, active, blocked, qualified, withWarnings, waitingHumanRuns };
+    return {
+      total: scopedRuns.length,
+      active,
+      blocked,
+      canceled,
+      qualified,
+      withWarnings,
+      waitingHumanRuns,
+    };
   }, [scopedRuns]);
 
-  const filteredRuns = useMemo(() => {
-    const q = runSearch.trim().toLowerCase();
-    return scopedRuns.filter((r) => {
-      if (runStatusFilter === 'active' && r.status !== 'queued' && r.status !== 'running') {
-        return false;
-      }
-      if (
-        runStatusFilter !== 'all' &&
-        runStatusFilter !== 'active' &&
-        r.status !== runStatusFilter
-      ) {
-        return false;
-      }
-      if (runSuiteFilter !== 'all' && r.suite_id !== runSuiteFilter) return false;
-      if (q) {
-        const hay = `${r.test_task_id} ${r.suite_name} ${r.suite_key} ${r.variant_key ?? ''} ${r.spec_ref ?? ''} ${r.scope ?? ''} ${r.artifact.version} ${r.artifact.build_number ?? ''} ${r.artifact.channel ?? ''} ${r.note ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [runs, runStatusFilter, runSuiteFilter, runSearch]);
+  const filteredRuns = useMemo(
+    () =>
+      filterTestHubRuns(scopedRuns, {
+        statusFilter: runStatusFilter,
+        suiteFilter: runSuiteFilter,
+        hideCanceled: hideCanceledRuns,
+        search: runSearch,
+      }),
+    [scopedRuns, runStatusFilter, runSuiteFilter, hideCanceledRuns, runSearch],
+  );
 
   // --- Suite / Stage / Case mutations (admin only) ---
 
@@ -823,27 +825,73 @@ export function TestHubView({
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { id: 'all', label: '全部运行' },
-                  { id: 'active', label: '进行中' },
-                  { id: 'blocked', label: '失败阻断' },
-                  { id: 'passed_with_warnings', label: '带告警通过' },
-                  { id: 'passed', label: '全绿通过' },
-                ].map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setRunStatusFilter(tab.id)}
-                    className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border duration-0 cursor-pointer ${
-                      runStatusFilter === tab.id
-                        ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
-                        : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'all', label: '全部运行' },
+                    { id: 'active', label: '进行中' },
+                    { id: 'blocked', label: '失败阻断' },
+                    { id: 'passed_with_warnings', label: '带告警通过' },
+                    { id: 'passed', label: '全绿通过' },
+                    {
+                      id: 'canceled',
+                      label: runStats.canceled > 0 ? `已取消 (${runStats.canceled})` : '已取消',
+                    },
+                  ].map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      data-testid={`testhub-status-tab-${tab.id}`}
+                      onClick={() => {
+                        setRunStatusFilter(tab.id);
+                        if (tab.id === 'canceled') {
+                          setHideCanceledRuns(false);
+                        }
+                      }}
+                      className={`min-h-[44px] md:min-h-0 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border duration-0 cursor-pointer ${
+                        runStatusFilter === tab.id
+                          ? 'bg-sky-500/15 border-sky-500/45 text-sky-200'
+                          : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="testhub-toggle-canceled-btn"
+                  aria-pressed={hideCanceledRuns}
+                  onClick={() => {
+                    const next = !hideCanceledRuns;
+                    setHideCanceledRuns(next);
+                    if (next && runStatusFilter === 'canceled') {
+                      setRunStatusFilter('all');
+                    }
+                  }}
+                  className={`min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 px-3 py-1.5 md:py-1 rounded-lg text-xs font-medium border duration-0 cursor-pointer whitespace-nowrap ${
+                    hideCanceledRuns
+                      ? 'bg-zinc-500/20 border-zinc-400/50 text-zinc-100'
+                      : 'bg-[#0b0e14] border-[#232c3d] text-slate-300 hover:text-slate-100 hover:border-slate-500'
+                  }`}
+                >
+                  {hideCanceledRuns ? (
+                    <>
+                      <Eye className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                      <span>
+                        显示已取消{runStats.canceled > 0 ? `（已隐藏 ${runStats.canceled}）` : ''}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      <span>
+                        隐藏已取消{runStats.canceled > 0 ? ` (${runStats.canceled})` : ''}
+                      </span>
+                    </>
+                  )}
+                </button>
               </div>
             </div>
 
@@ -860,10 +908,21 @@ export function TestHubView({
                   {scopedRuns.length === 0 ? '暂无正式包发版测试运行记录' : '没有匹配的测试运行'}
                 </div>
                 <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
-                  {isAdmin
-                    ? '可先在「用例库与编排」新建或 JSON 批量导入测试套件，随后点击右上角「发起测试」冻结用例快照启动首轮发版验证。'
-                    : '当前项目暂未发起发版测试运行，待管理员或编排器发起后可在此实时查看进度与报告。'}
+                  {scopedRuns.length > 0 && hideCanceledRuns && runStats.canceled > 0
+                    ? `当前已隐藏 ${runStats.canceled} 条已取消测试单，可点击下方按钮恢复显示。`
+                    : isAdmin
+                      ? '可先在「用例库与编排」新建或 JSON 批量导入测试套件，随后点击右上角「发起测试」冻结用例快照启动首轮发版验证。'
+                      : '当前项目暂未发起发版测试运行，待管理员或编排器发起后可在此实时查看进度与报告。'}
                 </p>
+                {scopedRuns.length > 0 && hideCanceledRuns && runStats.canceled > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setHideCanceledRuns(false)}
+                    className="mt-3 min-h-[44px] md:min-h-0 px-3.5 py-2 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer"
+                  >
+                    显示已取消测试单 ({runStats.canceled})
+                  </button>
+                )}
                 {isAdmin && scopedRuns.length === 0 && (
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                     <button
@@ -1081,11 +1140,34 @@ export function TestHubView({
                         </div>
                       </div>
 
-                      {run.blocked_reason && (
-                        <div className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-1.5 break-words">
-                          阻断摘要：{run.blocked_reason}
-                        </div>
-                      )}
+                      {(() => {
+                        const reasonBanner = getTestRunReasonBanner(run);
+                        if (!reasonBanner) return null;
+                        if (reasonBanner.kind === 'canceled') {
+                          return (
+                            <div
+                              data-testid={`run-card-cancel-reason-${run.test_task_id}`}
+                              className="text-[11px] text-zinc-300 bg-zinc-500/10 border border-zinc-600/40 rounded-lg px-3 py-1.5 break-words"
+                            >
+                              <span className="font-medium text-zinc-400">
+                                {reasonBanner.label}：
+                              </span>
+                              {reasonBanner.reason}
+                            </div>
+                          );
+                        }
+                        return (
+                          <div
+                            data-testid={`run-card-blocked-reason-${run.test_task_id}`}
+                            className="text-[11px] text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg px-3 py-1.5 break-words"
+                          >
+                            <span className="font-medium text-red-200">
+                              {reasonBanner.label}：
+                            </span>
+                            {reasonBanner.reason}
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -1944,6 +2026,11 @@ export function TestHubView({
             suites={suites}
             defaultSuiteId={createRunDefaultSuiteId}
             onClose={() => setShowCreateRunModal(false)}
+            onOpenExistingRun={(existingTestTaskId) => {
+              setShowCreateRunModal(false);
+              setBanner(null);
+              onOpenRun(existingTestTaskId);
+            }}
             onCreated={async (created) => {
               setShowCreateRunModal(false);
               setBanner(null);
@@ -1960,6 +2047,11 @@ export function TestHubView({
               parentRun={rerunParentRun}
               suites={suites}
               onClose={() => setRerunParentRun(null)}
+              onOpenExistingRun={(existingTestTaskId) => {
+                setRerunParentRun(null);
+                setBanner(null);
+                onOpenRun(existingTestTaskId);
+              }}
               onCreated={async (created) => {
                 setRerunParentRun(null);
                 setBanner(null);

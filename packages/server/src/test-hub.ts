@@ -62,6 +62,7 @@ import {
   type TestFailurePolicy,
   type TestRerunMode,
   type TestRunBlockedDetail,
+  type TestRunConflictExistingDTO,
   type TestRunDTO,
   type TestRunExecutionCounts,
   type TestRunLineageChainDTO,
@@ -377,6 +378,10 @@ function toTestRunDTO(
     note: row.note === null ? null : String(row.note),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
     blocked_detail: parseJson<TestRunBlockedDetail | null>(row.blocked_detail_json, null),
+    idempotency_key:
+      row.idempotency_key === null || row.idempotency_key === undefined
+        ? null
+        : String(row.idempotency_key),
     created_by_role: String(row.created_by_role),
     created_by_name: String(row.created_by_name),
     created_at: String(row.created_at),
@@ -539,6 +544,77 @@ function toTestArtifactDTO(row: Row): TestArtifactDTO {
     sha256: String(row.sha256),
     download_url: `/api/test-artifacts/${String(row.id)}`,
     created_at: String(row.created_at),
+  };
+}
+
+function normSha256(val?: string): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normBuildNumber(val?: string): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function matchArtifactFingerprint(
+  incoming: TestBuildArtifact,
+  existing: TestBuildArtifact,
+): { matched: boolean; match_by: 'sha256' | 'build_number' | null } {
+  const inSha = normSha256(incoming.sha256);
+  const exSha = normSha256(existing.sha256);
+  if (inSha && exSha) {
+    return inSha === exSha
+      ? { matched: true, match_by: 'sha256' }
+      : { matched: false, match_by: null };
+  }
+  const inBuild = normBuildNumber(incoming.build_number);
+  const exBuild = normBuildNumber(existing.build_number);
+  if (inBuild && exBuild && inBuild === exBuild) {
+    return { matched: true, match_by: 'build_number' };
+  }
+  return { matched: false, match_by: null };
+}
+
+function toConflictExistingRun(row: Row): TestRunConflictExistingDTO {
+  const id = String(row.id);
+  const testTaskId = String(row.test_task_id);
+  const round = Number(row.round);
+  return {
+    id,
+    key: testTaskId,
+    test_task_id: testTaskId,
+    project_id: String(row.project_id),
+    suite_id: String(row.suite_id),
+    suite_key: String(row.suite_key),
+    suite_name: String(row.suite_name),
+    status: String(row.status) as TestRunStatus,
+    variant_key:
+      row.variant_key === null || row.variant_key === undefined ? null : String(row.variant_key),
+    scope: (row.scope === 'delta_plus_smoke' ? 'delta_plus_smoke' : 'full') as TestVariantScope,
+    spec_ref: row.spec_ref === null || row.spec_ref === undefined ? null : String(row.spec_ref),
+    round,
+    round_no: round,
+    parent_run_id: row.parent_run_id === null ? null : String(row.parent_run_id),
+    parent_test_task_id:
+      row.parent_test_task_id === null || row.parent_test_task_id === undefined
+        ? null
+        : String(row.parent_test_task_id),
+    root_run_id:
+      row.root_run_id === null || row.root_run_id === undefined ? id : String(row.root_run_id),
+    root_test_task_id:
+      row.root_test_task_id === null || row.root_test_task_id === undefined
+        ? testTaskId
+        : String(row.root_test_task_id),
+    artifact: parseJson<TestBuildArtifact>(row.artifact_json, { version: '', commits: [] }),
+    idempotency_key:
+      row.idempotency_key === null || row.idempotency_key === undefined
+        ? null
+        : String(row.idempotency_key),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
   };
 }
 
@@ -1430,9 +1506,28 @@ export class TestHubService {
     assertNoSecrets(data, 'test run');
 
     const now = nowIso();
-    const runId = crypto.randomUUID();
-    withImmediateTransaction(this.db, () => {
+    const newRunId = crypto.randomUUID();
+    const idempotencyKey = data.idempotency_key ?? null;
+    const allowConcurrent = Boolean(data.force_new || data.allow_concurrent);
+
+    const txOutcome = withImmediateTransaction(this.db, (): { runId: string; deduplicated: boolean } => {
       const project = this.requireProjectRow(projectId);
+
+      // --- APM-31 AC-2: Idempotency key short-circuit (same project_id + idempotency_key) ---
+      if (idempotencyKey) {
+        const existingByIdem = this.db
+          .prepare(
+            `SELECT r.id
+             FROM test_runs r
+             WHERE r.project_id = ? AND r.idempotency_key = ?
+             LIMIT 1`,
+          )
+          .get(projectId, idempotencyKey) as Row | undefined;
+        if (existingByIdem) {
+          return { runId: String(existingByIdem.id), deduplicated: true };
+        }
+      }
+
       const suite = this.requireSuiteRow(data.suite_id, projectId);
       if (!intToBool(suite.enabled)) {
         throw new HttpError(409, 'TEST_SUITE_DISABLED', `Suite "${String(suite.suite_key)}" is disabled`);
@@ -1516,6 +1611,76 @@ export class TestHubService {
         }
       }
 
+      // --- APM-31 AC-1: Atomic concurrency & duplicate-rerun mutex (before consuming next_test_run_seq) ---
+      if (!allowConcurrent) {
+        if (parent) {
+          const siblingChildren = this.db
+            .prepare(
+              `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+               FROM test_runs r
+               LEFT JOIN test_runs p ON p.id = r.parent_run_id
+               LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+               WHERE r.project_id = ?
+                 AND r.parent_run_id = ?
+                 AND COALESCE(r.variant_key, '') = COALESCE(?, '')
+                 AND r.status != 'canceled'
+               ORDER BY r.created_at DESC`,
+            )
+            .all(projectId, String(parent.id), derived.variant_key ?? null) as Row[];
+
+          for (const sib of siblingChildren) {
+            const sibArtifact = parseJson<TestBuildArtifact>(sib.artifact_json, {
+              version: '',
+              commits: [],
+            });
+            const fp = matchArtifactFingerprint(data.artifact, sibArtifact);
+            if (fp.matched) {
+              const existingSummary = toConflictExistingRun(sib);
+              throw new HttpError(
+                409,
+                'DUPLICATE_RERUN_CONFLICT',
+                `A non-canceled rerun ${existingSummary.test_task_id} (status=${existingSummary.status}, round=${existingSummary.round}, variant=${existingSummary.variant_key ?? 'base'}) already exists for parent ${String(parent.test_task_id)} with the same build ${fp.match_by}. Reuse it instead of creating a duplicate run, or pass force_new=true / allow_concurrent=true to override.`,
+                {
+                  conflict_type: 'duplicate_rerun',
+                  match_by: fp.match_by,
+                  existing_run: existingSummary,
+                  hint: 'Reuse existing_run via get_test_run_status / claim_next_test_case instead of creating a duplicate run and canceling it.',
+                },
+              );
+            }
+          }
+        }
+
+        const activeExisting = this.db
+          .prepare(
+            `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+             FROM test_runs r
+             LEFT JOIN test_runs p ON p.id = r.parent_run_id
+             LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+             WHERE r.project_id = ?
+               AND r.suite_id = ?
+               AND COALESCE(r.variant_key, '') = COALESCE(?, '')
+               AND r.status IN ('queued', 'running')
+             ORDER BY r.created_at DESC
+             LIMIT 1`,
+          )
+          .get(projectId, suiteId, derived.variant_key ?? null) as Row | undefined;
+
+        if (activeExisting) {
+          const existingSummary = toConflictExistingRun(activeExisting);
+          throw new HttpError(
+            409,
+            'ACTIVE_TEST_RUN_EXISTS',
+            `Active test run ${existingSummary.test_task_id} (status=${existingSummary.status}, round=${existingSummary.round}, variant=${existingSummary.variant_key ?? 'base'}) already exists for suite "${existingSummary.suite_key}". Reuse it instead of creating a duplicate run, or pass force_new=true / allow_concurrent=true to override.`,
+            {
+              conflict_type: 'active_run',
+              existing_run: existingSummary,
+              hint: 'Reuse existing_run via get_test_run_status / claim_next_test_case instead of creating a duplicate run and canceling it.',
+            },
+          );
+        }
+      }
+
       // --- Round ---
       let round = data.round;
       if (round === undefined) {
@@ -1536,6 +1701,7 @@ export class TestHubService {
       const seq = Number(project.next_test_run_seq ?? 1);
       this.db.prepare('UPDATE projects SET next_test_run_seq = ? WHERE id = ?').run(seq + 1, projectId);
       const testTaskId = `TR-${String(project.key_prefix)}-${seq}`;
+      const runId = newRunId;
 
       // --- from_failed inheritance plan ---
       const inheritMap = new Map<string, Row>();
@@ -1605,8 +1771,8 @@ export class TestHubService {
             (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, root_run_id, parent_run_id, rerun_mode,
              variant_key, spec_ref, scope,
              status, release_qualified, warnings_summary_json, artifact_json, snapshot_json, note, blocked_reason,
-             blocked_detail_json, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, NULL)`,
+             blocked_detail_json, idempotency_key, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
         )
         .run(
           runId,
@@ -1626,6 +1792,7 @@ export class TestHubService {
           JSON.stringify(data.artifact),
           JSON.stringify(snapshot),
           data.note ?? null,
+          idempotencyKey,
           actor.role,
           actor.display_name ?? actor.name,
           actor.user_id,
@@ -1771,8 +1938,11 @@ export class TestHubService {
       });
 
       this.advanceRun(runId, now, actor);
+      return { runId, deduplicated: false };
     });
-    return this.buildStatus(this.requireRunRow(runId));
+
+    const status = this.buildStatus(this.requireRunRow(txOutcome.runId));
+    return txOutcome.deduplicated ? { ...status, deduplicated: true } : status;
   }
 
   listTestRuns(
@@ -2173,6 +2343,9 @@ export class TestHubService {
         scope: data.scope ?? parentScope,
         artifact: mergedArtifact,
         note: data.note,
+        ...(data.idempotency_key !== undefined ? { idempotency_key: data.idempotency_key } : {}),
+        ...(data.force_new !== undefined ? { force_new: data.force_new } : {}),
+        ...(data.allow_concurrent !== undefined ? { allow_concurrent: data.allow_concurrent } : {}),
       },
       actor,
     );
