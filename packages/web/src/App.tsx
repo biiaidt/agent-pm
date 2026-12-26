@@ -31,6 +31,10 @@ import type {
 } from '@agent-pm/shared';
 import { api, setUnauthorizedHandler } from './api';
 import {
+  isAbortError,
+  reconcileHumanQueueForProject,
+} from './humanQueueState';
+import {
   buildProductHref,
   buildTaskHref,
   buildTestHubHref,
@@ -130,8 +134,16 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
   const [andonStatus, setAndonStatus] = useState<AndonStatusDTO | null>(null);
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
-  const [globalHumanCounts, setGlobalHumanCounts] = useState<HumanQueueCounts | null>(null);
+  const [projectHumanCounts, setProjectHumanCounts] = useState<{
+    projectId: string;
+    counts: HumanQueueCounts;
+  } | null>(null);
   const [loadingData, setLoadingData] = useState(false);
+
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const projectDataAbortRef = useRef<AbortController | null>(null);
+  const projectDataSeqRef = useRef(0);
 
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
@@ -407,59 +419,79 @@ export default function App() {
     }
   }, [activeProjectId]);
 
-  const loadGlobalHumanCounts = useCallback(async () => {
+  const loadProjectData = useCallback(async (projectId: string, silent = false) => {
+    projectDataAbortRef.current?.abort();
+    const controller = new AbortController();
+    projectDataAbortRef.current = controller;
+    const seq = ++projectDataSeqRef.current;
+
+    const isStale = () =>
+      controller.signal.aborted ||
+      projectDataSeqRef.current !== seq ||
+      activeProjectIdRef.current !== projectId;
+
+    if (!silent) setLoadingData(true);
     try {
-      const res = await api.testHub.humanQueue();
-      setGlobalHumanCounts(res.counts);
-    } catch {
-      // keep previous counts on transient failure
+      const [snap, taskRes, andonRes, humanQueueRes] = await Promise.all([
+        api.projects.snapshot(projectId, undefined, { signal: controller.signal }),
+        api.tasks.list(projectId, undefined, { signal: controller.signal }),
+        api.andon.get(projectId, { signal: controller.signal }),
+        api.testHub.humanQueue(
+          { project_id: projectId },
+          { signal: controller.signal },
+        ),
+      ]);
+      if (isStale()) return;
+
+      const reconciled = reconcileHumanQueueForProject(humanQueueRes, projectId);
+      setSnapshot(snap);
+      setTasks(taskRes.tasks);
+      setAndonStatus(andonRes);
+      setProjectHumanCounts({ projectId, counts: reconciled.counts });
+    } catch (err) {
+      if (isAbortError(err) || isStale()) return;
+      // preserve last state on transient polling failure
+    } finally {
+      if (!silent && !isStale()) setLoadingData(false);
     }
   }, []);
 
-  const loadProjectData = useCallback(
-    async (projectId: string, silent = false) => {
-      if (!silent) setLoadingData(true);
-      try {
-        const [snap, taskRes, andonRes] = await Promise.all([
-          api.projects.snapshot(projectId),
-          api.tasks.list(projectId),
-          api.andon.get(projectId),
-        ]);
-        setSnapshot(snap);
-        setTasks(taskRes.tasks);
-        setAndonStatus(andonRes);
-      } catch {
-        // preserve last state on transient polling failure
-      } finally {
-        if (!silent) setLoadingData(false);
-      }
-      void loadGlobalHumanCounts();
-    },
-    [loadGlobalHumanCounts],
-  );
-
-  // Initial load + 5s polling for live agent monitor, Andon status & waiting-human counts
+  // Initial load + 5s polling for live agent monitor, Andon status & current-project waiting-human counts
   useEffect(() => {
+    projectDataAbortRef.current?.abort();
+    projectDataSeqRef.current += 1;
+
     if (authState !== 'authenticated') {
       setSnapshot(null);
       setAndonStatus(null);
       setTasks([]);
+      setProjectHumanCounts(null);
       return;
     }
     if (!activeProjectId) {
       setSnapshot(null);
       setTasks([]);
+      setProjectHumanCounts(null);
       void api.andon
         .get()
         .then((res) => setAndonStatus(res))
         .catch(() => {});
       return;
     }
+
+    // Immediately clear previous project's cached view/badges before fetching target project
+    setSnapshot(null);
+    setTasks([]);
+    setProjectHumanCounts(null);
+
     void loadProjectData(activeProjectId, false);
     const id = window.setInterval(() => {
       void loadProjectData(activeProjectId, true);
     }, 5000);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      projectDataAbortRef.current?.abort();
+    };
   }, [authState, activeProjectId, loadProjectData]);
 
   const handleProjectResolved = useCallback((pid: string) => {
@@ -488,8 +520,15 @@ export default function App() {
 
   const handleTestHubDataMutated = useCallback(async () => {
     if (activeProjectId) await loadProjectData(activeProjectId, true);
-    await loadGlobalHumanCounts();
-  }, [activeProjectId, loadProjectData, loadGlobalHumanCounts]);
+  }, [activeProjectId, loadProjectData]);
+
+  const handleHumanCountsSynced = useCallback(
+    (projectId: string, nextCounts: HumanQueueCounts) => {
+      if (activeProjectIdRef.current !== projectId) return;
+      setProjectHumanCounts({ projectId, counts: nextCounts });
+    },
+    [],
+  );
 
   const handleProjectUpdated = useCallback(
     (updated: ProjectDTO) => {
@@ -549,6 +588,8 @@ export default function App() {
     setProjects([]);
     setSnapshot(null);
     setTasks([]);
+    setProjectHumanCounts(null);
+    projectDataAbortRef.current?.abort();
     setWorkbench('product');
     setRouteTaskKey(null);
     setRouteTestTaskId(null);
@@ -557,26 +598,40 @@ export default function App() {
     pushPath(buildProductHref());
   }
 
+  const activeSnapshot =
+    snapshot && activeProjectId && snapshot.project.id === activeProjectId
+      ? snapshot
+      : null;
+  const activeTasks = activeProjectId
+    ? tasks.filter((t) => t.project_id === activeProjectId)
+    : [];
+  const activeHumanCounts =
+    projectHumanCounts && activeProjectId && projectHumanCounts.projectId === activeProjectId
+      ? projectHumanCounts.counts
+      : null;
+
   const awaitingDeviceTestCount =
-    snapshot?.counts.awaiting_device_test ??
-    tasks.filter((t) => t.status === 'done' && t.human_verification === 'pending')
+    activeSnapshot?.counts.awaiting_device_test ??
+    activeTasks.filter((t) => t.status === 'done' && t.human_verification === 'pending')
       .length;
 
   const activeAgentCount =
-    (snapshot?.active_runs.length ?? 0) + (snapshot?.stale_runs.length ?? 0);
+    (activeSnapshot?.active_runs.length ?? 0) + (activeSnapshot?.stale_runs.length ?? 0);
 
-  const pendingSubmissionsCount = snapshot?.pending_submissions_count ?? 0;
+  const pendingSubmissionsCount = activeSnapshot?.pending_submissions_count ?? 0;
   const pendingKnowledgeProposalsCount = isAdmin
-    ? (snapshot?.pending_knowledge_proposals_count ?? 0)
+    ? (activeSnapshot?.pending_knowledge_proposals_count ?? 0)
     : 0;
-  const activeTestRunsCount = snapshot?.active_test_runs?.length ?? 0;
-  const blockedTestRunsCount = snapshot?.blocked_test_runs?.length ?? 0;
-  const waitingHumanExecutions = snapshot?.waiting_human_executions ?? [];
-  const waitingHumanCount = globalHumanCounts?.total ?? waitingHumanExecutions.length;
-  const humanAwaitingStartCount = globalHumanCounts?.awaiting_start ?? 0;
-  const humanStartingCount = globalHumanCounts?.starting ?? 0;
+  const activeTestRunsCount = activeSnapshot?.active_test_runs?.length ?? 0;
+  const blockedTestRunsCount = activeSnapshot?.blocked_test_runs?.length ?? 0;
+  const waitingHumanExecutions = (activeSnapshot?.waiting_human_executions ?? []).filter(
+    (item) => !item.project_id || item.project_id === activeProjectId,
+  );
+  const waitingHumanCount = activeHumanCounts?.total ?? waitingHumanExecutions.length;
+  const humanAwaitingStartCount = activeHumanCounts?.awaiting_start ?? 0;
+  const humanStartingCount = activeHumanCounts?.starting ?? 0;
   const humanReadyCount =
-    (globalHumanCounts?.awaiting_action ?? 0) + (globalHumanCounts?.refresh_requested ?? 0);
+    (activeHumanCounts?.awaiting_action ?? 0) + (activeHumanCounts?.refresh_requested ?? 0);
 
   if (authState === 'checking') {
     return (
@@ -1312,7 +1367,7 @@ export default function App() {
               ) : (
                 <TestHubView
                   project={activeProject}
-                  tasks={tasks}
+                  tasks={activeTasks}
                   isAdmin={isAdmin}
                   activeSection={testHubSection}
                   activeTestTaskId={routeTestTaskId}
@@ -1327,6 +1382,7 @@ export default function App() {
                   onSelectTask={navigateToTask}
                   onProjectResolved={handleProjectResolved}
                   onDataMutated={handleTestHubDataMutated}
+                  onHumanCountsSynced={handleHumanCountsSynced}
                 />
               )
             ) : routeTaskKey ? (
@@ -1409,8 +1465,8 @@ export default function App() {
               />
             ) : (
               <CockpitView
-                snapshot={snapshot}
-                tasks={tasks}
+                snapshot={activeSnapshot}
+                tasks={activeTasks}
                 loading={loadingData}
                 isAdmin={isAdmin}
                 currentUserId={currentUserId}
@@ -1493,7 +1549,10 @@ export default function App() {
                 <span className="relative">
                   <Hand className="w-5 h-5" />
                   {waitingHumanCount > 0 && (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
+                    <span
+                      data-testid="mobile-nav-testhub-human-queue-badge"
+                      className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                    >
                       {waitingHumanCount}
                     </span>
                   )}

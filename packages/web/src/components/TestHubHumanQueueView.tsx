@@ -6,7 +6,7 @@ import {
   CheckCircle2,
   CheckSquare,
   FlaskConical,
-  Globe,
+  FolderKanban,
   Hand,
   Loader2,
   PauseCircle,
@@ -24,6 +24,12 @@ import type {
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
 import {
+  EMPTY_HUMAN_QUEUE_COUNTS,
+  filterHumanQueueItemsForProject,
+  isAbortError,
+  reconcileHumanQueueForProject,
+} from '../humanQueueState';
+import {
   getLightboxItemKey,
   resolvePinnedLightboxIndex,
   type PinnedLightboxState,
@@ -31,7 +37,6 @@ import {
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
 import { HumanTaskCard } from './WaitingHumanBanner';
 
-type ScopeMode = 'all' | 'project';
 type StageFilter = 'active' | 'awaiting_start' | 'starting' | 'awaiting_action' | 'revoked';
 
 interface TestHubHumanQueueViewProps {
@@ -41,16 +46,8 @@ interface TestHubHumanQueueViewProps {
   onOpenRun: (testTaskId: string, executionId?: string) => void;
   onGoToRuns: () => void;
   onResumed: () => Promise<void> | void;
+  onCountsSynced?: (projectId: string, counts: HumanQueueCounts) => void;
 }
-
-const EMPTY_COUNTS: HumanQueueCounts = {
-  total: 0,
-  awaiting_start: 0,
-  starting: 0,
-  awaiting_action: 0,
-  refresh_requested: 0,
-  revoked: 0,
-};
 
 export function TestHubHumanQueueView({
   project,
@@ -59,15 +56,25 @@ export function TestHubHumanQueueView({
   onOpenRun,
   onGoToRuns,
   onResumed,
+  onCountsSynced,
 }: TestHubHumanQueueViewProps) {
-  const [scopeMode, setScopeMode] = useState<ScopeMode>('all');
   const [stageFilter, setStageFilter] = useState<StageFilter>('active');
-  const [counts, setCounts] = useState<HumanQueueCounts>(EMPTY_COUNTS);
-  const [queueItems, setQueueItems] = useState<WaitingHumanExecutionDTO[]>([]);
-  const [lingeringRevokedItems, setLingeringRevokedItems] = useState<WaitingHumanExecutionDTO[]>(
-    [],
-  );
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [countsState, setCountsState] = useState<{
+    projectId: string;
+    counts: HumanQueueCounts;
+  }>({ projectId: project.id, counts: EMPTY_HUMAN_QUEUE_COUNTS });
+  const [queueItemsState, setQueueItemsState] = useState<{
+    projectId: string;
+    items: WaitingHumanExecutionDTO[];
+  }>({ projectId: project.id, items: [] });
+  const [lingeringRevokedState, setLingeringRevokedState] = useState<{
+    projectId: string;
+    items: WaitingHumanExecutionDTO[];
+  }>({ projectId: project.id, items: [] });
+  const [selectionState, setSelectionState] = useState<{
+    projectId: string;
+    ids: string[];
+  }>({ projectId: project.id, ids: [] });
   const [loadingQueue, setLoadingQueue] = useState(true);
   const [batchStarting, setBatchStarting] = useState(false);
 
@@ -80,28 +87,75 @@ export function TestHubHumanQueueView({
   const [lightboxState, setLightboxState] =
     useState<PinnedLightboxState<LightboxImageItem> | null>(null);
 
+  // Track active project & in-flight requests to prevent stale responses from overwriting
+  // the view during fast project switches or concurrent background polling (APM-30 AC-2).
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const fetchSeqRef = useRef(0);
+  const onCountsSyncedRef = useRef(onCountsSynced);
+  onCountsSyncedRef.current = onCountsSynced;
+
   // Track which execution IDs were previously visible as active on this screen so
   // AC-6 can immediately render a "已过期 / 已吊销" disabled card if a test run is terminated mid-view.
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const userCompletedIdsRef = useRef<Set<string>>(new Set());
   const dismissedRevokedIdsRef = useRef<Set<string>>(new Set());
 
+  const counts =
+    countsState.projectId === project.id ? countsState.counts : EMPTY_HUMAN_QUEUE_COUNTS;
+  const queueItems = useMemo(
+    () =>
+      queueItemsState.projectId === project.id
+        ? filterHumanQueueItemsForProject(queueItemsState.items, project.id)
+        : [],
+    [queueItemsState, project.id],
+  );
+  const lingeringRevokedItems = useMemo(
+    () =>
+      lingeringRevokedState.projectId === project.id
+        ? filterHumanQueueItemsForProject(lingeringRevokedState.items, project.id)
+        : [],
+    [lingeringRevokedState, project.id],
+  );
+  const selectedIds = useMemo(
+    () => (selectionState.projectId === project.id ? selectionState.ids : []),
+    [selectionState, project.id],
+  );
+
   const fetchQueue = useCallback(
     async (silent = false) => {
+      const targetProjectId = project.id;
+      fetchAbortRef.current?.abort();
+      const controller = new AbortController();
+      fetchAbortRef.current = controller;
+      const seq = ++fetchSeqRef.current;
+
+      const isStale = () =>
+        controller.signal.aborted ||
+        fetchSeqRef.current !== seq ||
+        activeProjectIdRef.current !== targetProjectId;
+
       if (!silent) setLoadingQueue(true);
       try {
-        const projectFilter = scopeMode === 'project' ? project.id : undefined;
         const wantRevokedTab = stageFilter === 'revoked';
-        const res = await api.testHub.humanQueue({
-          project_id: projectFilter,
-          ...(wantRevokedTab ? { human_stage: 'revoked', include_revoked: true } : {}),
-        });
-        setCounts(res.counts);
-        setQueueItems(res.items);
+        const res = await api.testHub.humanQueue(
+          {
+            project_id: targetProjectId,
+            ...(wantRevokedTab ? { human_stage: 'revoked', include_revoked: true } : {}),
+          },
+          { signal: controller.signal },
+        );
+        if (isStale()) return;
+
+        const reconciled = reconcileHumanQueueForProject(res, targetProjectId);
+        setCountsState({ projectId: targetProjectId, counts: reconciled.counts });
+        setQueueItemsState({ projectId: targetProjectId, items: reconciled.items });
+        onCountsSyncedRef.current?.(targetProjectId, reconciled.counts);
 
         // AC-6 real-time revocation detection for lingering cards on active view
         if (!wantRevokedTab) {
-          const currentActiveIds = new Set(res.items.map((i) => i.execution_id));
+          const currentActiveIds = new Set(reconciled.items.map((i) => i.execution_id));
           const vanishedIds: string[] = [];
           for (const prevId of prevActiveIdsRef.current) {
             if (
@@ -114,45 +168,63 @@ export function TestHubHumanQueueView({
           }
           if (vanishedIds.length > 0) {
             try {
-              const revokedRes = await api.testHub.humanQueue({
-                project_id: projectFilter,
-                human_stage: 'revoked',
-                include_revoked: true,
-              });
-              const newlyRevoked = revokedRes.items.filter(
+              const revokedRes = await api.testHub.humanQueue(
+                {
+                  project_id: targetProjectId,
+                  human_stage: 'revoked',
+                  include_revoked: true,
+                },
+                { signal: controller.signal },
+              );
+              if (isStale()) return;
+              const scopedRevoked = filterHumanQueueItemsForProject(
+                revokedRes.items,
+                targetProjectId,
+              );
+              const newlyRevoked = scopedRevoked.filter(
                 (item) =>
                   vanishedIds.includes(item.execution_id) &&
                   !dismissedRevokedIdsRef.current.has(item.execution_id),
               );
               if (newlyRevoked.length > 0) {
-                setLingeringRevokedItems((prev) => {
-                  const byId = new Map(prev.map((i) => [i.execution_id, i]));
+                setLingeringRevokedState((prev) => {
+                  const base = prev.projectId === targetProjectId ? prev.items : [];
+                  const byId = new Map(base.map((i) => [i.execution_id, i]));
                   for (const nr of newlyRevoked) byId.set(nr.execution_id, nr);
-                  return Array.from(byId.values());
+                  return { projectId: targetProjectId, items: Array.from(byId.values()) };
                 });
               }
-            } catch {
+            } catch (secondaryErr) {
+              if (isAbortError(secondaryErr) || isStale()) return;
               // ignore secondary fetch failure
             }
           }
+          if (isStale()) return;
           prevActiveIdsRef.current = currentActiveIds;
         }
 
         // Load parent run details (for checkpoint metadata & artifact dimensions)
-        const taskIds = Array.from(new Set(res.items.map((i) => i.test_task_id)));
+        const taskIds = Array.from(new Set(reconciled.items.map((i) => i.test_task_id)));
         if (taskIds.length > 0) {
           const results = await Promise.all(
             taskIds.map(async (ttId) => {
               try {
-                const status = await api.testHub.runs.status(ttId);
+                const status = await api.testHub.runs.status(ttId, {
+                  signal: controller.signal,
+                });
+                if (status.run.project_id !== targetProjectId) return null;
                 return [ttId, status] as const;
               } catch {
                 return null;
               }
             }),
           );
+          if (isStale()) return;
           setRunStatusByTaskId((prev) => {
-            const next = { ...prev };
+            const next: Record<string, TestRunStatusResponse> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (v.run.project_id === targetProjectId) next[k] = v;
+            }
             for (const entry of results) {
               if (entry) next[entry[0]] = entry[1];
             }
@@ -160,29 +232,46 @@ export function TestHubHumanQueueView({
           });
         }
 
-        setError(null);
+        if (!isStale()) {
+          setError(null);
+        }
       } catch (err) {
+        if (isAbortError(err) || isStale()) return;
         if (!silent) {
           setError(err instanceof ApiError ? err.message : '加载待人工配合队列失败');
         }
       } finally {
-        if (!silent) setLoadingQueue(false);
+        if (!silent && !isStale()) setLoadingQueue(false);
       }
     },
-    [scopeMode, stageFilter, project.id],
+    [stageFilter, project.id],
   );
 
-  // Initial load & reload on filter/scope change
+  // Immediately reset all project-scoped state & abort any in-flight request when project changes
+  useEffect(() => {
+    fetchAbortRef.current?.abort();
+    fetchSeqRef.current += 1;
+    prevActiveIdsRef.current = new Set();
+    userCompletedIdsRef.current = new Set();
+    dismissedRevokedIdsRef.current = new Set();
+    setCountsState({ projectId: project.id, counts: EMPTY_HUMAN_QUEUE_COUNTS });
+    setQueueItemsState({ projectId: project.id, items: [] });
+    setLingeringRevokedState({ projectId: project.id, items: [] });
+    setSelectionState({ projectId: project.id, ids: [] });
+    setRunStatusByTaskId({});
+    setError(null);
+    setToast(null);
+    setLightboxState(null);
+    setLoadingQueue(true);
+  }, [project.id]);
+
+  // Initial load & reload on filter/project change; abort on cleanup
   useEffect(() => {
     void fetchQueue(false);
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
   }, [fetchQueue]);
-
-  // Reset lingering state on scope change
-  useEffect(() => {
-    prevActiveIdsRef.current = new Set();
-    setLingeringRevokedItems([]);
-    setSelectedIds([]);
-  }, [scopeMode, project.id]);
 
   // Live 2s polling when any item is starting/refreshing, or 4s gentle polling otherwise
   // (ensures starting->awaiting_action transitions AND AC-6 test-run revocations surface immediately)
@@ -233,13 +322,20 @@ export function TestHubHumanQueueView({
   // Prune selections when items leave awaiting_start
   useEffect(() => {
     const allowed = new Set(awaitingStartVisibleIds);
-    setSelectedIds((prev) => prev.filter((id) => allowed.has(id)));
-  }, [awaitingStartVisibleIds]);
+    setSelectionState((prev) => {
+      if (prev.projectId !== project.id) {
+        return { projectId: project.id, ids: [] };
+      }
+      const next = prev.ids.filter((id) => allowed.has(id));
+      return next.length === prev.ids.length ? prev : { projectId: project.id, ids: next };
+    });
+  }, [awaitingStartVisibleIds, project.id]);
 
   const { executionsById, artifactsById } = useMemo(() => {
     const execMap = new Map<string, TestExecutionDTO>();
     const artMap = new Map<string, TestArtifactDTO>();
     for (const st of Object.values(runStatusByTaskId)) {
+      if (st.run.project_id !== project.id) continue;
       for (const stage of st.stages) {
         for (const ex of stage.executions) {
           execMap.set(ex.id, ex);
@@ -250,40 +346,48 @@ export function TestHubHumanQueueView({
       }
     }
     return { executionsById: execMap, artifactsById: artMap };
-  }, [runStatusByTaskId]);
+  }, [runStatusByTaskId, project.id]);
 
   function toggleSelect(executionId: string) {
-    setSelectedIds((prev) =>
-      prev.includes(executionId)
-        ? prev.filter((id) => id !== executionId)
-        : [...prev, executionId],
-    );
+    setSelectionState((prev) => {
+      const base = prev.projectId === project.id ? prev.ids : [];
+      const next = base.includes(executionId)
+        ? base.filter((id) => id !== executionId)
+        : [...base, executionId];
+      return { projectId: project.id, ids: next };
+    });
   }
 
   function toggleSelectAll() {
     if (selectedIds.length === awaitingStartVisibleIds.length) {
-      setSelectedIds([]);
+      setSelectionState({ projectId: project.id, ids: [] });
     } else {
-      setSelectedIds([...awaitingStartVisibleIds]);
+      setSelectionState({ projectId: project.id, ids: [...awaitingStartVisibleIds] });
     }
   }
 
   async function handleBatchStart() {
     if (selectedIds.length === 0) return;
+    const targetProjectId = project.id;
+    const targetIds = [...selectedIds];
     setBatchStarting(true);
     setError(null);
     try {
-      const res = await api.testHub.executions.startHuman({ execution_ids: selectedIds });
-      setSelectedIds([]);
+      const res = await api.testHub.executions.startHuman({ execution_ids: targetIds });
+      if (activeProjectIdRef.current !== targetProjectId) return;
+      setSelectionState({ projectId: targetProjectId, ids: [] });
       setToast(
         `已批量开始 ${res.started_count} 项任务，正在唤醒项目 Worker 实时发起（每 2 秒自动轮询更新）`,
       );
       await fetchQueue(true);
       await onResumed();
     } catch (err) {
+      if (activeProjectIdRef.current !== targetProjectId) return;
       setError(err instanceof ApiError ? err.message : '批量开始任务失败');
     } finally {
-      setBatchStarting(false);
+      if (activeProjectIdRef.current === targetProjectId) {
+        setBatchStarting(false);
+      }
     }
   }
 
@@ -295,8 +399,12 @@ export function TestHubHumanQueueView({
   const readyOrRefreshingCount = counts.awaiting_action + counts.refresh_requested;
 
   return (
-    <div data-testid="testhub-human-queue-view" className="space-y-4 min-w-0">
-      {/* Section Header + Scope Toggle */}
+    <div
+      data-testid="testhub-human-queue-view"
+      data-project-id={project.id}
+      className="space-y-4 min-w-0"
+    >
+      {/* Section Header + Current Project Isolation Badge */}
       <section className="bg-[#11161f] border border-amber-500/35 rounded-xl p-4 space-y-3.5 min-w-0">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 min-w-0">
           <div className="flex items-start gap-3 min-w-0">
@@ -329,48 +437,22 @@ export function TestHubHumanQueueView({
                 )}
               </div>
               <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                两段式标准协议：查看独立任务与操作要点 → 勾选批量开始任务 → 等待 Worker 实时发起最新二维码/画面 → 结构化回传「操作完成（通过）」或「操作失败」。
+                两段式标准协议：查看当前项目独立任务与操作要点 → 勾选批量开始任务 → 等待 Worker 实时发起最新二维码/画面 → 结构化回传「操作完成（通过）」或「操作失败」。
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {/* Scope Toggle: All Projects vs Current Project */}
-            <div
-              role="tablist"
-              aria-label="队列项目范围"
-              className="inline-flex rounded-lg bg-[#0b0e14] border border-[#232c3d] p-0.5"
+            {/* Strict Current Project Scope Badge */}
+            <span
+              data-testid="human-queue-project-scope"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-400/12 border border-amber-400/40 text-xs font-semibold text-amber-200 whitespace-nowrap"
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={scopeMode === 'all'}
-                data-testid="human-queue-scope-all"
-                onClick={() => setScopeMode('all')}
-                className={`min-h-[38px] md:min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                  scopeMode === 'all'
-                    ? 'bg-amber-400/20 text-amber-200 border border-amber-400/45'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Globe className="w-3.5 h-3.5" />
-                全部项目
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={scopeMode === 'project'}
-                data-testid="human-queue-scope-project"
-                onClick={() => setScopeMode('project')}
-                className={`min-h-[38px] md:min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                  scopeMode === 'project'
-                    ? 'bg-amber-400/20 text-amber-200 border border-amber-400/45'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                仅 {project.name}
-              </button>
-            </div>
+              <FolderKanban className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span>
+                当前项目：{project.name} ({project.key_prefix})
+              </span>
+            </span>
 
             <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/15 border border-violet-400/35 text-[11px] font-medium text-violet-200">
               <PauseCircle className="w-3.5 h-3.5 text-violet-300 shrink-0" />
@@ -560,7 +642,7 @@ export function TestHubHumanQueueView({
                 for (const item of lingeringRevokedItems) {
                   dismissedRevokedIdsRef.current.add(item.execution_id);
                 }
-                setLingeringRevokedItems([]);
+                setLingeringRevokedState({ projectId: project.id, items: [] });
               }}
               className="text-[11px] text-rose-200 hover:text-white cursor-pointer shrink-0"
             >
@@ -582,9 +664,13 @@ export function TestHubHumanQueueView({
                 onActionCompleted={() => {}}
                 onDismissRevoked={(execId) => {
                   dismissedRevokedIdsRef.current.add(execId);
-                  setLingeringRevokedItems((prev) =>
-                    prev.filter((i) => i.execution_id !== execId),
-                  );
+                  setLingeringRevokedState((prev) => ({
+                    projectId: project.id,
+                    items:
+                      prev.projectId === project.id
+                        ? prev.items.filter((i) => i.execution_id !== execId)
+                        : [],
+                  }));
                 }}
                 nowTick={nowTick}
               />
@@ -597,7 +683,7 @@ export function TestHubHumanQueueView({
       {loadingQueue && queueItems.length === 0 ? (
         <div className="py-12 px-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex items-center justify-center gap-2 text-xs text-slate-400">
           <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-          正在加载待人工配合队列...
+          正在加载当前项目待人工配合队列...
         </div>
       ) : visibleItems.length === 0 ? (
         <div
@@ -610,11 +696,11 @@ export function TestHubHumanQueueView({
           <div>
             <div className="text-sm font-semibold text-slate-100">
               {stageFilter === 'revoked'
-                ? '暂无已吊销 / 过期的人工任务记录'
-                : '当前筛选下暂无待人工配合任务'}
+                ? `项目「${project.name}」暂无已吊销 / 过期的人工任务记录`
+                : `项目「${project.name}」当前筛选下暂无待人工配合任务`}
             </div>
             <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
-              当任一项目的发版测试流水线触发登录认证、真实支付或真机签核时，会以独立任务形态汇总至此，等待您点击「开始任务」后再实时生成画面。
+              当项目「{project.name}」的发版测试流水线触发登录认证、真实支付或真机签核时，会以独立任务形态汇总至此，等待您点击「开始任务」后再实时生成画面。
             </p>
           </div>
           <button
@@ -653,6 +739,7 @@ export function TestHubHumanQueueView({
               onInspectExecution={(ttId, execId) => onOpenRun(ttId, execId)}
               onOpenRun={(ttId) => onOpenRun(ttId)}
               onActionCompleted={async (msg, resumedExecId) => {
+                if (activeProjectIdRef.current !== project.id) return;
                 if (resumedExecId) {
                   userCompletedIdsRef.current.add(resumedExecId);
                 }

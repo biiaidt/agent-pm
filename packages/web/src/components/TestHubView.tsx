@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import type {
   DeleteTestRunResponse,
+  HumanQueueCounts,
   ProjectDTO,
   TaskDTO,
   TestCaseDTO,
@@ -42,6 +43,7 @@ import type {
   WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import { isAbortError } from '../humanQueueState';
 import { buildTestRunHref, isPlainLeftClick, type TestHubSection } from '../routing';
 import {
   formatRelativeTime,
@@ -89,6 +91,7 @@ interface TestHubViewProps {
   onSelectTask: (taskKey: string) => void;
   onProjectResolved?: (projectId: string) => void;
   onDataMutated?: () => Promise<void> | void;
+  onHumanCountsSynced?: (projectId: string, counts: HumanQueueCounts) => void;
 }
 
 export function TestHubView({
@@ -108,6 +111,7 @@ export function TestHubView({
   onSelectTask,
   onProjectResolved,
   onDataMutated,
+  onHumanCountsSynced,
 }: TestHubViewProps) {
   const [suiteSubTab, setSuiteSubTab] = useState<SuiteSubTab>('pipeline');
   const [derivePreviewTarget, setDerivePreviewTarget] = useState<{
@@ -119,7 +123,7 @@ export function TestHubView({
   // Suites & active suite detail
   const [suites, setSuites] = useState<TestSuiteDTO[]>([]);
   const [selectedSuiteId, setSelectedSuiteId] = useState<string | null>(null);
-  const [suiteDetail, setSuiteDetail] = useState<TestSuiteDTO | null>(null);
+  const [rawSuiteDetail, setSuiteDetail] = useState<TestSuiteDTO | null>(null);
   const [loadingSuites, setLoadingSuites] = useState(false);
   const [loadingSuiteDetail, setLoadingSuiteDetail] = useState(false);
 
@@ -162,71 +166,151 @@ export function TestHubView({
   const [confirmDeleteCaseId, setConfirmDeleteCaseId] = useState<string | null>(null);
   const [busyActionKey, setBusyActionKey] = useState<string | null>(null);
 
+  const activeProjectIdRef = useRef(project.id);
+  activeProjectIdRef.current = project.id;
+  const suitesAbortRef = useRef<AbortController | null>(null);
+  const suitesSeqRef = useRef(0);
+  const suiteDetailAbortRef = useRef<AbortController | null>(null);
+  const suiteDetailSeqRef = useRef(0);
+  const runsAbortRef = useRef<AbortController | null>(null);
+  const runsSeqRef = useRef(0);
+
   const loadSuites = useCallback(
     async (preferredSuiteId?: string, silent = false) => {
+      const targetProjectId = project.id;
+      suitesAbortRef.current?.abort();
+      const controller = new AbortController();
+      suitesAbortRef.current = controller;
+      const seq = ++suitesSeqRef.current;
+
+      const isStale = () =>
+        controller.signal.aborted ||
+        suitesSeqRef.current !== seq ||
+        activeProjectIdRef.current !== targetProjectId;
+
       if (!silent) setLoadingSuites(true);
       try {
-        const res = await api.testHub.suites.list(project.id);
-        setSuites(res.suites);
+        const res = await api.testHub.suites.list(targetProjectId, {
+          signal: controller.signal,
+        });
+        if (isStale()) return;
+        const scopedSuites = res.suites.filter((s) => s.project_id === targetProjectId);
+        setSuites(scopedSuites);
         setSelectedSuiteId((prev) => {
-          if (preferredSuiteId && res.suites.some((s) => s.id === preferredSuiteId)) {
+          if (preferredSuiteId && scopedSuites.some((s) => s.id === preferredSuiteId)) {
             return preferredSuiteId;
           }
-          if (prev && res.suites.some((s) => s.id === prev)) return prev;
-          return res.suites[0]?.id ?? null;
+          if (prev && scopedSuites.some((s) => s.id === prev)) return prev;
+          return scopedSuites[0]?.id ?? null;
         });
       } catch (err) {
+        if (isAbortError(err) || isStale()) return;
         if (!silent) {
           setError(err instanceof ApiError ? err.message : '加载测试套件列表失败');
         }
       } finally {
-        if (!silent) setLoadingSuites(false);
+        if (!silent && !isStale()) setLoadingSuites(false);
       }
     },
     [project.id],
   );
 
-  const loadSuiteDetail = useCallback(async (suiteId: string, silent = false) => {
-    if (!silent) setLoadingSuiteDetail(true);
-    try {
-      const detail = await api.testHub.suites.get(suiteId);
-      setSuiteDetail(detail);
-    } catch (err) {
-      if (!silent) {
-        setError(err instanceof ApiError ? err.message : '加载套件编排详情失败');
+  const loadSuiteDetail = useCallback(
+    async (suiteId: string, silent = false) => {
+      const targetProjectId = project.id;
+      suiteDetailAbortRef.current?.abort();
+      const controller = new AbortController();
+      suiteDetailAbortRef.current = controller;
+      const seq = ++suiteDetailSeqRef.current;
+
+      const isStale = () =>
+        controller.signal.aborted ||
+        suiteDetailSeqRef.current !== seq ||
+        activeProjectIdRef.current !== targetProjectId;
+
+      if (!silent) setLoadingSuiteDetail(true);
+      try {
+        const detail = await api.testHub.suites.get(suiteId, {
+          signal: controller.signal,
+        });
+        if (isStale()) return;
+        if (detail.project_id !== targetProjectId) {
+          setSuiteDetail(null);
+          return;
+        }
+        setSuiteDetail(detail);
+      } catch (err) {
+        if (isAbortError(err) || isStale()) return;
+        if (!silent) {
+          setError(err instanceof ApiError ? err.message : '加载套件编排详情失败');
+        }
+      } finally {
+        if (!silent && !isStale()) setLoadingSuiteDetail(false);
       }
-    } finally {
-      if (!silent) setLoadingSuiteDetail(false);
-    }
-  }, []);
+    },
+    [project.id],
+  );
 
   const loadRuns = useCallback(
     async (silent = false) => {
+      const targetProjectId = project.id;
+      runsAbortRef.current?.abort();
+      const controller = new AbortController();
+      runsAbortRef.current = controller;
+      const seq = ++runsSeqRef.current;
+
+      const isStale = () =>
+        controller.signal.aborted ||
+        runsSeqRef.current !== seq ||
+        activeProjectIdRef.current !== targetProjectId;
+
       if (!silent) setLoadingRuns(true);
       try {
-        const res = await api.testHub.runs.list(project.id, { limit: 100 });
-        setRuns(res.runs);
+        const res = await api.testHub.runs.list(
+          targetProjectId,
+          { limit: 100 },
+          { signal: controller.signal },
+        );
+        if (isStale()) return;
+        setRuns(res.runs.filter((r) => r.project_id === targetProjectId));
       } catch (err) {
+        if (isAbortError(err) || isStale()) return;
         if (!silent) {
           setError(err instanceof ApiError ? err.message : '加载测试运行列表失败');
         }
       } finally {
-        if (!silent) setLoadingRuns(false);
+        if (!silent && !isStale()) setLoadingRuns(false);
       }
     },
     [project.id],
   );
 
-  // Reset state on project switch
+  // Reset state immediately on project switch & abort stale requests
   useEffect(() => {
+    suitesAbortRef.current?.abort();
+    suiteDetailAbortRef.current?.abort();
+    runsAbortRef.current?.abort();
+    suitesSeqRef.current += 1;
+    suiteDetailSeqRef.current += 1;
+    runsSeqRef.current += 1;
+
     setPendingFocusExecId(null);
+    setSuites([]);
+    setRuns([]);
     setSelectedSuiteId(activeSuiteId ?? null);
     setSuiteDetail(null);
+    setRunSuiteFilter('all');
     setDeleteTargetRun(null);
     setError(null);
     setBanner(null);
     void loadSuites(activeSuiteId ?? undefined, false);
     void loadRuns(false);
+
+    return () => {
+      suitesAbortRef.current?.abort();
+      suiteDetailAbortRef.current?.abort();
+      runsAbortRef.current?.abort();
+    };
   }, [project.id, loadSuites, loadRuns]);
 
   // Sync controlled suiteId from URL (/test-hub/suites/:suiteId)
@@ -258,10 +342,21 @@ export function TestHubView({
     void loadSuiteDetail(selectedSuiteId, false);
   }, [selectedSuiteId, loadSuiteDetail]);
 
+  const scopedRuns = useMemo(
+    () => runs.filter((r) => r.project_id === project.id),
+    [runs, project.id],
+  );
+  const scopedSuites = useMemo(
+    () => suites.filter((s) => s.project_id === project.id),
+    [suites, project.id],
+  );
+  const suiteDetail =
+    rawSuiteDetail && rawSuiteDetail.project_id === project.id ? rawSuiteDetail : null;
+
   // Live poll runs list when any run is queued/running (depend on boolean so interval doesn't reset every poll)
   const hasActiveRuns = useMemo(
-    () => runs.some((r) => r.status === 'queued' || r.status === 'running'),
-    [runs],
+    () => scopedRuns.some((r) => r.status === 'queued' || r.status === 'running'),
+    [scopedRuns],
   );
   useEffect(() => {
     if (!hasActiveRuns) return;
@@ -272,19 +367,19 @@ export function TestHubView({
   }, [hasActiveRuns, loadRuns]);
 
   const runStats = useMemo(() => {
-    const active = runs.filter((r) => r.status === 'queued' || r.status === 'running').length;
-    const blocked = runs.filter((r) => r.status === 'blocked').length;
-    const qualified = runs.filter((r) => r.release_qualified).length;
-    const withWarnings = runs.filter(
+    const active = scopedRuns.filter((r) => r.status === 'queued' || r.status === 'running').length;
+    const blocked = scopedRuns.filter((r) => r.status === 'blocked').length;
+    const qualified = scopedRuns.filter((r) => r.release_qualified).length;
+    const withWarnings = scopedRuns.filter(
       (r) => (r.counts?.warning ?? r.warnings_summary.length) > 0,
     ).length;
-    const waitingHumanRuns = runs.filter((r) => (r.counts?.waiting_for_human ?? 0) > 0);
-    return { total: runs.length, active, blocked, qualified, withWarnings, waitingHumanRuns };
-  }, [runs]);
+    const waitingHumanRuns = scopedRuns.filter((r) => (r.counts?.waiting_for_human ?? 0) > 0);
+    return { total: scopedRuns.length, active, blocked, qualified, withWarnings, waitingHumanRuns };
+  }, [scopedRuns]);
 
   const filteredRuns = useMemo(() => {
     const q = runSearch.trim().toLowerCase();
-    return runs.filter((r) => {
+    return scopedRuns.filter((r) => {
       if (runStatusFilter === 'active' && r.status !== 'queued' && r.status !== 'running') {
         return false;
       }
@@ -464,8 +559,8 @@ export function TestHubView({
   // Live snapshot of the targeted run while keeping modal state stable across 5s polling
   const liveDeleteTargetRun = useMemo(() => {
     if (!deleteTargetRun) return null;
-    return runs.find((r) => r.id === deleteTargetRun.id) ?? deleteTargetRun;
-  }, [deleteTargetRun, runs]);
+    return scopedRuns.find((r) => r.id === deleteTargetRun.id) ?? deleteTargetRun;
+  }, [deleteTargetRun, scopedRuns]);
 
   return (
     <div data-testid="test-hub-view" className="space-y-4 min-w-0">
@@ -486,7 +581,9 @@ export function TestHubView({
                   {activeSection === 'runs' ? '发版测试大盘' : '用例库与渠道变体'}
                 </h2>
                 <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-400/35 text-violet-200 tabular-nums">
-                  {activeSection === 'runs' ? `${runs.length} 条运行` : `${suites.length} 个套件`}
+                  {activeSection === 'runs'
+                    ? `${scopedRuns.length} 条运行`
+                    : `${scopedSuites.length} 个套件`}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400 truncate mt-0.5">
@@ -579,6 +676,7 @@ export function TestHubView({
           isAdmin={isAdmin}
           onOpenRun={(ttId, execId) => onOpenRun(ttId, execId)}
           onGoToRuns={() => onNavigateSection('runs')}
+          onCountsSynced={onHumanCountsSynced}
           onResumed={async () => {
             await loadRuns(true);
             await onDataMutated?.();
@@ -707,7 +805,7 @@ export function TestHubView({
                     className="flex-1 md:flex-none min-h-[44px] md:min-h-0 px-2.5 py-2 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
                   >
                     <option value="all">全部套件</option>
-                    {suites.map((s) => (
+                    {scopedSuites.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} ({s.suite_key})
                       </option>
@@ -750,7 +848,7 @@ export function TestHubView({
             </div>
 
             {/* Runs List */}
-            {loadingRuns && runs.length === 0 ? (
+            {loadingRuns && scopedRuns.length === 0 ? (
               <div className="py-16 flex items-center justify-center gap-2 text-xs text-slate-400">
                 <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
                 加载发版测试运行记录...
@@ -759,14 +857,14 @@ export function TestHubView({
               <div className="py-16 px-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col items-center justify-center text-center">
                 <Package className="w-8 h-8 text-slate-500 mb-2.5" />
                 <div className="text-sm font-semibold text-slate-200">
-                  {runs.length === 0 ? '暂无正式包发版测试运行记录' : '没有匹配的测试运行'}
+                  {scopedRuns.length === 0 ? '暂无正式包发版测试运行记录' : '没有匹配的测试运行'}
                 </div>
                 <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
                   {isAdmin
                     ? '可先在「用例库与编排」新建或 JSON 批量导入测试套件，随后点击右上角「发起测试」冻结用例快照启动首轮发版验证。'
                     : '当前项目暂未发起发版测试运行，待管理员或编排器发起后可在此实时查看进度与报告。'}
                 </p>
-                {isAdmin && runs.length === 0 && (
+                {isAdmin && scopedRuns.length === 0 && (
                   <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
                     <button
                       type="button"
@@ -775,7 +873,7 @@ export function TestHubView({
                     >
                       去编排 / 导入套件
                     </button>
-                    {suites.some((s) => s.enabled) && (
+                    {scopedSuites.some((s) => s.enabled) && (
                       <button
                         type="button"
                         onClick={() => setShowCreateRunModal(true)}
@@ -1005,11 +1103,11 @@ export function TestHubView({
             <div className="bg-[#11161f] border border-[#232c3d] rounded-xl p-3.5 space-y-3 min-w-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                  项目测试套件 ({suites.length})
+                  项目测试套件 ({scopedSuites.length})
                 </h2>
                 {isAdmin && (
                   <div className="flex items-center gap-1.5">
-                    {suites.length > 0 && (
+                    {scopedSuites.length > 0 && (
                       <button
                         type="button"
                         data-testid="testhub-export-all-btn"
@@ -1043,12 +1141,12 @@ export function TestHubView({
                 )}
               </div>
 
-              {loadingSuites && suites.length === 0 ? (
+              {loadingSuites && scopedSuites.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-400">
                   <Loader2 className="w-4 h-4 animate-spin inline mr-1.5 text-sky-400" />
                   加载套件列表...
                 </div>
-              ) : suites.length === 0 ? (
+              ) : scopedSuites.length === 0 ? (
                 <div className="py-8 px-3 rounded-xl bg-[#0b0e14] border border-dashed border-[#2d394f] text-center space-y-2.5">
                   <div className="text-xs text-slate-400">当前项目尚未定义测试套件</div>
                   {isAdmin && (
@@ -1077,7 +1175,7 @@ export function TestHubView({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {suites.map((s) => {
+                  {scopedSuites.map((s) => {
                     const active = selectedSuiteId === s.id;
                     return (
                       <button
