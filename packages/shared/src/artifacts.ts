@@ -100,6 +100,14 @@ const BINARY_EXTENSIONS: ReadonlySet<string> = new Set([
   '.pdf',
   '.wasm',
   '.exe',
+  '.msi',
+  '.apk',
+  '.aab',
+  '.ipa',
+  '.dmg',
+  '.pkg',
+  '.deb',
+  '.rpm',
   '.dll',
   '.so',
   '.dylib',
@@ -177,6 +185,13 @@ const EXT_TO_MIME: Readonly<Record<string, string>> = {
   '.tar': 'application/x-tar',
   '.pdf': 'application/pdf',
   '.wasm': 'application/wasm',
+  '.apk': 'application/vnd.android.package-archive',
+  '.ipa': 'application/octet-stream',
+  '.dmg': 'application/x-apple-diskimage',
+  '.exe': 'application/vnd.microsoft.portable-executable',
+  '.msi': 'application/x-msi',
+  '.pkg': 'application/octet-stream',
+  '.aab': 'application/octet-stream',
 };
 
 export function getFilenameExt(filename: string): string {

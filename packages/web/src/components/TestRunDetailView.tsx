@@ -19,6 +19,7 @@ import {
   Film,
   Image as ImageIcon,
   Link2,
+  Package,
   GitBranch,
   GitCommit,
   Copy,
@@ -48,6 +49,11 @@ import type {
   TestStageProgress,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
+import {
+  classifyHumanArtifact,
+  getHumanArtifactTypeLabel,
+  toAttachmentDownloadUrl,
+} from '../humanArtifacts';
 import {
   getLightboxItemKey,
   resolvePinnedLightboxIndex,
@@ -281,21 +287,14 @@ export function TestRunDetailView({
   const logViewerItems = useMemo((): ArtifactLogViewerItem[] => {
     if (!statusData) return [];
     return statusData.artifacts
-      .filter((a) => {
-        const isImg =
-          a.mime_type.startsWith('image/') ||
-          a.kind === 'screenshot' ||
-          a.kind === 'storyboard';
-        const isVid = a.mime_type.startsWith('video/') || a.kind === 'video';
-        return !isImg && !isVid;
-      })
+      .filter((a) => classifyHumanArtifact(a.filename, a.mime_type, a.kind) === 'text')
       .map((a) => ({
         id: a.id,
         filename: a.filename,
         kind: a.kind,
         size_bytes: a.size_bytes,
         url: a.download_url,
-        attachment_url: `${a.download_url}?download=1`,
+        attachment_url: toAttachmentDownloadUrl(a.download_url),
       }));
   }, [statusData]);
 
@@ -362,16 +361,14 @@ export function TestRunDetailView({
 
   function openImageInLightbox(art: TestArtifactDTO, pool?: TestArtifactDTO[]) {
     const sourcePool = (pool && pool.length > 0 ? pool : statusData?.artifacts ?? []).filter(
-      (a) =>
-        a.mime_type.startsWith('image/') ||
-        a.kind === 'screenshot' ||
-        a.kind === 'storyboard',
+      (a) => classifyHumanArtifact(a.filename, a.mime_type, a.kind) === 'image',
     );
     const items: LightboxImageItem[] =
       sourcePool.length > 0
         ? sourcePool.map((a) => ({
             id: a.id,
             src: a.download_url,
+            downloadHref: toAttachmentDownloadUrl(a.download_url),
             filename: a.filename,
             kindLabel: TEST_ARTIFACT_KIND_LABELS[a.kind],
             sizeBytes: a.size_bytes,
@@ -380,6 +377,7 @@ export function TestRunDetailView({
             {
               id: art.id,
               src: art.download_url,
+              downloadHref: toAttachmentDownloadUrl(art.download_url),
               filename: art.filename,
               kindLabel: TEST_ARTIFACT_KIND_LABELS[art.kind],
               sizeBytes: art.size_bytes,
@@ -2032,13 +2030,20 @@ export function TestRunDetailView({
                       ) : (
                         <div className="space-y-2.5">
                           {nodeArtifacts.map((art) => {
-                            const isImage =
-                              art.mime_type.startsWith('image/') ||
-                              art.kind === 'screenshot' ||
-                              art.kind === 'storyboard';
+                            const category = classifyHumanArtifact(
+                              art.filename,
+                              art.mime_type,
+                              art.kind,
+                            );
+                            const isImage = category === 'image';
                             const isVideo =
                               art.mime_type.startsWith('video/') || art.kind === 'video';
-                            const isText = !isImage && !isVideo;
+                            const isText = category === 'text';
+                            const typeLabel = getHumanArtifactTypeLabel(
+                              art.filename,
+                              art.mime_type,
+                              category,
+                            );
 
                             return (
                               <div
@@ -2052,15 +2057,17 @@ export function TestRunDetailView({
                                       <ImageIcon className="w-4 h-4 text-sky-400 shrink-0" />
                                     ) : isVideo ? (
                                       <Film className="w-4 h-4 text-violet-400 shrink-0" />
-                                    ) : (
+                                    ) : isText ? (
                                       <FileText className="w-4 h-4 text-cyan-400 shrink-0" />
+                                    ) : (
+                                      <Package className="w-4 h-4 text-amber-400 shrink-0" />
                                     )}
                                     <div className="min-w-0">
                                       <div className="font-mono text-xs text-slate-100 truncate">
                                         {art.filename}
                                       </div>
                                       <div className="text-[10px] text-slate-500">
-                                        {TEST_ARTIFACT_KIND_LABELS[art.kind]} ·{' '}
+                                        {typeLabel} · {TEST_ARTIFACT_KIND_LABELS[art.kind]} ·{' '}
                                         {formatBytes(art.size_bytes)}
                                       </div>
                                     </div>
@@ -2090,7 +2097,7 @@ export function TestRunDetailView({
                                       </button>
                                     )}
                                     <a
-                                      href={art.download_url}
+                                      href={toAttachmentDownloadUrl(art.download_url)}
                                       download={art.filename}
                                       className="inline-flex items-center gap-1 min-h-[44px] md:min-h-0 px-2.5 py-1 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs text-slate-200"
                                     >

@@ -4,6 +4,7 @@ import {
   Ban,
   CheckCircle2,
   Clock,
+  Download,
   FileText,
   Image as ImageIcon,
   ListChecks,
@@ -16,6 +17,10 @@ import type {
   TestCheckpointResultDTO,
   TestExecutionDTO,
 } from '@agent-pm/shared';
+import {
+  classifyHumanArtifact,
+  toAttachmentDownloadUrl,
+} from '../humanArtifacts';
 import {
   TEST_CHECKPOINT_EXECUTION_MODE_META,
   TEST_CHECKPOINT_RESULT_STATUS_META,
@@ -228,15 +233,13 @@ export function ExecutionCheckpointsPanel({
     const imgs: LightboxImageItem[] = [];
     const seen = new Set<string>();
     for (const a of allRunArtifacts) {
-      const isImage =
-        a.mime_type.startsWith('image/') ||
-        a.kind === 'screenshot' ||
-        a.kind === 'storyboard';
+      const isImage = classifyHumanArtifact(a.filename, a.mime_type, a.kind) === 'image';
       if (isImage && !seen.has(a.id)) {
         seen.add(a.id);
         imgs.push({
           id: a.id,
           src: a.download_url,
+          downloadHref: toAttachmentDownloadUrl(a.download_url),
           filename: a.filename,
           kindLabel: a.kind === 'storyboard' ? '分镜图' : '测试截图',
           sizeBytes: a.size_bytes,
@@ -264,11 +267,8 @@ export function ExecutionCheckpointsPanel({
               </span>
             );
           }
-          const isImage =
-            art.mime_type.startsWith('image/') ||
-            art.kind === 'screenshot' ||
-            art.kind === 'storyboard';
-          if (isImage) {
+          const category = classifyHumanArtifact(art.filename, art.mime_type, art.kind);
+          if (category === 'image') {
             const galleryIdx = Math.max(
               0,
               allImageArtifacts.findIndex((x) => x.id === art.id),
@@ -287,18 +287,33 @@ export function ExecutionCheckpointsPanel({
               </button>
             );
           }
+          if (category === 'text') {
+            return (
+              <button
+                key={aid}
+                type="button"
+                data-testid={`cp-evidence-log-${cpKey}-${art.filename}`}
+                onClick={() => onOpenLogArtifact(art.id)}
+                className="min-h-[44px] md:min-h-[28px] inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 border border-cyan-400/45 text-[11px] font-mono text-cyan-200 cursor-pointer max-w-[180px]"
+                title={`点击分页日志查看器阅读：${art.filename}`}
+              >
+                <FileText className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{art.filename}</span>
+              </button>
+            );
+          }
           return (
-            <button
+            <a
               key={aid}
-              type="button"
-              data-testid={`cp-evidence-log-${cpKey}-${art.filename}`}
-              onClick={() => onOpenLogArtifact(art.id)}
-              className="min-h-[44px] md:min-h-[28px] inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/14 hover:bg-cyan-500/24 border border-cyan-400/45 text-[11px] font-mono text-cyan-200 cursor-pointer max-w-[180px]"
-              title={`点击分页日志查看器阅读：${art.filename}`}
+              href={toAttachmentDownloadUrl(art.download_url)}
+              download={art.filename}
+              data-testid={`cp-evidence-bin-${cpKey}-${art.filename}`}
+              className="min-h-[44px] md:min-h-[28px] inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/14 hover:bg-amber-500/24 border border-amber-400/45 text-[11px] font-mono text-amber-200 max-w-[180px]"
+              title={`点击下载附件：${art.filename}`}
             >
-              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <Download className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">{art.filename}</span>
-            </button>
+            </a>
           );
         })}
       </div>

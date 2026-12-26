@@ -839,6 +839,17 @@ export interface TestCheckpointIssueDTO {
   artifact_urls: string[];
 }
 
+export interface HumanExecutionArtifactDTO {
+  id: string;
+  filename: string;
+  kind: TestArtifactKind;
+  mime_type: string;
+  size_bytes: number;
+  download_url: string;
+  content_url?: string | null;
+  created_at?: string;
+}
+
 export interface WaitingHumanExecutionDTO {
   project_id?: string;
   project_name?: string;
@@ -863,6 +874,7 @@ export interface WaitingHumanExecutionDTO {
   waiting_artifact_ids: string[];
   artifact_ids: string[];
   artifact_urls: string[];
+  artifacts?: HumanExecutionArtifactDTO[];
   human_refresh_count: number;
   paused_at: string | null;
   human_started_at: string | null;
@@ -1045,6 +1057,7 @@ export interface TestExecutionDTO {
   error_detail: string | null;
   metrics: Record<string, unknown> | null;
   artifact_ids: string[];
+  artifacts?: HumanExecutionArtifactDTO[];
   linked_task_keys: string[];
   skip_reason: string | null;
   checkpoint_results: TestCheckpointResultDTO[];

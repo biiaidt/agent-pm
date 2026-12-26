@@ -1672,13 +1672,28 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.get('/api/test-artifacts/:id', requireAuth, (c) => {
     const { meta, buffer } = testHub.readTestArtifact(requireParam(c, 'id'), c.get('actor'));
-    const inline = meta.mime_type.startsWith('image/') || meta.mime_type.startsWith('video/');
+    const downloadParam = (c.req.query('download') ?? '').trim().toLowerCase();
+    const forceDownload = downloadParam === '1' || downloadParam === 'true';
+    const isSvgPayload = meta.mime_type === 'image/svg+xml' || looksLikeSvgBytes(buffer);
+    const effectiveMime = isSvgPayload
+      ? 'image/svg+xml'
+      : resolveArtifactMimeType(meta.filename, meta.mime_type);
+    const isSafeInlineImage =
+      !isSvgPayload &&
+      (isSafeInlineImageArtifact(meta.filename, effectiveMime) || effectiveMime === 'image/bmp');
+    const isVideo = effectiveMime.startsWith('video/');
+    const inline = !forceDownload && (isSafeInlineImage || isVideo);
+    const contentTypeHeader =
+      effectiveMime.startsWith('text/') || effectiveMime === 'application/json'
+        ? `${effectiveMime}; charset=utf-8`
+        : effectiveMime;
+    const safeHeaderFilename = meta.filename.replace(/["\\\r\n]/g, '_');
     return new Response(new Uint8Array(buffer), {
       status: 200,
       headers: {
-        'Content-Type': meta.mime_type,
+        'Content-Type': contentTypeHeader,
         'Content-Length': String(buffer.byteLength),
-        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${meta.filename.replace(/"/g, '_')}"`,
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${safeHeaderFilename}"`,
         'X-Content-Type-Options': 'nosniff',
         'X-Content-SHA256': meta.sha256,
         'Cache-Control': 'private, max-age=3600',
