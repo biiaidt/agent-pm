@@ -33,10 +33,34 @@ export const TestRunStatusSchema = z.enum([
   'queued',
   'running',
   'blocked',
+  'canceled',
   'passed',
   'passed_with_warnings',
 ]);
 export type TestRunStatus = z.infer<typeof TestRunStatusSchema>;
+
+export const HumanStageSchema = z.enum([
+  'awaiting_start',
+  'starting',
+  'awaiting_action',
+  'refresh_requested',
+  'revoked',
+]);
+export type HumanStage = z.infer<typeof HumanStageSchema>;
+
+export const PauseHumanStageInputSchema = z.enum(['awaiting_start', 'awaiting_action']);
+export type PauseHumanStageInput = z.infer<typeof PauseHumanStageInputSchema>;
+
+export const HumanActionTypeSchema = z.enum([
+  'login',
+  'payment',
+  'device_verify',
+  'custom',
+]);
+export type HumanActionType = z.infer<typeof HumanActionTypeSchema>;
+
+export const HumanOutcomeSchema = z.enum(['passed', 'failed']);
+export type HumanOutcome = z.infer<typeof HumanOutcomeSchema>;
 
 export const TestExecutionStatusSchema = z.enum([
   'pending',
@@ -448,14 +472,41 @@ export const PauseTestExecutionForHumanSchema = z.object({
   checkpoint_key: TestKeySchema.optional(),
   instruction_for_human: z.string().trim().min(1).max(10000),
   artifact_ids: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
+  human_stage: PauseHumanStageInputSchema.optional(),
+  operation_guide: z.string().max(20000).optional(),
+  human_action_type: HumanActionTypeSchema.optional(),
 });
 export type PauseTestExecutionForHumanInput = z.infer<typeof PauseTestExecutionForHumanSchema>;
 
+export const StartHumanTestExecutionsSchema = z.object({
+  execution_ids: z.array(z.string().trim().min(1).max(120)).min(1).max(100),
+});
+export type StartHumanTestExecutionsInput = z.infer<typeof StartHumanTestExecutionsSchema>;
+
+export const RequestHumanExecutionRefreshSchema = z.object({
+  note: z.string().max(2000).optional(),
+});
+export type RequestHumanExecutionRefreshInput = z.infer<typeof RequestHumanExecutionRefreshSchema>;
+
 export const ResumeTestExecutionFromHumanSchema = z.object({
+  outcome: HumanOutcomeSchema.optional(),
+  operation_notes: z.string().max(10000).optional(),
   human_response_note: z.string().max(10000).optional(),
   manual_checkpoint_results: z.array(TestCheckpointResultSchema).max(200).optional(),
 });
 export type ResumeTestExecutionFromHumanInput = z.infer<typeof ResumeTestExecutionFromHumanSchema>;
+
+export const CancelTestRunSchema = z.object({
+  reason: z.string().trim().min(1).max(2000).default('Canceled by operator'),
+});
+export type CancelTestRunInput = z.infer<typeof CancelTestRunSchema>;
+
+export const HumanQueueQuerySchema = z.object({
+  project_id: z.string().trim().min(1).max(120).optional(),
+  human_stage: HumanStageSchema.optional(),
+  include_revoked: z.boolean().default(false),
+});
+export type HumanQueueQueryInput = z.infer<typeof HumanQueueQuerySchema>;
 
 export const RecoverStaleTestExecutionSchema = z.object({
   /** requeue = put back to pending (default); fail = record as failed and apply failure policy. */
@@ -663,21 +714,53 @@ export interface TestCheckpointIssueDTO {
 }
 
 export interface WaitingHumanExecutionDTO {
+  project_id?: string;
+  project_name?: string;
   test_task_id: string;
   test_run_id: string;
+  run_status?: TestRunStatus;
+  suite_name?: string;
+  round?: number;
+  artifact_version?: string;
   execution_id: string;
   case_key: string;
   case_title: string;
+  title?: string;
   stage_key: string;
   stage_name: string;
   checkpoint_key: string | null;
+  waiting_checkpoint_key?: string | null;
+  human_stage: HumanStage;
+  human_action_type: HumanActionType | null;
+  operation_guide: string | null;
   instruction_for_human: string | null;
+  waiting_artifact_ids: string[];
   artifact_ids: string[];
   artifact_urls: string[];
+  human_refresh_count: number;
   paused_at: string | null;
+  human_started_at: string | null;
+  human_outcome: HumanOutcome | null;
+  human_revoked_at: string | null;
+  human_revoked_reason: string | null;
   remaining_lease_seconds: number | null;
   variant_key: string | null;
   spec_ref: string | null;
+}
+
+export interface HumanQueueCounts {
+  total: number;
+  awaiting_start: number;
+  starting: number;
+  awaiting_action: number;
+  refresh_requested: number;
+  revoked: number;
+}
+
+export interface HumanQueueResponse {
+  generated_at: string;
+  counts: HumanQueueCounts;
+  items: WaitingHumanExecutionDTO[];
 }
 
 export interface TestWarningSummaryItem {
@@ -800,6 +883,14 @@ export interface TestExecutionDTO {
   waiting_checkpoint_key: string | null;
   instruction_for_human: string | null;
   waiting_artifact_ids: string[];
+  human_stage: HumanStage | null;
+  operation_guide: string | null;
+  human_action_type: HumanActionType | null;
+  human_refresh_count: number;
+  human_started_at: string | null;
+  human_outcome: HumanOutcome | null;
+  human_revoked_at: string | null;
+  human_revoked_reason: string | null;
   human_response_note: string | null;
   human_resumed: boolean;
   manual_checkpoint_results: TestCheckpointResultDTO[];

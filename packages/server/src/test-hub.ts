@@ -3,20 +3,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  CancelTestRunSchema,
   ClaimTestCaseSchema,
   CreateTestCaseSchema,
   CreateTestRunSchema,
   CreateTestStageSchema,
   CreateTestSuiteSchema,
   HeartbeatTestExecutionSchema,
+  HumanQueueQuerySchema,
   ImportTestSuitesSchema,
   LinkTestExecutionTaskSchema,
   PauseTestExecutionForHumanSchema,
   PreviewDerivedSuiteSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
+  RequestHumanExecutionRefreshSchema,
   RerunTestRunSchema,
   ResumeTestExecutionFromHumanSchema,
+  StartHumanTestExecutionsSchema,
   TestBuildArtifactSchema,
   TestRunLineageQuerySchema,
   UpdateTestCaseSchema,
@@ -32,6 +36,11 @@ import {
   type ClaimTestCaseResponse,
   type DerivedSuitePreviewDTO,
   type FrozenTestCheckpoint,
+  type HumanActionType,
+  type HumanOutcome,
+  type HumanQueueCounts,
+  type HumanQueueResponse,
+  type HumanStage,
   type HumanVerification,
   type ImportTestSuiteInput,
   type LineageLinkedTaskDTO,
@@ -88,6 +97,7 @@ import {
   computeExecutionCheckpointSummary,
   deriveSuite,
   emptyCheckpointStats,
+  isInsufficientObserved,
   validateCheckpointResultsForReport,
   validateCheckpoints,
   validateManualOrPartialCheckpointResults,
@@ -117,9 +127,47 @@ export const MAX_TEST_EXECUTION_ATTEMPTS = 3;
 
 const TERMINAL_RUN_STATUSES: ReadonlySet<TestRunStatus> = new Set([
   'blocked',
+  'canceled',
   'passed',
   'passed_with_warnings',
 ]);
+
+const ACTIVE_HUMAN_STAGES: ReadonlySet<HumanStage> = new Set([
+  'awaiting_start',
+  'starting',
+  'awaiting_action',
+  'refresh_requested',
+]);
+
+function resolveEffectiveHumanStage(row: Row): HumanStage | null {
+  if (
+    row.human_stage !== null &&
+    row.human_stage !== undefined &&
+    String(row.human_stage).trim().length > 0
+  ) {
+    return String(row.human_stage) as HumanStage;
+  }
+  if (String(row.status) === 'waiting_for_human') {
+    return 'awaiting_action';
+  }
+  return null;
+}
+
+function formatAutoHumanObserved(
+  outcome: HumanOutcome,
+  note: string | null,
+  checkpointKey: string,
+): string {
+  const trimmed = (note ?? '').trim();
+  const label = outcome === 'passed' ? '完成（通过）' : '失败';
+  if (trimmed.length > 0) {
+    if (!isInsufficientObserved(trimmed).insufficient) {
+      return trimmed;
+    }
+    return `人工真机操作${label}：${trimmed}（检查点 ${checkpointKey}）`;
+  }
+  return `人工真机操作${label}（检查点 ${checkpointKey}，已由真人结构化确认回传）`;
+}
 
 const ALLOWED_TEST_ARTIFACT_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
 const ALLOWED_TEST_ARTIFACT_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.mkv']);
@@ -428,6 +476,35 @@ function toExecutionDTO(
         ? null
         : String(row.instruction_for_human),
     waiting_artifact_ids: parseJson<string[]>(row.waiting_artifact_ids_json, []),
+    human_stage: resolveEffectiveHumanStage(row),
+    operation_guide:
+      row.operation_guide === null || row.operation_guide === undefined
+        ? null
+        : String(row.operation_guide),
+    human_action_type:
+      row.human_action_type === null || row.human_action_type === undefined
+        ? null
+        : (String(row.human_action_type) as HumanActionType),
+    human_refresh_count:
+      row.human_refresh_count === null || row.human_refresh_count === undefined
+        ? 0
+        : Number(row.human_refresh_count),
+    human_started_at:
+      row.human_started_at === null || row.human_started_at === undefined
+        ? null
+        : String(row.human_started_at),
+    human_outcome:
+      row.human_outcome === null || row.human_outcome === undefined
+        ? null
+        : (String(row.human_outcome) as HumanOutcome),
+    human_revoked_at:
+      row.human_revoked_at === null || row.human_revoked_at === undefined
+        ? null
+        : String(row.human_revoked_at),
+    human_revoked_reason:
+      row.human_revoked_reason === null || row.human_revoked_reason === undefined
+        ? null
+        : String(row.human_revoked_reason),
     human_response_note:
       row.human_response_note === null || row.human_response_note === undefined
         ? null
@@ -2249,6 +2326,10 @@ export class TestHubService {
   private buildStatus(runRow: Row): TestRunStatusResponse {
     const nowMs = Date.now();
     const baseRun = toTestRunDTO(runRow);
+    const projectRow = this.db
+      .prepare('SELECT name FROM projects WHERE id = ?')
+      .get(baseRun.project_id) as { name: string } | undefined;
+    const projectName = projectRow ? String(projectRow.name) : baseRun.project_id;
     const bundles = this.loadStageBundles(baseRun.id);
     const artifacts = (this.db
       .prepare('SELECT * FROM test_artifacts WHERE run_id = ? ORDER BY created_at ASC')
@@ -2288,25 +2369,41 @@ export class TestHubService {
           totals.inherited += 1;
         }
         if (e.status === 'waiting_for_human') {
-          const waitArtIds = Array.from(
-            new Set([
-              ...e.waiting_artifact_ids,
-              ...e.artifact_ids,
-            ]),
-          );
+          const waitArtIds =
+            e.waiting_artifact_ids.length > 0
+              ? Array.from(new Set(e.waiting_artifact_ids))
+              : Array.from(new Set(e.artifact_ids));
+          const stageVal: HumanStage = e.human_stage ?? 'awaiting_action';
           waitingHumanExecutions.push({
+            project_id: baseRun.project_id,
+            project_name: projectName,
             test_task_id: baseRun.test_task_id,
             test_run_id: baseRun.id,
+            run_status: baseRun.status,
+            suite_name: baseRun.suite_name,
+            round: baseRun.round,
+            artifact_version: baseRun.artifact.version,
             execution_id: e.id,
             case_key: e.case_key,
             case_title: e.title,
+            title: e.title,
             stage_key: e.stage_key,
             stage_name: stageName,
             checkpoint_key: e.waiting_checkpoint_key,
+            waiting_checkpoint_key: e.waiting_checkpoint_key,
+            human_stage: stageVal,
+            human_action_type: e.human_action_type,
+            operation_guide: e.operation_guide,
             instruction_for_human: e.instruction_for_human,
+            waiting_artifact_ids: waitArtIds,
             artifact_ids: waitArtIds,
             artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+            human_refresh_count: e.human_refresh_count,
             paused_at: e.paused_at,
+            human_started_at: e.human_started_at,
+            human_outcome: e.human_outcome,
+            human_revoked_at: e.human_revoked_at,
+            human_revoked_reason: e.human_revoked_reason,
             remaining_lease_seconds: e.remaining_lease_seconds,
             variant_key: baseRun.variant_key,
             spec_ref: baseRun.spec_ref,
@@ -2471,6 +2568,7 @@ export class TestHubService {
 
     const finalStatus: TestRunStatus =
       warningsSummary.length > 0 ? 'passed_with_warnings' : 'passed';
+    this.revokeHumanTasksForRun(run, `test_run_terminated:${finalStatus}`, now, actor);
     this.db
       .prepare(
         `UPDATE test_runs
@@ -2522,7 +2620,99 @@ export class TestHubService {
     }
   }
 
+  /**
+   * APM-29 AC-6: Atomically expire and revoke ALL active human tasks belonging to a
+   * test run when that run terminates (blocked / canceled / passed / passed_with_warnings).
+   * Must be called inside an IMMEDIATE transaction.
+   */
+  private revokeHumanTasksForRun(
+    run: Row,
+    reason: string,
+    now: string,
+    actor: AuthActor | null,
+  ): { revoked_ids: string[]; skipped_from_waiting: number } {
+    const runId = String(run.id);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM test_executions
+         WHERE run_id = ?
+           AND (
+             status = 'waiting_for_human'
+             OR human_stage IN ('awaiting_start', 'starting', 'awaiting_action', 'refresh_requested')
+           )`,
+      )
+      .all(runId) as Row[];
+
+    if (rows.length === 0) {
+      return { revoked_ids: [], skipped_from_waiting: 0 };
+    }
+
+    const revokedIds: string[] = [];
+    let skippedFromWaiting = 0;
+
+    for (const e of rows) {
+      const execId = String(e.id);
+      const prevStatus = String(e.status);
+      const prevStage = resolveEffectiveHumanStage(e);
+      if (isNonTerminalExec(prevStatus)) {
+        if (prevStatus === 'waiting_for_human') skippedFromWaiting += 1;
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET status = 'skipped',
+                 skip_reason = 'human_task_revoked_run_terminated',
+                 finished_at = COALESCE(finished_at, ?),
+                 lease_expires_at = NULL,
+                 remaining_lease_seconds = NULL,
+                 human_stage = 'revoked',
+                 human_revoked_at = ?,
+                 human_revoked_reason = ?,
+                 human_resumed = 0,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, now, reason.slice(0, 1000), now, execId);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET human_stage = 'revoked',
+                 human_revoked_at = ?,
+                 human_revoked_reason = ?,
+                 human_resumed = 0,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, reason.slice(0, 1000), now, execId);
+      }
+      revokedIds.push(execId);
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_human_revoked',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: execId,
+          stage_key: String(e.stage_key),
+          case_key: String(e.case_key),
+          previous_status: prevStatus,
+          previous_human_stage: prevStage,
+          human_revoked_reason: reason,
+        },
+        created_at: now,
+      });
+    }
+
+    return { revoked_ids: revokedIds, skipped_from_waiting: skippedFromWaiting };
+  }
+
   private blockRun(run: Row, b: StageBundle, failed: Row[], now: string, actor: AuthActor | null): void {
+    const revoked = this.revokeHumanTasksForRun(
+      run,
+      'test_run_terminated:blocked',
+      now,
+      actor,
+    );
     const skipRes = this.db
       .prepare(
         `UPDATE test_executions SET status = 'skipped', skip_reason = 'pipeline_blocked', finished_at = ?, updated_at = ?
@@ -2541,7 +2731,7 @@ export class TestHubService {
         summary: e.summary === null ? null : String(e.summary),
         error_detail: e.error_detail === null ? null : String(e.error_detail),
       })),
-      skipped_execution_count: Number(skipRes.changes),
+      skipped_execution_count: Number(skipRes.changes) + revoked.skipped_from_waiting,
       blocked_at: now,
     };
     const reason = `Stage "${b.stage_key}" (${b.mode}/${b.failure_policy}) failed: ${detail.failed_cases
@@ -2563,9 +2753,102 @@ export class TestHubService {
         failure_policy: b.failure_policy,
         failed_case_keys: detail.failed_cases.map((f) => f.case_key),
         skipped_execution_count: detail.skipped_execution_count,
+        revoked_human_execution_ids: revoked.revoked_ids,
       },
       created_at: now,
     });
+  }
+
+  /**
+   * APM-29 AC-6: Explicitly terminate/cancel an active test run and atomically
+   * revoke all waiting human tasks belonging to it.
+   */
+  cancelTestRun(
+    testTaskId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): {
+    run: TestRunDTO;
+    revoked_human_execution_ids: string[];
+    skipped_execution_count: number;
+    status: TestRunStatusResponse;
+  } {
+    assertRole(actor, RECOVER_ROLES, 'Only admin or orchestrator can cancel a test run');
+    const data = parseOrThrow(CancelTestRunSchema, input ?? {});
+    assertNoSecrets(data, 'cancel test run');
+    const initial = this.requireRunRow(testTaskId);
+    assertProjectAccess(actor, String(initial.project_id));
+    const runId = String(initial.id);
+
+    const txResult = withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const run = this.requireRunRow(runId);
+      const currentStatus = String(run.status) as TestRunStatus;
+      if (TERMINAL_RUN_STATUSES.has(currentStatus)) {
+        throw new HttpError(
+          409,
+          'TEST_RUN_TERMINATED',
+          `Test run ${String(run.test_task_id)} is already in terminal status "${currentStatus}"`,
+        );
+      }
+
+      const revokeReason = `test_run_terminated:canceled:${data.reason}`.slice(0, 1000);
+      const revoked = this.revokeHumanTasksForRun(run, revokeReason, now, actor);
+
+      const skipRes = this.db
+        .prepare(
+          `UPDATE test_executions
+           SET status = 'skipped',
+               skip_reason = 'run_canceled',
+               lease_expires_at = NULL,
+               remaining_lease_seconds = NULL,
+               finished_at = COALESCE(finished_at, ?),
+               updated_at = ?
+           WHERE run_id = ? AND status IN ('pending', 'running')`,
+        )
+        .run(now, now, runId);
+
+      const skippedTotal = Number(skipRes.changes) + revoked.skipped_from_waiting;
+      this.db
+        .prepare(
+          `UPDATE test_runs
+           SET status = 'canceled',
+               release_qualified = 0,
+               blocked_reason = ?,
+               completed_at = ?,
+               started_at = COALESCE(started_at, ?),
+               updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(data.reason.slice(0, 2000), now, now, now, runId);
+
+      recordEvent(this.db, {
+        project_id: String(run.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_run_canceled',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          reason: data.reason,
+          revoked_human_execution_ids: revoked.revoked_ids,
+          skipped_execution_count: skippedTotal,
+        },
+        created_at: now,
+      });
+
+      return {
+        revoked_human_execution_ids: revoked.revoked_ids,
+        skipped_execution_count: skippedTotal,
+      };
+    });
+
+    const freshRun = this.requireRunRow(runId);
+    const status = this.buildStatus(freshRun);
+    return {
+      run: status.run,
+      revoked_human_execution_ids: txResult.revoked_human_execution_ids,
+      skipped_execution_count: txResult.skipped_execution_count,
+      status,
+    };
   }
 
   /**
@@ -2696,6 +2979,15 @@ export class TestHubService {
           reason: 'run_blocked',
           message: runDto.blocked_reason ?? 'Test run is blocked',
           blocked: runDto.blocked_detail,
+        };
+      }
+      if (runDto.status === 'canceled') {
+        return {
+          ...base,
+          status: 'pipeline_blocked',
+          reason: 'run_canceled',
+          message: runDto.blocked_reason ?? 'Test run was canceled',
+          blocked: null,
         };
       }
       if (runDto.status === 'passed' || runDto.status === 'passed_with_warnings') {
@@ -2913,7 +3205,7 @@ export class TestHubService {
       return {
         execution: toExecutionDTO(this.requireExecutionRow(executionId), String(run.test_task_id), Date.parse(now)),
         run_status: runStatus,
-        should_abort: runStatus === 'blocked',
+        should_abort: runStatus === 'blocked' || runStatus === 'canceled',
       };
     });
   }
@@ -2936,8 +3228,9 @@ export class TestHubService {
   }
 
   /**
-   * APM-13 AC-4: Pause a running execution in `waiting_for_human` state,
-   * freezing lease timeout (`lease_expires_at = NULL`) while saving remaining seconds.
+   * APM-13 AC-4 & APM-29 AC-1/2/6: Pause a running execution in `waiting_for_human` state,
+   * or allow the Worker to push fresh screenshots / guide and transition `starting` /
+   * `refresh_requested` -> `awaiting_action`. Rejects terminated runs and revoked tasks with 409.
    */
   pauseTestExecutionForHuman(
     executionId: string,
@@ -2955,23 +3248,50 @@ export class TestHubService {
       const nowMs = Date.parse(now);
       const e = this.requireExecutionRow(executionId);
       const runId = String(e.run_id);
-      if (String(e.status) !== 'running') {
+      const run = this.requireRunRow(runId);
+      const runStatus = String(run.status) as TestRunStatus;
+
+      if (resolveEffectiveHumanStage(e) === 'revoked') {
+        throw new HttpError(
+          409,
+          'HUMAN_TASK_REVOKED',
+          `Human task for execution ${executionId} has been expired/revoked and cannot be paused or updated`,
+        );
+      }
+      if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+        throw new HttpError(
+          409,
+          'TEST_RUN_TERMINATED',
+          `Cannot pause or update human task because test run ${String(run.test_task_id)} is already terminated ("${runStatus}")`,
+        );
+      }
+
+      const currentStatus = String(e.status);
+      const isAlreadyWaiting = currentStatus === 'waiting_for_human';
+      if (currentStatus !== 'running' && !isAlreadyWaiting) {
         throw new HttpError(
           409,
           'EXECUTION_NOT_RUNNING',
-          `Cannot pause execution ${executionId} for human in status "${String(e.status)}" (must be "running")`,
+          `Cannot pause execution ${executionId} for human in status "${currentStatus}" (must be "running" or "waiting_for_human")`,
         );
       }
+
       const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
       const frozenCps = Array.isArray(snap.checkpoints) ? snap.checkpoints : [];
-      if (data.checkpoint_key && frozenCps.length > 0) {
-        const cp = frozenCps.find((c) => c.checkpoint_key === data.checkpoint_key);
+      const effectiveCheckpointKey =
+        data.checkpoint_key !== undefined
+          ? data.checkpoint_key
+          : isAlreadyWaiting && e.waiting_checkpoint_key !== null && e.waiting_checkpoint_key !== undefined
+            ? String(e.waiting_checkpoint_key)
+            : null;
+      if (effectiveCheckpointKey && frozenCps.length > 0) {
+        const cp = frozenCps.find((c) => c.checkpoint_key === effectiveCheckpointKey);
         if (!cp || cp.applicable === false) {
           throw new HttpError(
             422,
             'CHECKPOINT_INVALID_KEY',
-            `Checkpoint "${data.checkpoint_key}" is unknown or not applicable for this execution`,
-            { checkpoint_key: data.checkpoint_key },
+            `Checkpoint "${effectiveCheckpointKey}" is unknown or not applicable for this execution`,
+            { checkpoint_key: effectiveCheckpointKey },
           );
         }
       }
@@ -3002,49 +3322,387 @@ export class TestHubService {
           .run(executionId, ...artifactIds);
       }
 
-      const remainingSeconds =
-        e.lease_expires_at !== null && e.lease_expires_at !== undefined
-          ? Math.max(0, Math.floor((Date.parse(String(e.lease_expires_at)) - nowMs) / 1000))
-          : Number(e.lease_minutes ?? 30) * 60;
+      const nextHumanStage: HumanStage = data.human_stage ?? 'awaiting_action';
+      const nextOperationGuide =
+        data.operation_guide !== undefined
+          ? data.operation_guide
+          : isAlreadyWaiting && e.operation_guide !== null && e.operation_guide !== undefined
+            ? String(e.operation_guide)
+            : null;
+      const nextActionType =
+        data.human_action_type !== undefined
+          ? data.human_action_type
+          : isAlreadyWaiting && e.human_action_type !== null && e.human_action_type !== undefined
+            ? String(e.human_action_type)
+            : null;
 
-      this.db
-        .prepare(
-          `UPDATE test_executions
-           SET status = 'waiting_for_human',
-               paused_at = ?,
-               remaining_lease_seconds = ?,
-               lease_expires_at = NULL,
-               waiting_checkpoint_key = ?,
-               instruction_for_human = ?,
-               waiting_artifact_ids_json = ?,
-               human_resumed = 0,
-               updated_at = ?
-           WHERE id = ? AND status = 'running'`,
-        )
-        .run(
-          now,
-          remainingSeconds,
-          data.checkpoint_key ?? null,
-          data.instruction_for_human,
-          JSON.stringify(artifactIds),
-          now,
-          executionId,
-        );
+      if (isAlreadyWaiting) {
+        const existingWaitArtifacts = parseJson<string[]>(e.waiting_artifact_ids_json, []);
+        const nextWaitArtifacts =
+          artifactIds.length > 0 ? artifactIds : existingWaitArtifacts;
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET waiting_checkpoint_key = ?,
+                 instruction_for_human = ?,
+                 waiting_artifact_ids_json = ?,
+                 human_stage = ?,
+                 operation_guide = ?,
+                 human_action_type = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'waiting_for_human'`,
+          )
+          .run(
+            effectiveCheckpointKey,
+            data.instruction_for_human,
+            JSON.stringify(nextWaitArtifacts),
+            nextHumanStage,
+            nextOperationGuide,
+            nextActionType,
+            now,
+            executionId,
+          );
+      } else {
+        const remainingSeconds =
+          e.lease_expires_at !== null && e.lease_expires_at !== undefined
+            ? Math.max(0, Math.floor((Date.parse(String(e.lease_expires_at)) - nowMs) / 1000))
+            : Number(e.lease_minutes ?? 30) * 60;
+
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET status = 'waiting_for_human',
+                 paused_at = ?,
+                 remaining_lease_seconds = ?,
+                 lease_expires_at = NULL,
+                 waiting_checkpoint_key = ?,
+                 instruction_for_human = ?,
+                 waiting_artifact_ids_json = ?,
+                 human_stage = ?,
+                 operation_guide = ?,
+                 human_action_type = ?,
+                 human_refresh_count = 0,
+                 human_started_at = NULL,
+                 human_outcome = NULL,
+                 human_revoked_at = NULL,
+                 human_revoked_reason = NULL,
+                 human_resumed = 0,
+                 updated_at = ?
+             WHERE id = ? AND status = 'running'`,
+          )
+          .run(
+            now,
+            remainingSeconds,
+            effectiveCheckpointKey,
+            data.instruction_for_human,
+            JSON.stringify(artifactIds),
+            nextHumanStage,
+            nextOperationGuide,
+            nextActionType,
+            now,
+            executionId,
+          );
+      }
 
       this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
-      const run = this.requireRunRow(runId);
+      const refreshedRow = this.requireExecutionRow(executionId);
       recordEvent(this.db, {
         project_id: String(e.project_id),
         ...this.actorEvent(actor),
-        event_type: 'test_execution_paused_for_human',
+        event_type: isAlreadyWaiting
+          ? 'test_execution_human_ready'
+          : 'test_execution_paused_for_human',
         payload: {
           test_task_id: String(run.test_task_id),
           execution_id: executionId,
           stage_key: String(e.stage_key),
           case_key: String(e.case_key),
-          checkpoint_key: data.checkpoint_key ?? null,
-          remaining_lease_seconds: remainingSeconds,
+          checkpoint_key: effectiveCheckpointKey,
+          human_stage: nextHumanStage,
+          human_action_type: nextActionType,
+          remaining_lease_seconds:
+            refreshedRow.remaining_lease_seconds === null
+              ? null
+              : Number(refreshedRow.remaining_lease_seconds),
           artifact_count: artifactIds.length,
+          updated: isAlreadyWaiting,
+        },
+        created_at: now,
+      });
+
+      const stageRow = this.db
+        .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
+        .get(runId, String(e.stage_key)) as { name: string } | undefined;
+      return {
+        execution: toExecutionDTO(
+          refreshedRow,
+          String(run.test_task_id),
+          nowMs,
+          stageRow?.name,
+        ),
+        run_status: runStatus,
+      };
+    });
+  }
+
+  /**
+   * APM-29 AC-2/AC-6: Batch or single start for awaiting_start human tasks
+   * (`awaiting_start` -> `starting`), writing `human_started_at` and refreshing
+   * frozen remaining lease seconds. Atomic across all execution_ids.
+   */
+  startHumanTestExecutions(
+    input: unknown,
+    actor: AuthActor,
+  ): {
+    started_count: number;
+    executions: TestExecutionDTO[];
+    items: WaitingHumanExecutionDTO[];
+  } {
+    assertRole(
+      actor,
+      RECOVER_ROLES,
+      'Only admin or orchestrator can start waiting human test executions',
+    );
+    const data = parseOrThrow(StartHumanTestExecutionsSchema, input);
+    const uniqueIds = Array.from(new Set(data.execution_ids));
+
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const nowMs = Date.parse(now);
+      const targets: Array<{ e: Row; run: Row; projectName: string; stageName: string }> = [];
+
+      for (const execId of uniqueIds) {
+        const e = this.requireExecutionRow(execId);
+        assertProjectAccess(actor, String(e.project_id));
+        const run = this.requireRunRow(String(e.run_id));
+        const runStatus = String(run.status) as TestRunStatus;
+        const stage = resolveEffectiveHumanStage(e);
+
+        if (stage === 'revoked') {
+          throw new HttpError(
+            409,
+            'HUMAN_TASK_REVOKED',
+            `Human task ${execId} (${String(e.case_key)}) has been expired/revoked and cannot be started`,
+            { execution_id: execId, case_key: String(e.case_key) },
+          );
+        }
+        if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+          throw new HttpError(
+            409,
+            'TEST_RUN_TERMINATED',
+            `Cannot start human task ${execId}: test run ${String(run.test_task_id)} is terminated ("${runStatus}")`,
+            { execution_id: execId, test_task_id: String(run.test_task_id), run_status: runStatus },
+          );
+        }
+        if (String(e.status) !== 'waiting_for_human' || stage !== 'awaiting_start') {
+          throw new HttpError(
+            409,
+            'INVALID_HUMAN_STAGE',
+            `Cannot start execution ${execId} (${String(e.case_key)}): expected status="waiting_for_human" and human_stage="awaiting_start" (got status="${String(e.status)}", human_stage="${String(stage)}")`,
+            { execution_id: execId, status: String(e.status), human_stage: stage },
+          );
+        }
+
+        const projRow = this.db
+          .prepare('SELECT name FROM projects WHERE id = ?')
+          .get(String(e.project_id)) as { name: string } | undefined;
+        const stageRow = this.db
+          .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
+          .get(String(run.id), String(e.stage_key)) as { name: string } | undefined;
+        targets.push({
+          e,
+          run,
+          projectName: projRow ? String(projRow.name) : String(e.project_id),
+          stageName: stageRow ? String(stageRow.name) : String(e.stage_key),
+        });
+      }
+
+      const touchedRunIds = new Set<string>();
+      const executions: TestExecutionDTO[] = [];
+      const items: WaitingHumanExecutionDTO[] = [];
+
+      for (const { e, run, projectName, stageName } of targets) {
+        const execId = String(e.id);
+        const runId = String(run.id);
+        const savedRemaining =
+          e.remaining_lease_seconds !== null && e.remaining_lease_seconds !== undefined
+            ? Math.max(0, Number(e.remaining_lease_seconds))
+            : Number(e.lease_minutes ?? 30) * 60;
+        const refreshedRemaining = Math.max(savedRemaining, 600);
+
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET human_stage = 'starting',
+                 human_started_at = ?,
+                 remaining_lease_seconds = ?,
+                 updated_at = ?
+             WHERE id = ? AND status = 'waiting_for_human'`,
+          )
+          .run(now, refreshedRemaining, now, execId);
+        touchedRunIds.add(runId);
+
+        recordEvent(this.db, {
+          project_id: String(e.project_id),
+          ...this.actorEvent(actor),
+          event_type: 'test_execution_human_started',
+          payload: {
+            test_task_id: String(run.test_task_id),
+            execution_id: execId,
+            stage_key: String(e.stage_key),
+            case_key: String(e.case_key),
+            batch_size: targets.length,
+            human_started_at: now,
+            remaining_lease_seconds: refreshedRemaining,
+          },
+          created_at: now,
+        });
+
+        const freshRow = this.requireExecutionRow(execId);
+        const dto = toExecutionDTO(freshRow, String(run.test_task_id), nowMs, stageName);
+        executions.push(dto);
+
+        const baseRun = toTestRunDTO(run);
+        const waitArtIds =
+          dto.waiting_artifact_ids.length > 0
+            ? Array.from(new Set(dto.waiting_artifact_ids))
+            : Array.from(new Set(dto.artifact_ids));
+        items.push({
+          project_id: baseRun.project_id,
+          project_name: projectName,
+          test_task_id: baseRun.test_task_id,
+          test_run_id: baseRun.id,
+          run_status: baseRun.status,
+          suite_name: baseRun.suite_name,
+          round: baseRun.round,
+          artifact_version: baseRun.artifact.version,
+          execution_id: dto.id,
+          case_key: dto.case_key,
+          case_title: dto.title,
+          title: dto.title,
+          stage_key: dto.stage_key,
+          stage_name: stageName,
+          checkpoint_key: dto.waiting_checkpoint_key,
+          waiting_checkpoint_key: dto.waiting_checkpoint_key,
+          human_stage: dto.human_stage ?? 'starting',
+          human_action_type: dto.human_action_type,
+          operation_guide: dto.operation_guide,
+          instruction_for_human: dto.instruction_for_human,
+          waiting_artifact_ids: waitArtIds,
+          artifact_ids: waitArtIds,
+          artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+          human_refresh_count: dto.human_refresh_count,
+          paused_at: dto.paused_at,
+          human_started_at: dto.human_started_at,
+          human_outcome: dto.human_outcome,
+          human_revoked_at: dto.human_revoked_at,
+          human_revoked_reason: dto.human_revoked_reason,
+          remaining_lease_seconds: dto.remaining_lease_seconds,
+          variant_key: baseRun.variant_key,
+          spec_ref: baseRun.spec_ref,
+        });
+      }
+
+      for (const rid of touchedRunIds) {
+        this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, rid);
+      }
+
+      return {
+        started_count: executions.length,
+        executions,
+        items,
+      };
+    });
+  }
+
+  /**
+   * APM-29 AC-2/AC-6: Request an in-place refresh (e.g., new QR code) for an
+   * `awaiting_action` human task (`awaiting_action` -> `refresh_requested`,
+   * incrementing `human_refresh_count`).
+   */
+  requestHumanExecutionRefresh(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): { execution: TestExecutionDTO; run_status: TestRunStatus; human_refresh_count: number } {
+    assertRole(
+      actor,
+      RECOVER_ROLES,
+      'Only admin or orchestrator can request a human execution refresh',
+    );
+    const data = parseOrThrow(RequestHumanExecutionRefreshSchema, input ?? {});
+    assertNoSecrets(data, 'request human execution refresh');
+    const initial = this.requireExecutionRow(executionId);
+    assertProjectAccess(actor, String(initial.project_id));
+
+    return withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+      const nowMs = Date.parse(now);
+      const e = this.requireExecutionRow(executionId);
+      const runId = String(e.run_id);
+      const run = this.requireRunRow(runId);
+      const runStatus = String(run.status) as TestRunStatus;
+      const stage = resolveEffectiveHumanStage(e);
+
+      if (stage === 'revoked') {
+        throw new HttpError(
+          409,
+          'HUMAN_TASK_REVOKED',
+          `Human task for execution ${executionId} has been expired/revoked and cannot be refreshed`,
+        );
+      }
+      if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+        throw new HttpError(
+          409,
+          'TEST_RUN_TERMINATED',
+          `Cannot refresh human task because test run ${String(run.test_task_id)} is terminated ("${runStatus}")`,
+        );
+      }
+      if (String(e.status) !== 'waiting_for_human' || stage !== 'awaiting_action') {
+        throw new HttpError(
+          409,
+          'INVALID_HUMAN_STAGE',
+          `Cannot refresh execution ${executionId}: expected status="waiting_for_human" and human_stage="awaiting_action" (got status="${String(e.status)}", human_stage="${String(stage)}")`,
+          { execution_id: executionId, status: String(e.status), human_stage: stage },
+        );
+      }
+
+      const nextCount = Number(e.human_refresh_count ?? 0) + 1;
+      const savedRemaining =
+        e.remaining_lease_seconds !== null && e.remaining_lease_seconds !== undefined
+          ? Math.max(0, Number(e.remaining_lease_seconds))
+          : Number(e.lease_minutes ?? 30) * 60;
+      const refreshedRemaining = Math.max(savedRemaining, 600);
+      const nextPhaseNote = data.note
+        ? `human_refresh_requested (#${nextCount}): ${data.note}`.slice(0, 1000)
+        : e.phase_note === null
+          ? null
+          : String(e.phase_note);
+
+      this.db
+        .prepare(
+          `UPDATE test_executions
+           SET human_stage = 'refresh_requested',
+               human_refresh_count = ?,
+               remaining_lease_seconds = ?,
+               phase_note = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'waiting_for_human'`,
+        )
+        .run(nextCount, refreshedRemaining, nextPhaseNote, now, executionId);
+      this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
+
+      recordEvent(this.db, {
+        project_id: String(e.project_id),
+        ...this.actorEvent(actor),
+        event_type: 'test_execution_human_refresh_requested',
+        payload: {
+          test_task_id: String(run.test_task_id),
+          execution_id: executionId,
+          stage_key: String(e.stage_key),
+          case_key: String(e.case_key),
+          human_refresh_count: nextCount,
+          note: data.note ?? null,
         },
         created_at: now,
       });
@@ -3059,14 +3717,18 @@ export class TestHubService {
           nowMs,
           stageRow?.name,
         ),
-        run_status: String(run.status) as TestRunStatus,
+        run_status: runStatus,
+        human_refresh_count: nextCount,
       };
     });
   }
 
   /**
-   * APM-13 AC-4: Resume a `waiting_for_human` execution (admin/orchestrator ONLY).
+   * APM-13 AC-4 & APM-29 AC-2/AC-6: Resume a `waiting_for_human` execution (admin/orchestrator ONLY).
    * Restores lease_expires_at = now + max(remaining_lease_seconds, 600) seconds.
+   * When `outcome` ("passed" | "failed") is provided without explicit `manual_checkpoint_results`,
+   * automatically populates structured `manual_checkpoint_results` for `waiting_checkpoint_key`
+   * (with non-empty concrete `observed` and `waiting_artifact_ids`) and persists `human_outcome`.
    */
   resumeTestExecutionFromHuman(
     executionId: string,
@@ -3088,6 +3750,24 @@ export class TestHubService {
       const nowMs = Date.parse(now);
       const e = this.requireExecutionRow(executionId);
       const runId = String(e.run_id);
+      const run = this.requireRunRow(runId);
+      const runStatus = String(run.status) as TestRunStatus;
+      const stage = resolveEffectiveHumanStage(e);
+
+      if (stage === 'revoked') {
+        throw new HttpError(
+          409,
+          'HUMAN_TASK_REVOKED',
+          `Human task for execution ${executionId} has been expired/revoked and cannot be resumed`,
+        );
+      }
+      if (TERMINAL_RUN_STATUSES.has(runStatus)) {
+        throw new HttpError(
+          409,
+          'TEST_RUN_TERMINATED',
+          `Cannot resume human task because test run ${String(run.test_task_id)} is terminated ("${runStatus}")`,
+        );
+      }
       if (String(e.status) !== 'waiting_for_human') {
         throw new HttpError(
           409,
@@ -3095,22 +3775,96 @@ export class TestHubService {
           `Cannot resume execution ${executionId} from human in status "${String(e.status)}" (must be "waiting_for_human")`,
         );
       }
+      if (stage === 'awaiting_start') {
+        throw new HttpError(
+          409,
+          'INVALID_HUMAN_STAGE',
+          `Human task ${executionId} is still in "awaiting_start"; call start_human_test_executions before submitting feedback`,
+          { execution_id: executionId, human_stage: stage },
+        );
+      }
+
+      const noteParts: string[] = [];
+      const respNote = (data.human_response_note ?? '').trim();
+      const opNote = (data.operation_notes ?? '').trim();
+      if (respNote) noteParts.push(respNote);
+      if (opNote && opNote !== respNote) noteParts.push(opNote);
+      const combinedNote = noteParts.length > 0 ? noteParts.join('\n') : null;
 
       const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
       const frozenCps: FrozenTestCheckpoint[] = Array.isArray(snap.checkpoints) ? snap.checkpoints : [];
       const existingManual = parseJson<TestCheckpointResultDTO[]>(e.manual_checkpoint_results_json, []);
-      let nextManual = existingManual;
+      const waitingCpKey =
+        e.waiting_checkpoint_key === null || e.waiting_checkpoint_key === undefined
+          ? null
+          : String(e.waiting_checkpoint_key);
+      const waitingArtIds = parseJson<string[]>(e.waiting_artifact_ids_json, []);
+      const validWaitingArtSet = this.loadValidArtifactIdSet(runId, executionId, waitingArtIds);
+      const validWaitingArtIds = waitingArtIds.filter((id) => validWaitingArtSet.has(id));
 
-      if (data.manual_checkpoint_results && data.manual_checkpoint_results.length > 0) {
+      const incomingManual: TestCheckpointResultDTO[] = [
+        ...(data.manual_checkpoint_results ?? []),
+      ];
+
+      // Auto-generate structured manual_checkpoint_results when outcome is supplied
+      if (data.outcome) {
+        const providedKeys = new Set(incomingManual.map((r) => r.checkpoint_key));
+        if (frozenCps.length > 0) {
+          const applicableByKey = new Map(
+            frozenCps.filter((cp) => cp.applicable !== false).map((cp) => [cp.checkpoint_key, cp]),
+          );
+          if (waitingCpKey && applicableByKey.has(waitingCpKey) && !providedKeys.has(waitingCpKey)) {
+            incomingManual.push({
+              checkpoint_key: waitingCpKey,
+              status: data.outcome,
+              observed: formatAutoHumanObserved(data.outcome, combinedNote, waitingCpKey),
+              artifact_ids: validWaitingArtIds,
+            });
+            providedKeys.add(waitingCpKey);
+          } else if (!waitingCpKey && incomingManual.length === 0) {
+            const existingKeys = new Set(existingManual.map((r) => r.checkpoint_key));
+            const pendingManualCps = frozenCps.filter(
+              (cp) =>
+                cp.applicable !== false &&
+                cp.execution_mode === 'manual_signoff' &&
+                !existingKeys.has(cp.checkpoint_key),
+            );
+            for (const cp of pendingManualCps) {
+              incomingManual.push({
+                checkpoint_key: cp.checkpoint_key,
+                status: data.outcome,
+                observed: formatAutoHumanObserved(data.outcome, combinedNote, cp.checkpoint_key),
+                artifact_ids: validWaitingArtIds,
+              });
+              providedKeys.add(cp.checkpoint_key);
+            }
+          }
+        } else if (waitingCpKey && !providedKeys.has(waitingCpKey)) {
+          // 0-checkpoint legacy case with explicit waiting_checkpoint_key
+          incomingManual.push({
+            checkpoint_key: waitingCpKey,
+            status: data.outcome,
+            observed: formatAutoHumanObserved(data.outcome, combinedNote, waitingCpKey),
+            artifact_ids: validWaitingArtIds,
+          });
+          providedKeys.add(waitingCpKey);
+        }
+      }
+
+      let nextManual = existingManual;
+      if (incomingManual.length > 0) {
         const allArtIds = Array.from(
-          new Set(data.manual_checkpoint_results.flatMap((r) => r.artifact_ids ?? [])),
+          new Set(incomingManual.flatMap((r) => r.artifact_ids ?? [])),
         );
         const validArtIds = this.loadValidArtifactIdSet(runId, executionId, allArtIds);
-        validateManualOrPartialCheckpointResults(
-          frozenCps,
-          data.manual_checkpoint_results,
-          validArtIds,
-        );
+        // Validate against frozenCps when frozen checkpoints exist (or when user explicitly passed manual_checkpoint_results)
+        if (frozenCps.length > 0 || (data.manual_checkpoint_results && data.manual_checkpoint_results.length > 0)) {
+          validateManualOrPartialCheckpointResults(
+            frozenCps,
+            incomingManual,
+            validArtIds,
+          );
+        }
         if (allArtIds.length > 0) {
           const validList = allArtIds.filter((id) => validArtIds.has(id));
           if (validList.length > 0) {
@@ -3122,8 +3876,14 @@ export class TestHubService {
         }
         const mergedMap = new Map<string, TestCheckpointResultDTO>();
         for (const item of existingManual) mergedMap.set(item.checkpoint_key, item);
-        for (const item of data.manual_checkpoint_results) mergedMap.set(item.checkpoint_key, item);
+        for (const item of incomingManual) mergedMap.set(item.checkpoint_key, item);
         nextManual = Array.from(mergedMap.values());
+      }
+
+      let resolvedOutcome: HumanOutcome | null = data.outcome ?? null;
+      if (!resolvedOutcome && incomingManual.length > 0) {
+        if (incomingManual.some((r) => r.status === 'failed')) resolvedOutcome = 'failed';
+        else if (incomingManual.every((r) => r.status === 'passed')) resolvedOutcome = 'passed';
       }
 
       const savedRemaining =
@@ -3140,6 +3900,8 @@ export class TestHubService {
                resumed_at = ?,
                lease_expires_at = ?,
                last_heartbeat_at = ?,
+               human_stage = NULL,
+               human_outcome = ?,
                human_resumed = 1,
                human_response_note = ?,
                manual_checkpoint_results_json = ?,
@@ -3150,7 +3912,8 @@ export class TestHubService {
           now,
           newLeaseExpiresAt,
           now,
-          data.human_response_note ??
+          resolvedOutcome,
+          combinedNote ??
             (e.human_response_note === null ? null : String(e.human_response_note)),
           JSON.stringify(nextManual),
           now,
@@ -3158,7 +3921,6 @@ export class TestHubService {
         );
 
       this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
-      const run = this.requireRunRow(runId);
       recordEvent(this.db, {
         project_id: String(e.project_id),
         ...this.actorEvent(actor),
@@ -3168,6 +3930,7 @@ export class TestHubService {
           execution_id: executionId,
           stage_key: String(e.stage_key),
           case_key: String(e.case_key),
+          outcome: resolvedOutcome,
           restored_lease_seconds: restoredSeconds,
           lease_expires_at: newLeaseExpiresAt,
           manual_checkpoint_count: nextManual.length,
@@ -3185,10 +3948,227 @@ export class TestHubService {
           nowMs,
           stageRow?.name,
         ),
-        run_status: String(run.status) as TestRunStatus,
+        run_status: runStatus,
         restored_lease_seconds: restoredSeconds,
       };
     });
+  }
+
+  /**
+   * APM-29 AC-3 & AC-6: Cross-project global human queue (`GET /api/test-hub/human-queue`).
+   * Defaults to active unrevoked tasks (`status = 'waiting_for_human'`); supports
+   * `?project_id=...&human_stage=...&include_revoked=true` with strict project RBAC.
+   */
+  getHumanQueue(query: unknown, actor: AuthActor): HumanQueueResponse {
+    assertRole(actor, RUN_STATUS_ROLES);
+    const parsed = parseOrThrow(HumanQueueQuerySchema, query ?? {});
+    if (parsed.project_id) {
+      assertProjectAccess(actor, parsed.project_id);
+      this.requireProjectRow(parsed.project_id);
+    }
+
+    const where: string[] = [
+      "(e.status = 'waiting_for_human' OR e.human_stage = 'revoked')",
+    ];
+    const params: string[] = [];
+    if (parsed.project_id) {
+      where.push('e.project_id = ?');
+      params.push(parsed.project_id);
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT e.*,
+                r.test_task_id AS run_test_task_id,
+                r.status AS run_status,
+                r.suite_name AS run_suite_name,
+                r.round AS run_round,
+                r.artifact_json AS run_artifact_json,
+                r.variant_key AS run_variant_key,
+                r.spec_ref AS run_spec_ref,
+                p.name AS project_name,
+                st.name AS stage_name
+         FROM test_executions e
+         JOIN test_runs r ON r.id = e.run_id
+         JOIN projects p ON p.id = e.project_id
+         LEFT JOIN test_run_stages st ON st.run_id = e.run_id AND st.stage_key = e.stage_key
+         WHERE ${where.join(' AND ')}
+         ORDER BY COALESCE(e.paused_at, e.updated_at) ASC`,
+      )
+      .all(...params) as Row[];
+
+    const counts: HumanQueueCounts = {
+      total: 0,
+      awaiting_start: 0,
+      starting: 0,
+      awaiting_action: 0,
+      refresh_requested: 0,
+      revoked: 0,
+    };
+
+    const authorizedRows = rows.filter((row) => hasProjectAccess(actor, String(row.project_id)));
+    const execIds = authorizedRows.map((r) => String(r.id));
+    const artIdsByExecId = new Map<string, string[]>();
+    if (execIds.length > 0) {
+      const ph = execIds.map(() => '?').join(',');
+      const artRows = this.db
+        .prepare(
+          `SELECT id, execution_id FROM test_artifacts WHERE execution_id IN (${ph}) ORDER BY created_at ASC`,
+        )
+        .all(...execIds) as Row[];
+      for (const a of artRows) {
+        if (!a.execution_id) continue;
+        const eid = String(a.execution_id);
+        const list = artIdsByExecId.get(eid) ?? [];
+        list.push(String(a.id));
+        artIdsByExecId.set(eid, list);
+      }
+    }
+
+    const allDtos: WaitingHumanExecutionDTO[] = [];
+    for (const row of authorizedRows) {
+      const runStatus = String(row.run_status) as TestRunStatus;
+      const execStatus = String(row.status) as TestExecutionStatus;
+      const rawStage = resolveEffectiveHumanStage(row);
+      const isRevoked =
+        rawStage === 'revoked' ||
+        execStatus !== 'waiting_for_human' ||
+        TERMINAL_RUN_STATUSES.has(runStatus);
+      const effectiveStage: HumanStage = isRevoked
+        ? 'revoked'
+        : rawStage ?? 'awaiting_action';
+
+      if (effectiveStage === 'revoked') {
+        counts.revoked += 1;
+      } else {
+        counts[effectiveStage] += 1;
+        counts.total += 1;
+      }
+
+      const eid = String(row.id);
+      const explicitWaitArts = parseJson<string[]>(row.waiting_artifact_ids_json, []);
+      const waitArtIds =
+        explicitWaitArts.length > 0
+          ? Array.from(new Set(explicitWaitArts))
+          : Array.from(
+              new Set([
+                ...parseJson<string[]>(row.artifact_ids_json, []),
+                ...(artIdsByExecId.get(eid) ?? []),
+              ]),
+            );
+      const runArtifact = parseJson<TestBuildArtifact>(row.run_artifact_json, {
+        version: '',
+        commits: [],
+      });
+      const cpKey =
+        row.waiting_checkpoint_key === null || row.waiting_checkpoint_key === undefined
+          ? null
+          : String(row.waiting_checkpoint_key);
+
+      allDtos.push({
+        project_id: String(row.project_id),
+        project_name: String(row.project_name ?? row.project_id),
+        test_task_id: String(row.run_test_task_id),
+        test_run_id: String(row.run_id),
+        run_status: runStatus,
+        suite_name: String(row.run_suite_name ?? ''),
+        round: Number(row.run_round ?? 1),
+        artifact_version: runArtifact.version || undefined,
+        execution_id: eid,
+        case_key: String(row.case_key),
+        case_title: String(row.title),
+        title: String(row.title),
+        stage_key: String(row.stage_key),
+        stage_name: String(row.stage_name ?? row.stage_key),
+        checkpoint_key: cpKey,
+        waiting_checkpoint_key: cpKey,
+        human_stage: effectiveStage,
+        human_action_type:
+          row.human_action_type === null || row.human_action_type === undefined
+            ? null
+            : (String(row.human_action_type) as HumanActionType),
+        operation_guide:
+          row.operation_guide === null || row.operation_guide === undefined
+            ? null
+            : String(row.operation_guide),
+        instruction_for_human:
+          row.instruction_for_human === null || row.instruction_for_human === undefined
+            ? null
+            : String(row.instruction_for_human),
+        waiting_artifact_ids: waitArtIds,
+        artifact_ids: waitArtIds,
+        artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+        human_refresh_count:
+          row.human_refresh_count === null || row.human_refresh_count === undefined
+            ? 0
+            : Number(row.human_refresh_count),
+        paused_at:
+          row.paused_at === null || row.paused_at === undefined ? null : String(row.paused_at),
+        human_started_at:
+          row.human_started_at === null || row.human_started_at === undefined
+            ? null
+            : String(row.human_started_at),
+        human_outcome:
+          row.human_outcome === null || row.human_outcome === undefined
+            ? null
+            : (String(row.human_outcome) as HumanOutcome),
+        human_revoked_at:
+          row.human_revoked_at === null || row.human_revoked_at === undefined
+            ? null
+            : String(row.human_revoked_at),
+        human_revoked_reason:
+          row.human_revoked_reason === null || row.human_revoked_reason === undefined
+            ? null
+            : String(row.human_revoked_reason),
+        remaining_lease_seconds:
+          row.remaining_lease_seconds === null || row.remaining_lease_seconds === undefined
+            ? null
+            : Number(row.remaining_lease_seconds),
+        variant_key:
+          row.run_variant_key === null || row.run_variant_key === undefined
+            ? null
+            : String(row.run_variant_key),
+        spec_ref:
+          row.run_spec_ref === null || row.run_spec_ref === undefined
+            ? null
+            : String(row.run_spec_ref),
+      });
+    }
+
+    const wantRevoked = parsed.include_revoked || parsed.human_stage === 'revoked';
+    const filtered = allDtos.filter((item) => {
+      if (parsed.human_stage) {
+        return item.human_stage === parsed.human_stage;
+      }
+      if (!wantRevoked && item.human_stage === 'revoked') {
+        return false;
+      }
+      return true;
+    });
+
+    // Active items first (ordered by stage priority & paused_at), revoked last (newest revoked first)
+    const stageWeight: Record<HumanStage, number> = {
+      awaiting_action: 0,
+      refresh_requested: 1,
+      starting: 2,
+      awaiting_start: 3,
+      revoked: 4,
+    };
+    filtered.sort((a, b) => {
+      const wa = stageWeight[a.human_stage] ?? 9;
+      const wb = stageWeight[b.human_stage] ?? 9;
+      if (wa !== wb) return wa - wb;
+      if (a.human_stage === 'revoked' && b.human_stage === 'revoked') {
+        return (b.human_revoked_at ?? '').localeCompare(a.human_revoked_at ?? '');
+      }
+      return (a.paused_at ?? '').localeCompare(b.paused_at ?? '');
+    });
+
+    return {
+      generated_at: nowIso(),
+      counts,
+      items: filtered,
+    };
   }
 
   private loadValidArtifactIdSet(
@@ -3420,6 +4400,13 @@ export class TestHubService {
     const projectId = String(e.project_id);
     assertProjectAccess(actor, projectId);
     const status = String(e.status);
+    if (resolveEffectiveHumanStage(e) === 'revoked') {
+      throw new HttpError(
+        409,
+        'HUMAN_TASK_REVOKED',
+        `Cannot attach evidence to revoked human task execution ${executionId}`,
+      );
+    }
     if (status === 'pending' || status === 'skipped' || intToBool(e.inherited)) {
       throw new HttpError(
         409,
@@ -3689,6 +4676,11 @@ export function buildTestHubProjectSnapshot(
   unlinked_failed_executions: UnlinkedFailedExecutionSnapshotDTO[];
   waiting_human_executions: WaitingHumanExecutionDTO[];
 } {
+  const projectRow = db
+    .prepare('SELECT name FROM projects WHERE id = ?')
+    .get(projectId) as { name: string } | undefined;
+  const projectName = projectRow ? String(projectRow.name) : projectId;
+
   const runRows = db
     .prepare('SELECT * FROM test_runs WHERE project_id = ? ORDER BY seq DESC')
     .all(projectId) as Row[];
@@ -3827,32 +4819,75 @@ export function buildTestHubProjectSnapshot(
 
       if (String(e.status) === 'waiting_for_human') {
         runWaitingHumanCount += 1;
-        const waitArtIds = Array.from(
-          new Set([
-            ...parseJson<string[]>(e.waiting_artifact_ids_json, []),
-            ...parseJson<string[]>(e.artifact_ids_json, []),
-            ...(artIdsByExecId.get(eid) ?? []),
-          ]),
-        );
+        const explicitWaitArts = parseJson<string[]>(e.waiting_artifact_ids_json, []);
+        const waitArtIds =
+          explicitWaitArts.length > 0
+            ? Array.from(new Set(explicitWaitArts))
+            : Array.from(
+                new Set([
+                  ...parseJson<string[]>(e.artifact_ids_json, []),
+                  ...(artIdsByExecId.get(eid) ?? []),
+                ]),
+              );
+        const cpKey =
+          e.waiting_checkpoint_key === null || e.waiting_checkpoint_key === undefined
+            ? null
+            : String(e.waiting_checkpoint_key);
+        const stageVal = resolveEffectiveHumanStage(e) ?? 'awaiting_action';
         waitingHumanExecutions.push({
+          project_id: projectId,
+          project_name: projectName,
           test_task_id: testTaskId,
           test_run_id: runId,
+          run_status: status,
+          suite_name: String(r.suite_name ?? ''),
+          round: Number(r.round ?? 1),
+          artifact_version: artifact.version || undefined,
           execution_id: eid,
           case_key: String(e.case_key),
           case_title: String(e.title),
+          title: String(e.title),
           stage_key: stageKey,
           stage_name: stageName,
-          checkpoint_key:
-            e.waiting_checkpoint_key === null || e.waiting_checkpoint_key === undefined
+          checkpoint_key: cpKey,
+          waiting_checkpoint_key: cpKey,
+          human_stage: stageVal,
+          human_action_type:
+            e.human_action_type === null || e.human_action_type === undefined
               ? null
-              : String(e.waiting_checkpoint_key),
+              : (String(e.human_action_type) as HumanActionType),
+          operation_guide:
+            e.operation_guide === null || e.operation_guide === undefined
+              ? null
+              : String(e.operation_guide),
           instruction_for_human:
             e.instruction_for_human === null || e.instruction_for_human === undefined
               ? null
               : String(e.instruction_for_human),
+          waiting_artifact_ids: waitArtIds,
           artifact_ids: waitArtIds,
           artifact_urls: waitArtIds.map((id) => `/api/test-artifacts/${id}`),
+          human_refresh_count:
+            e.human_refresh_count === null || e.human_refresh_count === undefined
+              ? 0
+              : Number(e.human_refresh_count),
           paused_at: e.paused_at === null || e.paused_at === undefined ? null : String(e.paused_at),
+          human_started_at:
+            e.human_started_at === null || e.human_started_at === undefined
+              ? null
+              : String(e.human_started_at),
+          human_outcome:
+            e.human_outcome === null || e.human_outcome === undefined
+              ? null
+              : (String(e.human_outcome) as HumanOutcome),
+          human_revoked_at:
+            e.human_revoked_at === null || e.human_revoked_at === undefined
+              ? null
+              : String(e.human_revoked_at),
+          human_revoked_reason:
+            e.human_revoked_reason === null || e.human_revoked_reason === undefined
+              ? null
+              : String(e.human_revoked_reason),
           remaining_lease_seconds:
             e.remaining_lease_seconds === null || e.remaining_lease_seconds === undefined
               ? null

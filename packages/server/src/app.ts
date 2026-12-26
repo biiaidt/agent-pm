@@ -1073,7 +1073,60 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     );
   });
 
-  // Executions
+  app.post('/api/test-runs/:testTaskId/cancel', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(testHub.cancelTestRun(requireParam(c, 'testTaskId'), body, c.get('actor')));
+  });
+
+  app.post('/api/test-runs/:testTaskId/abort', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(testHub.cancelTestRun(requireParam(c, 'testTaskId'), body, c.get('actor')));
+  });
+
+  // Cross-project global human queue (APM-29 AC-3 & AC-6)
+  app.get('/api/test-hub/human-queue', requireAuth, (c) => {
+    const includeRevokedRaw = c.req.query('include_revoked');
+    let includeRevoked = false;
+    if (includeRevokedRaw !== undefined && includeRevokedRaw !== '') {
+      const norm = includeRevokedRaw.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') {
+        includeRevoked = true;
+      } else if (norm === 'false' || norm === '0') {
+        includeRevoked = false;
+      } else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"include_revoked" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+    return c.json(
+      testHub.getHumanQueue(
+        {
+          project_id: c.req.query('project_id') || undefined,
+          human_stage: c.req.query('human_stage') || undefined,
+          include_revoked: includeRevoked,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  // Executions (static human batch-start route registered before :executionId)
+  app.post('/api/test-executions/human/start', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.startHumanTestExecutions(body, c.get('actor')));
+  });
+
   app.get('/api/test-executions/:executionId', requireAuth, (c) => {
     return c.json(testHub.getTestExecution(requireParam(c, 'executionId'), c.get('actor')));
   });
@@ -1089,6 +1142,17 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     const body = await readJsonBody(c);
     return c.json(
       testHub.pauseTestExecutionForHuman(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
+  app.post('/api/test-executions/:executionId/human/refresh', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      testHub.requestHumanExecutionRefresh(requireParam(c, 'executionId'), body, c.get('actor')),
     );
   });
 

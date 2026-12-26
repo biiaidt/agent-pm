@@ -1,6 +1,8 @@
 import type {
   ArtifactKind,
   ContextCategory,
+  HumanActionType,
+  HumanStage,
   HumanVerification,
   Role,
   RunStatus,
@@ -381,6 +383,13 @@ export const TEST_RUN_STATUS_META: Record<
     border: 'border-red-500/40',
     dot: 'bg-red-400',
   },
+  canceled: {
+    label: '已终止/取消',
+    text: 'text-rose-200',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-500/40',
+    dot: 'bg-rose-400',
+  },
   passed: {
     label: '全绿通过',
     text: 'text-emerald-300',
@@ -394,6 +403,89 @@ export const TEST_RUN_STATUS_META: Record<
     bg: 'bg-amber-500/16',
     border: 'border-amber-400/45',
     dot: 'bg-amber-400',
+  },
+};
+
+export const HUMAN_STAGE_META: Record<
+  HumanStage,
+  {
+    label: string;
+    shortLabel: string;
+    text: string;
+    bg: string;
+    border: string;
+    dot: string;
+  }
+> = {
+  awaiting_start: {
+    label: '待开始（等待您确认发起）',
+    shortLabel: '待开始',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/18',
+    border: 'border-amber-400/50',
+    dot: 'bg-amber-400',
+  },
+  starting: {
+    label: '任务发起中，请稍候…',
+    shortLabel: '发起中',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/20',
+    border: 'border-sky-400/55',
+    dot: 'bg-sky-400',
+  },
+  awaiting_action: {
+    label: '待操作（画面已就绪）',
+    shortLabel: '待操作',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/18',
+    border: 'border-emerald-400/50',
+    dot: 'bg-emerald-400',
+  },
+  refresh_requested: {
+    label: '二维码刷新中，请稍候…',
+    shortLabel: '刷新中',
+    text: 'text-cyan-200',
+    bg: 'bg-cyan-500/20',
+    border: 'border-cyan-400/55',
+    dot: 'bg-cyan-400',
+  },
+  revoked: {
+    label: '已过期 / 已吊销',
+    shortLabel: '已吊销',
+    text: 'text-rose-200',
+    bg: 'bg-rose-500/18',
+    border: 'border-rose-400/50',
+    dot: 'bg-rose-400',
+  },
+};
+
+export const HUMAN_ACTION_TYPE_META: Record<
+  HumanActionType,
+  { label: string; text: string; bg: string; border: string }
+> = {
+  login: {
+    label: '登录认证',
+    text: 'text-indigo-200',
+    bg: 'bg-indigo-500/18',
+    border: 'border-indigo-400/45',
+  },
+  payment: {
+    label: '真实支付',
+    text: 'text-orange-200',
+    bg: 'bg-orange-500/18',
+    border: 'border-orange-400/45',
+  },
+  device_verify: {
+    label: '真机验证',
+    text: 'text-teal-200',
+    bg: 'bg-teal-500/18',
+    border: 'border-teal-400/45',
+  },
+  custom: {
+    label: '人工配合',
+    text: 'text-violet-200',
+    bg: 'bg-violet-500/18',
+    border: 'border-violet-400/45',
   },
 };
 

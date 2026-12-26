@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type {
   ActorRole,
+  HumanQueueCounts,
   ProjectDTO,
   ProjectSnapshot,
   SubmissionDTO,
@@ -126,6 +127,7 @@ export default function App() {
 
   const [snapshot, setSnapshot] = useState<ProjectSnapshot | null>(null);
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
+  const [globalHumanCounts, setGlobalHumanCounts] = useState<HumanQueueCounts | null>(null);
   const [loadingData, setLoadingData] = useState(false);
 
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
@@ -402,6 +404,15 @@ export default function App() {
     }
   }, [activeProjectId]);
 
+  const loadGlobalHumanCounts = useCallback(async () => {
+    try {
+      const res = await api.testHub.humanQueue();
+      setGlobalHumanCounts(res.counts);
+    } catch {
+      // keep previous counts on transient failure
+    }
+  }, []);
+
   const loadProjectData = useCallback(
     async (projectId: string, silent = false) => {
       if (!silent) setLoadingData(true);
@@ -417,8 +428,9 @@ export default function App() {
       } finally {
         if (!silent) setLoadingData(false);
       }
+      void loadGlobalHumanCounts();
     },
-    [],
+    [loadGlobalHumanCounts],
   );
 
   // Initial load + 5s polling for live agent monitor & waiting-human counts
@@ -461,7 +473,8 @@ export default function App() {
 
   const handleTestHubDataMutated = useCallback(async () => {
     if (activeProjectId) await loadProjectData(activeProjectId, true);
-  }, [activeProjectId, loadProjectData]);
+    await loadGlobalHumanCounts();
+  }, [activeProjectId, loadProjectData, loadGlobalHumanCounts]);
 
   // Global shortcut: N to open Submit Issue modal (Product Workbench only)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
@@ -515,7 +528,11 @@ export default function App() {
   const activeTestRunsCount = snapshot?.active_test_runs?.length ?? 0;
   const blockedTestRunsCount = snapshot?.blocked_test_runs?.length ?? 0;
   const waitingHumanExecutions = snapshot?.waiting_human_executions ?? [];
-  const waitingHumanCount = waitingHumanExecutions.length;
+  const waitingHumanCount = globalHumanCounts?.total ?? waitingHumanExecutions.length;
+  const humanAwaitingStartCount = globalHumanCounts?.awaiting_start ?? 0;
+  const humanStartingCount = globalHumanCounts?.starting ?? 0;
+  const humanReadyCount =
+    (globalHumanCounts?.awaiting_action ?? 0) + (globalHumanCounts?.refresh_requested ?? 0);
 
   if (authState === 'checking') {
     return (
@@ -751,22 +768,46 @@ export default function App() {
               data-testid="nav-testhub-human-queue-btn"
               aria-current={testHubSection === 'human_queue' ? 'page' : undefined}
               onClick={() => navigateTestHubSection('human_queue')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              className={`w-full min-h-[44px] md:min-h-0 flex flex-col gap-1 px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
                 testHubSection === 'human_queue'
                   ? 'bg-amber-500/18 text-amber-100 border border-amber-400/50'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
               }`}
             >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <Hand className="w-4 h-4 text-amber-400 shrink-0" />
-                待人工配合
+              <span className="w-full flex items-center justify-between">
+                <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                  <Hand className="w-4 h-4 text-amber-400 shrink-0" />
+                  待人工配合
+                </span>
+                {waitingHumanCount > 0 && (
+                  <span
+                    data-testid="nav-testhub-human-queue-badge"
+                    className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 tabular-nums"
+                  >
+                    {waitingHumanCount}
+                  </span>
+                )}
               </span>
               {waitingHumanCount > 0 && (
                 <span
-                  data-testid="nav-testhub-human-queue-badge"
-                  className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 tabular-nums"
+                  data-testid="nav-testhub-human-queue-breakdown"
+                  className="w-full flex flex-wrap items-center gap-1 pl-6 text-[10px] font-mono"
                 >
-                  {waitingHumanCount}
+                  {humanAwaitingStartCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 tabular-nums">
+                      待开始 {humanAwaitingStartCount}
+                    </span>
+                  )}
+                  {humanStartingCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-200 tabular-nums">
+                      发起中 {humanStartingCount}
+                    </span>
+                  )}
+                  {humanReadyCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 tabular-nums">
+                      待操作 {humanReadyCount}
+                    </span>
+                  )}
                 </span>
               )}
             </button>

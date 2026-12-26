@@ -17,17 +17,21 @@ import {
   TaskTypeSchema,
   TestResultSchema,
   UpsertContextBlockSchema,
+  CancelTestRunSchema,
   ClaimTestCaseSchema,
   CreateTestRunSchema,
   HeartbeatTestExecutionSchema,
+  HumanQueueQuerySchema,
   ImportTestSuiteSchema,
   LinkTestExecutionTaskSchema,
   PauseTestExecutionForHumanSchema,
   PreviewDerivedSuiteSchema,
   RecoverStaleTestExecutionSchema,
   ReportTestResultSchema,
+  RequestHumanExecutionRefreshSchema,
   RerunTestRunSchema,
   ResumeTestExecutionFromHumanSchema,
+  StartHumanTestExecutionsSchema,
   TestArtifactKindSchema,
   TestBuildArtifactOverrideSchema,
   TestKeySchema,
@@ -654,7 +658,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'pause_test_execution_for_human',
     {
       description:
-        'Pause a running test execution in waiting_for_human status with instructions and optional artifact_ids for human action (e.g. real-device scan/payment). Freezes lease countdown (lease_expires_at=null) so stale recovery strictly skips it. Worker/orchestrator/admin allowed.',
+        'Pause a running test execution in waiting_for_human status (or update an existing waiting_for_human task from starting/refresh_requested to awaiting_action with fresh screenshots). Supports two-phase human_stage ("awaiting_start" | "awaiting_action", default "awaiting_action"), operation_guide, and human_action_type ("login" | "payment" | "device_verify" | "custom"). Rejects revoked tasks or terminated runs with 409. Worker/orchestrator/admin allowed.',
       inputSchema: {
         execution_id: z.string().min(1),
         ...PauseTestExecutionForHumanSchema.shape,
@@ -665,10 +669,36 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
   );
 
   server.registerTool(
+    'start_human_test_executions',
+    {
+      description:
+        'Atomically start one or multiple awaiting_start human test executions in batch (awaiting_start -> starting), recording human_started_at and refreshing frozen lease buffer. Rejects revoked tasks or terminated runs with 409. Admin/orchestrator only.',
+      inputSchema: {
+        ...StartHumanTestExecutionsSchema.shape,
+      },
+    },
+    async (input) => runTool(() => testHub.startHumanTestExecutions(input, actor)),
+  );
+
+  server.registerTool(
+    'request_human_execution_refresh',
+    {
+      description:
+        'Request an in-place refresh (e.g., fresh QR code/screenshot) for an awaiting_action human task (awaiting_action -> refresh_requested, incrementing human_refresh_count). Rejects revoked tasks or terminated runs with 409. Admin/orchestrator only.',
+      inputSchema: {
+        execution_id: z.string().min(1),
+        ...RequestHumanExecutionRefreshSchema.shape,
+      },
+    },
+    async ({ execution_id, ...input }) =>
+      runTool(() => testHub.requestHumanExecutionRefresh(execution_id, input, actor)),
+  );
+
+  server.registerTool(
     'resume_test_execution_from_human',
     {
       description:
-        'Resume a waiting_for_human test execution back to running with optional human_response_note and manual_checkpoint_results. Restores lease_expires_at = now + max(remaining_lease_seconds, 600s). Admin/orchestrator ONLY (workers and members 403).',
+        'Resume a waiting_for_human test execution back to running with structured outcome ("passed" | "failed"), optional operation_notes/human_response_note, and manual_checkpoint_results (auto-populated for waiting_checkpoint_key when outcome is given). Restores lease_expires_at = now + max(remaining_lease_seconds, 600s). Rejects revoked tasks or terminated runs with 409. Admin/orchestrator ONLY.',
       inputSchema: {
         execution_id: z.string().min(1),
         ...ResumeTestExecutionFromHumanSchema.shape,
@@ -676,6 +706,32 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     },
     async ({ execution_id, ...input }) =>
       runTool(() => testHub.resumeTestExecutionFromHuman(execution_id, input, actor)),
+  );
+
+  server.registerTool(
+    'get_human_test_queue',
+    {
+      description:
+        'Query the cross-project or single-project waiting human queue (GET /api/test-hub/human-queue) with optional project_id, human_stage, and include_revoked filters plus live stage counts. Defaults to active unrevoked tasks.',
+      inputSchema: {
+        ...HumanQueueQuerySchema.shape,
+      },
+    },
+    async (input) => runTool(() => testHub.getHumanQueue(input, actor)),
+  );
+
+  server.registerTool(
+    'cancel_test_run',
+    {
+      description:
+        'Explicitly terminate/cancel an active test run (status -> canceled), atomically expiring and revoking ALL waiting human tasks belonging to it (human_stage="revoked") and skipping remaining pending/running executions. Admin/orchestrator only.',
+      inputSchema: {
+        test_task_id: z.string().min(1),
+        ...CancelTestRunSchema.shape,
+      },
+    },
+    async ({ test_task_id, ...input }) =>
+      runTool(() => testHub.cancelTestRun(test_task_id, input, actor)),
   );
 }
 
