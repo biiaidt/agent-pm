@@ -505,6 +505,14 @@ CREATE TABLE IF NOT EXISTS test_executions (
   waiting_checkpoint_key TEXT,
   instruction_for_human TEXT,
   waiting_artifact_ids_json TEXT NOT NULL DEFAULT '[]',
+  human_stage TEXT,
+  operation_guide TEXT,
+  human_action_type TEXT,
+  human_refresh_count INTEGER NOT NULL DEFAULT 0,
+  human_started_at TEXT,
+  human_outcome TEXT,
+  human_revoked_at TEXT,
+  human_revoked_reason TEXT,
   human_response_note TEXT,
   human_resumed INTEGER NOT NULL DEFAULT 0,
   manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]',
@@ -1071,11 +1079,26 @@ function runAdditiveMigrations(db: Db): void {
     'compensation_history_json',
     "compensation_history_json TEXT NOT NULL DEFAULT '[]'",
   );
+  // APM-29: Two-phase human-in-the-loop launch protocol & atomic revocation (strictly additive)
+  ensureColumn(db, 'test_executions', 'human_stage', 'human_stage TEXT');
+  ensureColumn(db, 'test_executions', 'operation_guide', 'operation_guide TEXT');
+  ensureColumn(db, 'test_executions', 'human_action_type', 'human_action_type TEXT');
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_refresh_count',
+    'human_refresh_count INTEGER NOT NULL DEFAULT 0',
+  );
+  ensureColumn(db, 'test_executions', 'human_started_at', 'human_started_at TEXT');
+  ensureColumn(db, 'test_executions', 'human_outcome', 'human_outcome TEXT');
+  ensureColumn(db, 'test_executions', 'human_revoked_at', 'human_revoked_at TEXT');
+  ensureColumn(db, 'test_executions', 'human_revoked_reason', 'human_revoked_reason TEXT');
   db.exec(`
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_exec ON tasks(source_test_execution_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_source_test_run ON tasks(source_test_run_id);
     CREATE INDEX IF NOT EXISTS idx_test_runs_root ON test_runs(project_id, root_run_id, round);
     CREATE INDEX IF NOT EXISTS idx_submissions_project_permalink ON submissions(project_id, source_permalink);
+    CREATE INDEX IF NOT EXISTS idx_test_executions_human_stage ON test_executions(status, human_stage);
   `);
   backfillLegacyTestRuns(db);
 

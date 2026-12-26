@@ -5,6 +5,7 @@ import type {
   AndonStatusDTO,
   ApiTokenDTO,
   ArtifactContentResponse,
+  CancelTestRunInput,
   ChangePasswordInput,
   ClearAndonInput,
   CompensateSubmissionInput,
@@ -26,6 +27,8 @@ import type {
   DeleteTestRunResponse,
   DerivedSuitePreviewDTO,
   FailureHandoffDTO,
+  HumanQueueResponse,
+  HumanStage,
   ImportTestSuiteInput,
   ImportTestSuitesInput,
   KnowledgeKind,
@@ -42,12 +45,14 @@ import type {
   RecordMeasurementChecksInput,
   RecoverStaleTestExecutionInput,
   ReproAttemptInput,
+  RequestHumanExecutionRefreshInput,
   RerunTestRunInput,
   ResetUserPasswordInput,
   ResumeTestExecutionFromHumanInput,
   ReviewKnowledgeCandidateInput,
   ReviewSubmissionInput,
   SnapshotDetailLevel,
+  StartHumanTestExecutionsInput,
   SubmissionAttachmentDTO,
   SubmissionDTO,
   SubmissionListResponse,
@@ -73,6 +78,7 @@ import type {
   UpsertContextBlockInput,
   UserDTO,
   VerificationGateResult,
+  WaitingHumanExecutionDTO,
 } from '@agent-pm/shared';
 
 export class ApiError extends Error {
@@ -853,7 +859,30 @@ export const api = {
           `/api/test-runs/${encodeURIComponent(testTaskId)}`,
           { method: 'DELETE' },
         ),
+      cancel: (testTaskId: string, input?: Partial<CancelTestRunInput>) =>
+        request<{
+          run: TestRunDTO;
+          revoked_human_execution_ids: string[];
+          skipped_execution_count: number;
+          status: TestRunStatusResponse;
+        }>(`/api/test-runs/${encodeURIComponent(testTaskId)}/cancel`, {
+          method: 'POST',
+          body: input ?? {},
+        }),
     },
+
+    humanQueue: (params?: {
+      project_id?: string;
+      human_stage?: HumanStage;
+      include_revoked?: boolean;
+    }) =>
+      request<HumanQueueResponse>(
+        `/api/test-hub/human-queue${buildQuery({
+          project_id: params?.project_id,
+          human_stage: params?.human_stage,
+          include_revoked: params?.include_revoked ? 'true' : undefined,
+        })}`,
+      ),
 
     executions: {
       linkTask: (executionId: string, input: LinkTestExecutionTaskInput) =>
@@ -874,6 +903,27 @@ export const api = {
             body: input,
           },
         ),
+      startHuman: (input: StartHumanTestExecutionsInput) =>
+        request<{
+          started_count: number;
+          executions: TestExecutionDTO[];
+          items: WaitingHumanExecutionDTO[];
+        }>('/api/test-executions/human/start', {
+          method: 'POST',
+          body: input,
+        }),
+      refreshHuman: (
+        executionId: string,
+        input?: RequestHumanExecutionRefreshInput,
+      ) =>
+        request<{
+          execution: TestExecutionDTO;
+          run_status: TestRunStatus;
+          human_refresh_count: number;
+        }>(`/api/test-executions/${encodeURIComponent(executionId)}/human/refresh`, {
+          method: 'POST',
+          body: input ?? {},
+        }),
       resumeFromHuman: (
         executionId: string,
         input: ResumeTestExecutionFromHumanInput,

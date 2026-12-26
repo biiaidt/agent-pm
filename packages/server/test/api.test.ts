@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 49 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools + 3 APM-25 knowledge base tools)
+    // tools/list -> verify all 53 tools (13 core incl. upload_run_artifact + 3 APM-2 submission tools + 13 APM-6 + 3 APM-7 + 3 APM-13 Test Hub tools + 4 APM-19 Andon & failure handoff tools + 2 APM-20 measurement & audit gate tools + 5 APM-21 benny triage/repro/compensation tools + 3 APM-25 knowledge base tools + 4 APM-29 Test Hub tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1107,6 +1107,7 @@ describe('agent-pm server API & MCP', () => {
     const names = (toolsList.result.tools as Array<{ name: string }>).map((t) => t.name).sort();
     assert.deepEqual(names, [
       'abort_run',
+      'cancel_test_run',
       'claim_next_test_case',
       'claim_task',
       'clear_andon',
@@ -1118,6 +1119,7 @@ describe('agent-pm server API & MCP', () => {
       'delete_test_suite',
       'export_test_suites',
       'get_andon_status',
+      'get_human_test_queue',
       'get_project_context',
       'get_project_snapshot',
       'get_run_audit_gate',
@@ -1144,10 +1146,12 @@ describe('agent-pm server API & MCP', () => {
       'recover_stale_run',
       'recover_stale_test_execution',
       'report_test_result',
+      'request_human_execution_refresh',
       'rerun_test_run',
       'resume_test_execution_from_human',
       'review_knowledge_candidate',
       'review_submission',
+      'start_human_test_executions',
       'submit_audit_verdict',
       'submit_run_report',
       'update_submission_repro_gate',

@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
+  Ban,
   CheckCircle2,
-  ExternalLink,
+  CheckSquare,
   FlaskConical,
-  GitBranch,
+  Globe,
   Hand,
   Loader2,
   PauseCircle,
+  Play,
   RefreshCw,
-  Tag,
+  Square,
 } from 'lucide-react';
 import type {
+  HumanQueueCounts,
   ProjectDTO,
   TestArtifactDTO,
   TestExecutionDTO,
@@ -25,9 +28,11 @@ import {
   resolvePinnedLightboxIndex,
   type PinnedLightboxState,
 } from '../lightboxState';
-import { buildTestRunHref, isPlainLeftClick } from '../routing';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
-import { WaitingHumanBanner } from './WaitingHumanBanner';
+import { HumanTaskCard } from './WaitingHumanBanner';
+
+type ScopeMode = 'all' | 'project';
+type StageFilter = 'active' | 'awaiting_start' | 'starting' | 'awaiting_action' | 'revoked';
 
 interface TestHubHumanQueueViewProps {
   project: ProjectDTO;
@@ -38,165 +43,474 @@ interface TestHubHumanQueueViewProps {
   onResumed: () => Promise<void> | void;
 }
 
+const EMPTY_COUNTS: HumanQueueCounts = {
+  total: 0,
+  awaiting_start: 0,
+  starting: 0,
+  awaiting_action: 0,
+  refresh_requested: 0,
+  revoked: 0,
+};
+
 export function TestHubHumanQueueView({
   project,
-  waitingExecutions,
+  waitingExecutions: _snapshotWaiting,
   isAdmin,
   onOpenRun,
   onGoToRuns,
   onResumed,
 }: TestHubHumanQueueViewProps) {
+  const [scopeMode, setScopeMode] = useState<ScopeMode>('all');
+  const [stageFilter, setStageFilter] = useState<StageFilter>('active');
+  const [counts, setCounts] = useState<HumanQueueCounts>(EMPTY_COUNTS);
+  const [queueItems, setQueueItems] = useState<WaitingHumanExecutionDTO[]>([]);
+  const [lingeringRevokedItems, setLingeringRevokedItems] = useState<WaitingHumanExecutionDTO[]>(
+    [],
+  );
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [loadingQueue, setLoadingQueue] = useState(true);
+  const [batchStarting, setBatchStarting] = useState(false);
+
   const [runStatusByTaskId, setRunStatusByTaskId] = useState<
     Record<string, TestRunStatusResponse>
   >({});
-  const [loadingDetails, setLoadingDetails] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
   const [lightboxState, setLightboxState] =
     useState<PinnedLightboxState<LightboxImageItem> | null>(null);
 
-  const distinctTestTaskIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const item of waitingExecutions) {
-      if (item.test_task_id) set.add(item.test_task_id);
-    }
-    return Array.from(set);
-  }, [waitingExecutions]);
+  // Track which execution IDs were previously visible as active on this screen so
+  // AC-6 can immediately render a "已过期 / 已吊销" disabled card if a test run is terminated mid-view.
+  const prevActiveIdsRef = useRef<Set<string>>(new Set());
+  const userCompletedIdsRef = useRef<Set<string>>(new Set());
+  const dismissedRevokedIdsRef = useRef<Set<string>>(new Set());
 
-  const distinctIdsKey = distinctTestTaskIds.join('|');
-
-  const fetchRunDetails = useCallback(
-    async (taskIds: string[], silent = false) => {
-      if (taskIds.length === 0) {
-        setRunStatusByTaskId({});
-        return;
-      }
-      if (!silent) setLoadingDetails(true);
+  const fetchQueue = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoadingQueue(true);
       try {
-        const results = await Promise.all(
-          taskIds.map(async (ttId) => {
-            try {
-              const status = await api.testHub.runs.status(ttId);
-              return [ttId, status] as const;
-            } catch {
-              return null;
+        const projectFilter = scopeMode === 'project' ? project.id : undefined;
+        const wantRevokedTab = stageFilter === 'revoked';
+        const res = await api.testHub.humanQueue({
+          project_id: projectFilter,
+          ...(wantRevokedTab ? { human_stage: 'revoked', include_revoked: true } : {}),
+        });
+        setCounts(res.counts);
+        setQueueItems(res.items);
+
+        // AC-6 real-time revocation detection for lingering cards on active view
+        if (!wantRevokedTab) {
+          const currentActiveIds = new Set(res.items.map((i) => i.execution_id));
+          const vanishedIds: string[] = [];
+          for (const prevId of prevActiveIdsRef.current) {
+            if (
+              !currentActiveIds.has(prevId) &&
+              !userCompletedIdsRef.current.has(prevId) &&
+              !dismissedRevokedIdsRef.current.has(prevId)
+            ) {
+              vanishedIds.push(prevId);
             }
-          }),
-        );
-        const next: Record<string, TestRunStatusResponse> = {};
-        for (const entry of results) {
-          if (entry) next[entry[0]] = entry[1];
+          }
+          if (vanishedIds.length > 0) {
+            try {
+              const revokedRes = await api.testHub.humanQueue({
+                project_id: projectFilter,
+                human_stage: 'revoked',
+                include_revoked: true,
+              });
+              const newlyRevoked = revokedRes.items.filter(
+                (item) =>
+                  vanishedIds.includes(item.execution_id) &&
+                  !dismissedRevokedIdsRef.current.has(item.execution_id),
+              );
+              if (newlyRevoked.length > 0) {
+                setLingeringRevokedItems((prev) => {
+                  const byId = new Map(prev.map((i) => [i.execution_id, i]));
+                  for (const nr of newlyRevoked) byId.set(nr.execution_id, nr);
+                  return Array.from(byId.values());
+                });
+              }
+            } catch {
+              // ignore secondary fetch failure
+            }
+          }
+          prevActiveIdsRef.current = currentActiveIds;
         }
-        setRunStatusByTaskId(next);
+
+        // Load parent run details (for checkpoint metadata & artifact dimensions)
+        const taskIds = Array.from(new Set(res.items.map((i) => i.test_task_id)));
+        if (taskIds.length > 0) {
+          const results = await Promise.all(
+            taskIds.map(async (ttId) => {
+              try {
+                const status = await api.testHub.runs.status(ttId);
+                return [ttId, status] as const;
+              } catch {
+                return null;
+              }
+            }),
+          );
+          setRunStatusByTaskId((prev) => {
+            const next = { ...prev };
+            for (const entry of results) {
+              if (entry) next[entry[0]] = entry[1];
+            }
+            return next;
+          });
+        }
+
         setError(null);
       } catch (err) {
         if (!silent) {
-          setError(err instanceof ApiError ? err.message : '加载待人工配合详情失败');
+          setError(err instanceof ApiError ? err.message : '加载待人工配合队列失败');
         }
       } finally {
-        if (!silent) setLoadingDetails(false);
+        if (!silent) setLoadingQueue(false);
       }
     },
-    [],
+    [scopeMode, stageFilter, project.id],
   );
 
-  // Reset when project changes
+  // Initial load & reload on filter/scope change
   useEffect(() => {
-    setRunStatusByTaskId({});
-    setLightboxState(null);
-    setToast(null);
-    setError(null);
-  }, [project.id]);
+    void fetchQueue(false);
+  }, [fetchQueue]);
+
+  // Reset lingering state on scope change
+  useEffect(() => {
+    prevActiveIdsRef.current = new Set();
+    setLingeringRevokedItems([]);
+    setSelectedIds([]);
+  }, [scopeMode, project.id]);
+
+  // Live 2s polling when any item is starting/refreshing, or 4s gentle polling otherwise
+  // (ensures starting->awaiting_action transitions AND AC-6 test-run revocations surface immediately)
+  const hasFastPollingStage = useMemo(
+    () =>
+      queueItems.some(
+        (i) => i.human_stage === 'starting' || i.human_stage === 'refresh_requested',
+      ),
+    [queueItems],
+  );
 
   useEffect(() => {
-    const ids = distinctIdsKey ? distinctIdsKey.split('|') : [];
-    void fetchRunDetails(ids, false);
-  }, [distinctIdsKey, fetchRunDetails]);
+    const intervalMs = hasFastPollingStage ? 2000 : 4000;
+    const id = window.setInterval(() => {
+      void fetchQueue(true);
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [hasFastPollingStage, fetchQueue]);
 
-  const groupedByRun = useMemo(() => {
-    const map = new Map<string, WaitingHumanExecutionDTO[]>();
-    for (const item of waitingExecutions) {
-      const arr = map.get(item.test_task_id) ?? [];
-      arr.push(item);
-      map.set(item.test_task_id, arr);
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const visibleItems = useMemo(() => {
+    if (stageFilter === 'revoked') {
+      return queueItems.filter((i) => i.human_stage === 'revoked');
     }
-    return Array.from(map.entries()).map(([testTaskId, items]) => {
-      const status = runStatusByTaskId[testTaskId] ?? null;
-      const executionsById = new Map<string, TestExecutionDTO>();
-      const artifactsById = new Map<string, TestArtifactDTO>();
-      if (status) {
-        for (const stage of status.stages) {
-          for (const exec of stage.executions) {
-            executionsById.set(exec.id, exec);
-          }
-        }
-        for (const art of status.artifacts) {
-          artifactsById.set(art.id, art);
+    if (stageFilter === 'active') {
+      return queueItems.filter((i) => i.human_stage !== 'revoked');
+    }
+    if (stageFilter === 'awaiting_action') {
+      return queueItems.filter(
+        (i) => i.human_stage === 'awaiting_action' || i.human_stage === 'refresh_requested',
+      );
+    }
+    return queueItems.filter((i) => i.human_stage === stageFilter);
+  }, [queueItems, stageFilter]);
+
+  const awaitingStartVisibleIds = useMemo(
+    () =>
+      visibleItems
+        .filter((i) => i.human_stage === 'awaiting_start')
+        .map((i) => i.execution_id),
+    [visibleItems],
+  );
+
+  // Prune selections when items leave awaiting_start
+  useEffect(() => {
+    const allowed = new Set(awaitingStartVisibleIds);
+    setSelectedIds((prev) => prev.filter((id) => allowed.has(id)));
+  }, [awaitingStartVisibleIds]);
+
+  const { executionsById, artifactsById } = useMemo(() => {
+    const execMap = new Map<string, TestExecutionDTO>();
+    const artMap = new Map<string, TestArtifactDTO>();
+    for (const st of Object.values(runStatusByTaskId)) {
+      for (const stage of st.stages) {
+        for (const ex of stage.executions) {
+          execMap.set(ex.id, ex);
         }
       }
-      return {
-        testTaskId,
-        items,
-        status,
-        executionsById,
-        artifactsById,
-      };
-    });
-  }, [waitingExecutions, runStatusByTaskId]);
+      for (const art of st.artifacts) {
+        artMap.set(art.id, art);
+      }
+    }
+    return { executionsById: execMap, artifactsById: artMap };
+  }, [runStatusByTaskId]);
 
-  async function handleRefresh() {
-    await onResumed();
-    await fetchRunDetails(distinctTestTaskIds, false);
+  function toggleSelect(executionId: string) {
+    setSelectedIds((prev) =>
+      prev.includes(executionId)
+        ? prev.filter((id) => id !== executionId)
+        : [...prev, executionId],
+    );
   }
+
+  function toggleSelectAll() {
+    if (selectedIds.length === awaitingStartVisibleIds.length) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds([...awaitingStartVisibleIds]);
+    }
+  }
+
+  async function handleBatchStart() {
+    if (selectedIds.length === 0) return;
+    setBatchStarting(true);
+    setError(null);
+    try {
+      const res = await api.testHub.executions.startHuman({ execution_ids: selectedIds });
+      setSelectedIds([]);
+      setToast(
+        `已批量开始 ${res.started_count} 项任务，正在唤醒项目 Worker 实时发起（每 2 秒自动轮询更新）`,
+      );
+      await fetchQueue(true);
+      await onResumed();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : '批量开始任务失败');
+    } finally {
+      setBatchStarting(false);
+    }
+  }
+
+  async function handleManualRefresh() {
+    await fetchQueue(false);
+    await onResumed();
+  }
+
+  const readyOrRefreshingCount = counts.awaiting_action + counts.refresh_requested;
 
   return (
     <div data-testid="testhub-human-queue-view" className="space-y-4 min-w-0">
-      {/* Section Header */}
-      <section className="bg-[#11161f] border border-amber-500/30 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 min-w-0">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/45 flex items-center justify-center shrink-0">
-            <Hand className="w-5 h-5 text-amber-300" />
+      {/* Section Header + Scope Toggle */}
+      <section className="bg-[#11161f] border border-amber-500/35 rounded-xl p-4 space-y-3.5 min-w-0">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 min-w-0">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/45 flex items-center justify-center shrink-0">
+              <Hand className="w-5 h-5 text-amber-300" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm sm:text-base font-bold text-slate-100">
+                  待人工配合队列
+                </h2>
+                <span
+                  data-testid="human-queue-count-badge"
+                  className={`font-mono text-xs font-bold px-2 py-0.5 rounded-full border tabular-nums ${
+                    counts.total > 0
+                      ? 'bg-amber-400/20 border-amber-400/55 text-amber-200'
+                      : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+                  }`}
+                >
+                  {counts.total} 项活跃待处理
+                </span>
+                {hasFastPollingStage && (
+                  <span
+                    data-testid="human-queue-live-polling-badge"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/18 border border-sky-400/45 text-[11px] font-medium text-sky-200"
+                  >
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    2s 实时轮询中
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                两段式标准协议：查看独立任务与操作要点 → 勾选批量开始任务 → 等待 Worker 实时发起最新二维码/画面 → 结构化回传「操作完成（通过）」或「操作失败」。
+              </p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm sm:text-base font-bold text-slate-100">
-                待人工配合队列
-              </h2>
-              <span
-                data-testid="human-queue-count-badge"
-                className={`font-mono text-xs font-bold px-2 py-0.5 rounded-full border tabular-nums ${
-                  waitingExecutions.length > 0
-                    ? 'bg-amber-400/20 border-amber-400/55 text-amber-200'
-                    : 'bg-emerald-500/12 border-emerald-500/35 text-emerald-300'
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* Scope Toggle: All Projects vs Current Project */}
+            <div
+              role="tablist"
+              aria-label="队列项目范围"
+              className="inline-flex rounded-lg bg-[#0b0e14] border border-[#232c3d] p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={scopeMode === 'all'}
+                data-testid="human-queue-scope-all"
+                onClick={() => setScopeMode('all')}
+                className={`min-h-[38px] md:min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  scopeMode === 'all'
+                    ? 'bg-amber-400/20 text-amber-200 border border-amber-400/45'
+                    : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {waitingExecutions.length} 项待处理
-              </span>
+                <Globe className="w-3.5 h-3.5" />
+                全部项目
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={scopeMode === 'project'}
+                data-testid="human-queue-scope-project"
+                onClick={() => setScopeMode('project')}
+                className={`min-h-[38px] md:min-h-[30px] px-2.5 py-1 rounded-md text-xs font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                  scopeMode === 'project'
+                    ? 'bg-amber-400/20 text-amber-200 border border-amber-400/45'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                仅 {project.name}
+              </button>
             </div>
-            <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-              汇聚当前项目「{project.name}」全部等待真机扫码、支付确认或视觉签核的测试步骤，租约倒计时已自动冻结。
-            </p>
+
+            <span className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/15 border border-violet-400/35 text-[11px] font-medium text-violet-200">
+              <PauseCircle className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+              租约已冻结
+            </span>
+
+            <button
+              type="button"
+              data-testid="human-queue-refresh-btn"
+              onClick={() => void handleManualRefresh()}
+              className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${loadingQueue ? 'animate-spin text-sky-400' : 'text-slate-400'}`}
+              />
+              刷新队列
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-violet-500/15 border border-violet-400/35 text-[11px] font-medium text-violet-200">
-            <PauseCircle className="w-3.5 h-3.5 text-violet-300 shrink-0" />
-            挂起期间不会超时
-          </span>
-          <button
-            type="button"
-            data-testid="human-queue-refresh-btn"
-            onClick={() => void handleRefresh()}
-            className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingDetails ? 'animate-spin text-sky-400' : 'text-slate-400'}`}
-            />
-            刷新队列
-          </button>
+        {/* Stage Classification Tabs with Live Badges */}
+        <div
+          data-testid="human-queue-stage-tabs"
+          className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#232c3d]"
+        >
+          {(
+            [
+              {
+                id: 'active' as const,
+                label: '全部活跃',
+                count: counts.total,
+                activeCls: 'bg-amber-400/20 border-amber-400/60 text-amber-100',
+              },
+              {
+                id: 'awaiting_start' as const,
+                label: '待开始',
+                count: counts.awaiting_start,
+                activeCls: 'bg-amber-500/20 border-amber-400/60 text-amber-100',
+              },
+              {
+                id: 'starting' as const,
+                label: '发起中',
+                count: counts.starting,
+                activeCls: 'bg-sky-500/20 border-sky-400/60 text-sky-100',
+              },
+              {
+                id: 'awaiting_action' as const,
+                label: '待操作',
+                count: readyOrRefreshingCount,
+                activeCls: 'bg-emerald-500/20 border-emerald-400/60 text-emerald-100',
+              },
+              {
+                id: 'revoked' as const,
+                label: '已吊销 / 过期',
+                count: counts.revoked,
+                activeCls: 'bg-rose-500/20 border-rose-400/60 text-rose-100',
+              },
+            ] as const
+          ).map((tab) => {
+            const active = stageFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`human-stage-tab-${tab.id}`}
+                aria-pressed={active}
+                onClick={() => setStageFilter(tab.id)}
+                className={`min-h-[40px] md:min-h-[32px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                  active
+                    ? tab.activeCls
+                    : 'bg-[#0b0e14] border-[#232c3d] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span
+                  data-testid={`human-stage-count-${tab.id}`}
+                  className="font-mono text-[11px] px-1.5 py-0.2 rounded-full bg-black/35 tabular-nums"
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </section>
+
+      {/* Batch Start Action Bar (Step 3) */}
+      {isAdmin && stageFilter !== 'revoked' && awaitingStartVisibleIds.length > 0 && (
+        <section
+          data-testid="human-queue-batch-bar"
+          className="px-4 py-3 rounded-xl bg-gradient-to-r from-amber-500/15 via-sky-500/10 to-violet-500/12 border border-amber-400/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              data-testid="human-queue-select-all-btn"
+              onClick={toggleSelectAll}
+              className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0b0e14]/75 border border-[#232c3d] text-xs font-semibold text-slate-100 hover:border-sky-400/50 cursor-pointer"
+            >
+              {selectedIds.length === awaitingStartVisibleIds.length &&
+              awaitingStartVisibleIds.length > 0 ? (
+                <CheckSquare className="w-4 h-4 text-sky-400" />
+              ) : (
+                <Square className="w-4 h-4 text-slate-400" />
+              )}
+              <span>全选待开始 ({awaitingStartVisibleIds.length})</span>
+            </button>
+            <span className="text-xs text-amber-100/90">
+              已勾选{' '}
+              <strong
+                data-testid="human-queue-selected-count"
+                className="font-mono text-sky-300 tabular-nums"
+              >
+                {selectedIds.length}
+              </strong>{' '}
+              项待开始任务，可一次性同时发起
+            </span>
+          </div>
+
+          <button
+            type="button"
+            data-testid="human-queue-batch-start-btn"
+            disabled={selectedIds.length === 0 || batchStarting}
+            onClick={() => void handleBatchStart()}
+            className="min-h-[48px] md:min-h-[40px] px-5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-amber-500/20 whitespace-nowrap"
+          >
+            {batchStarting ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>正在批量发起...</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current" />
+                <span>开始选中任务（{selectedIds.length} 项）</span>
+              </>
+            )}
+          </button>
+        </section>
+      )}
 
       {toast && (
         <div
@@ -227,7 +541,65 @@ export function TestHubHumanQueueView({
         </div>
       )}
 
-      {waitingExecutions.length === 0 ? (
+      {/* AC-6: Lingering Revoked Cards Notice (shown immediately if a task on screen was revoked mid-session) */}
+      {stageFilter !== 'revoked' && lingeringRevokedItems.length > 0 && (
+        <section
+          data-testid="human-queue-lingering-revoked-section"
+          className="space-y-2.5 p-3.5 rounded-xl bg-rose-950/25 border border-rose-500/50"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-rose-200">
+              <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>
+                以下 {lingeringRevokedItems.length} 项任务因所属测试单终止已自动过期吊销（已从活跃队列撤下）
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                for (const item of lingeringRevokedItems) {
+                  dismissedRevokedIdsRef.current.add(item.execution_id);
+                }
+                setLingeringRevokedItems([]);
+              }}
+              className="text-[11px] text-rose-200 hover:text-white cursor-pointer shrink-0"
+            >
+              全部忽略
+            </button>
+          </div>
+          <div className="space-y-3">
+            {lingeringRevokedItems.map((item) => (
+              <HumanTaskCard
+                key={`lingering-${item.execution_id}`}
+                item={item}
+                exec={executionsById.get(item.execution_id) ?? null}
+                artifactsById={artifactsById}
+                isAdmin={isAdmin}
+                showRunContext
+                onOpenImageGallery={() => {}}
+                onInspectExecution={(ttId, execId) => onOpenRun(ttId, execId)}
+                onOpenRun={(ttId) => onOpenRun(ttId)}
+                onActionCompleted={() => {}}
+                onDismissRevoked={(execId) => {
+                  dismissedRevokedIdsRef.current.add(execId);
+                  setLingeringRevokedItems((prev) =>
+                    prev.filter((i) => i.execution_id !== execId),
+                  );
+                }}
+                nowTick={nowTick}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Main Queue List */}
+      {loadingQueue && queueItems.length === 0 ? (
+        <div className="py-12 px-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex items-center justify-center gap-2 text-xs text-slate-400">
+          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+          正在加载待人工配合队列...
+        </div>
+      ) : visibleItems.length === 0 ? (
         <div
           data-testid="human-queue-empty"
           className="py-16 px-4 bg-[#11161f] border border-[#232c3d] rounded-xl flex flex-col items-center justify-center text-center space-y-3"
@@ -237,10 +609,12 @@ export function TestHubHumanQueueView({
           </div>
           <div>
             <div className="text-sm font-semibold text-slate-100">
-              当前暂无待人工配合的测试步骤
+              {stageFilter === 'revoked'
+                ? '暂无已吊销 / 过期的人工任务记录'
+                : '当前筛选下暂无待人工配合任务'}
             </div>
             <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
-              当发版测试流水线触发扫码登录、支付确认或人工真机签核时，会自动暂停计时并汇总到这里等待处理。
+              当任一项目的发版测试流水线触发登录认证、真实支付或真机签核时，会以独立任务形态汇总至此，等待您点击「开始任务」后再实时生成画面。
             </p>
           </div>
           <button
@@ -254,100 +628,41 @@ export function TestHubHumanQueueView({
           </button>
         </div>
       ) : (
-        <div data-testid="human-queue-groups" className="space-y-5 min-w-0">
-          {loadingDetails && Object.keys(runStatusByTaskId).length === 0 && (
-            <div className="px-4 py-2 rounded-lg bg-[#11161f] border border-[#232c3d] text-xs text-slate-400 flex items-center gap-2">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
-              正在加载对应测试运行的检查点与高清截图...
-            </div>
-          )}
-
-          {groupedByRun.map(({ testTaskId, items, status, executionsById, artifactsById }) => {
-            const run = status?.run ?? null;
-            const runHref = buildTestRunHref(testTaskId);
-
-            return (
-              <div
-                key={testTaskId}
-                data-testid={`human-queue-run-group-${testTaskId}`}
-                className="space-y-2.5 min-w-0"
-              >
-                {/* Parent Run Context Header */}
-                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#11161f] border border-[#232c3d]">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-mono text-xs font-bold text-violet-300">
-                      {testTaskId}
-                    </span>
-                    {run && (
-                      <>
-                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/35 font-mono text-[10px] font-semibold text-indigo-200">
-                          Round {run.round}
-                        </span>
-                        <span className="text-xs font-medium text-slate-200 truncate">
-                          {run.suite_name}
-                        </span>
-                        <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] text-slate-300">
-                          v{run.artifact.version}
-                          {run.artifact.build_number ? ` #${run.artifact.build_number}` : ''}
-                        </span>
-                      </>
-                    )}
-                    {items[0]?.variant_key && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-500/15 border border-violet-400/40 font-mono text-[10px] text-violet-200">
-                        <GitBranch className="w-3 h-3" />
-                        {items[0].variant_key}
-                      </span>
-                    )}
-                    {items[0]?.spec_ref && (
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#0b0e14] border border-[#232c3d] font-mono text-[10px] text-slate-400">
-                        <Tag className="w-2.5 h-2.5" />
-                        {items[0].spec_ref}
-                      </span>
-                    )}
-                  </div>
-
-                  <a
-                    href={runHref}
-                    data-testid={`human-queue-open-run-${testTaskId}`}
-                    onClick={(e) => {
-                      if (isPlainLeftClick(e)) {
-                        e.preventDefault();
-                        onOpenRun(testTaskId);
-                      }
-                    }}
-                    className="min-h-[44px] md:min-h-[30px] inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#161c28] hover:bg-violet-500/15 border border-violet-400/40 text-xs font-medium text-violet-200 cursor-pointer shrink-0 whitespace-nowrap"
-                  >
-                    <span>查看所属测试运行</span>
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                </div>
-
-                {/* Full WaitingHumanBanner with QR Lightbox, Manual Signoff & Resume CTA */}
-                <WaitingHumanBanner
-                  waitingExecutions={items}
-                  executionsById={executionsById}
-                  artifactsById={artifactsById}
-                  isAdmin={isAdmin}
-                  onOpenImageGallery={(galleryItems, activeIndex) => {
-                    if (galleryItems.length === 0) return;
-                    const safeIdx =
-                      ((activeIndex % galleryItems.length) + galleryItems.length) %
-                      galleryItems.length;
-                    setLightboxState({
-                      items: galleryItems,
-                      activeKey: getLightboxItemKey(galleryItems[safeIdx]),
-                    });
-                  }}
-                  onInspectExecution={(execId) => onOpenRun(testTaskId, execId)}
-                  onResumed={async (msg) => {
-                    setToast(msg);
-                    await onResumed();
-                    await fetchRunDetails(distinctTestTaskIds, true);
-                  }}
-                />
-              </div>
-            );
-          })}
+        <div data-testid="human-queue-cards" className="space-y-3.5 min-w-0">
+          {visibleItems.map((item) => (
+            <HumanTaskCard
+              key={item.execution_id}
+              item={item}
+              exec={executionsById.get(item.execution_id) ?? null}
+              artifactsById={artifactsById}
+              isAdmin={isAdmin}
+              showRunContext
+              selectable={stageFilter !== 'revoked'}
+              selected={selectedIds.includes(item.execution_id)}
+              onToggleSelect={toggleSelect}
+              onOpenImageGallery={(galleryItems, activeIndex) => {
+                if (galleryItems.length === 0) return;
+                const safeIdx =
+                  ((activeIndex % galleryItems.length) + galleryItems.length) %
+                  galleryItems.length;
+                setLightboxState({
+                  items: galleryItems,
+                  activeKey: getLightboxItemKey(galleryItems[safeIdx]),
+                });
+              }}
+              onInspectExecution={(ttId, execId) => onOpenRun(ttId, execId)}
+              onOpenRun={(ttId) => onOpenRun(ttId)}
+              onActionCompleted={async (msg, resumedExecId) => {
+                if (resumedExecId) {
+                  userCompletedIdsRef.current.add(resumedExecId);
+                }
+                setToast(msg);
+                await fetchQueue(true);
+                await onResumed();
+              }}
+              nowTick={nowTick}
+            />
+          ))}
         </div>
       )}
 

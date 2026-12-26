@@ -98,7 +98,12 @@ interface TestRunDetailViewProps {
 }
 
 function getExecutionStatusLabel(exec: TestExecutionDTO): string {
+  if (exec.human_stage === 'revoked') {
+    return '已过期 / 已吊销';
+  }
   if (exec.status === 'skipped') {
+    if (exec.skip_reason === 'human_task_revoked_run_terminated') return '已吊销跳过';
+    if (exec.skip_reason === 'run_canceled') return '测试终止跳过';
     if (exec.skip_reason === 'pipeline_blocked') return '被阻断未执行';
     if (exec.skip_reason?.startsWith('dependency_failed')) return '依赖失败跳过';
     return '已跳过';
@@ -211,15 +216,25 @@ export function TestRunDetailView({
     void loadRunDetail(testTaskId, false);
   }, [testTaskId, loadRunDetail]);
 
-  // Poll every 4s while queued or running
+  // Poll every 2s when a human task is starting/refreshing, or 4s while queued/running
+  const hasFastHumanPolling = useMemo(
+    () =>
+      (statusData?.waiting_human_executions ?? []).some(
+        (w) => w.human_stage === 'starting' || w.human_stage === 'refresh_requested',
+      ),
+    [statusData?.waiting_human_executions],
+  );
+  const [confirmCancelRun, setConfirmCancelRun] = useState(false);
+  const [cancelingRun, setCancelingRun] = useState(false);
+
   useEffect(() => {
     const st = statusData?.run.status;
     if (st !== 'queued' && st !== 'running') return;
     const timer = window.setInterval(() => {
       void loadRunDetail(testTaskId, true);
-    }, 4000);
+    }, hasFastHumanPolling ? 2000 : 4000);
     return () => window.clearInterval(timer);
-  }, [statusData?.run.status, testTaskId, loadRunDetail]);
+  }, [statusData?.run.status, hasFastHumanPolling, testTaskId, loadRunDetail]);
 
   // Focus execution node when deep-linked from TaskDetailPanel
   useEffect(() => {
@@ -497,6 +512,56 @@ export function TestRunDetailView({
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin text-sky-400' : ''}`} />
             刷新
           </button>
+
+          {isAdmin && (run.status === 'queued' || run.status === 'running') && (
+            confirmCancelRun ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="run-detail-confirm-cancel-btn"
+                  disabled={cancelingRun}
+                  onClick={async () => {
+                    setCancelingRun(true);
+                    try {
+                      const res = await api.testHub.runs.cancel(run.test_task_id, {
+                        reason: '管理员手动终止测试单',
+                      });
+                      setConfirmCancelRun(false);
+                      setResumeToast(
+                        `已终止测试单 ${run.test_task_id}，并自动吊销 ${res.revoked_human_execution_ids.length} 项待人工配合任务`,
+                      );
+                      await loadRunDetail(testTaskId, false);
+                      onRunMutated();
+                    } catch (err) {
+                      setError(err instanceof ApiError ? err.message : '终止测试单失败');
+                    } finally {
+                      setCancelingRun(false);
+                    }
+                  }}
+                  className="inline-flex items-center justify-center gap-1 min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 disabled:opacity-50 text-white font-semibold text-xs cursor-pointer"
+                >
+                  {cancelingRun ? '终止中...' : '确认终止并吊销人工任务'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmCancelRun(false)}
+                  className="min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#161c28] border border-[#232c3d] text-xs text-slate-300 cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="run-detail-cancel-btn"
+                onClick={() => setConfirmCancelRun(true)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/45 text-rose-200 font-semibold text-xs transition cursor-pointer"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                终止测试单
+              </button>
+            )
+          )}
 
           {isAdmin && (
             <>
