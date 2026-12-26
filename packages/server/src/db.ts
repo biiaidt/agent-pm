@@ -580,7 +580,7 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   event_id TEXT NOT NULL,
   event_key TEXT NOT NULL,
   event_type TEXT NOT NULL,
-  project_id TEXT NOT NULL,
+  project_id TEXT,
   test_task_id TEXT,
   test_run_id TEXT NOT NULL,
   execution_id TEXT NOT NULL,
@@ -1320,6 +1320,76 @@ function runAdditiveMigrations(db: Db): void {
       ON test_runs(project_id, pipeline_id)
       WHERE pipeline_id IS NOT NULL;
   `);
+
+  // APM-39: Allow nullable project_id on webhook_deliveries for global webhook test pings
+  migrateWebhookDeliveriesNullableProject(db);
+}
+
+function migrateWebhookDeliveriesNullableProject(db: Db): void {
+  const cols = db
+    .prepare('PRAGMA table_info(webhook_deliveries)')
+    .all() as Array<{ name: string; notnull: number }>;
+  const projectCol = cols.find((c) => c.name === 'project_id');
+  if (!projectCol || Number(projectCol.notnull) === 0) {
+    return;
+  }
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    withImmediateTransaction(db, () => {
+      db.exec(`
+        CREATE TABLE webhook_deliveries_apm39_mig (
+          id TEXT PRIMARY KEY,
+          event_id TEXT NOT NULL,
+          event_key TEXT NOT NULL,
+          event_type TEXT NOT NULL,
+          project_id TEXT,
+          test_task_id TEXT,
+          test_run_id TEXT NOT NULL,
+          execution_id TEXT NOT NULL,
+          case_key TEXT NOT NULL,
+          human_stage TEXT NOT NULL,
+          target_url TEXT,
+          config_source TEXT NOT NULL,
+          status TEXT NOT NULL,
+          http_status INTEGER,
+          duration_ms INTEGER,
+          error_message TEXT,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          triggered_at TEXT NOT NULL,
+          dispatched_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        INSERT INTO webhook_deliveries_apm39_mig (
+          id, event_id, event_key, event_type, project_id, test_task_id, test_run_id,
+          execution_id, case_key, human_stage, target_url, config_source, status,
+          http_status, duration_ms, error_message, payload_json, triggered_at,
+          dispatched_at, completed_at, created_at
+        )
+        SELECT
+          id, event_id, event_key, event_type, project_id, test_task_id, test_run_id,
+          execution_id, case_key, human_stage, target_url, config_source, status,
+          http_status, duration_ms, error_message, payload_json, triggered_at,
+          dispatched_at, completed_at, created_at
+        FROM webhook_deliveries;
+
+        DROP TABLE webhook_deliveries;
+        ALTER TABLE webhook_deliveries_apm39_mig RENAME TO webhook_deliveries;
+
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_exec_created
+          ON webhook_deliveries(execution_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_project_created
+          ON webhook_deliveries(project_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event_key
+          ON webhook_deliveries(event_key, created_at DESC);
+      `);
+    });
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
 }
 
 export function openDatabase(dbPath: string): Db {

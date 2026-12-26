@@ -7,7 +7,8 @@ export type ProductNavView =
   | 'device_test'
   | 'context'
   | 'users'
-  | 'tokens';
+  | 'tokens'
+  | 'webhooks';
 
 export interface ParsedTaskRoute {
   taskKey: string;
@@ -22,6 +23,7 @@ export type ParsedAppRoute =
   | { workbench: 'product'; view: 'device_test' }
   | { workbench: 'product'; view: 'users' }
   | { workbench: 'product'; view: 'tokens' }
+  | { workbench: 'product'; view: 'webhooks' }
   | { workbench: 'product'; view: 'task_detail'; taskKey: string; projectId?: string }
   | { workbench: 'test_hub'; section: 'runs'; testTaskId?: string }
   | { workbench: 'test_hub'; section: 'human_queue' }
@@ -174,6 +176,10 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'product', view: 'tokens' };
   }
 
+  if (/^\/(?:settings\/)?webhooks(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'webhooks' };
+  }
+
   return { workbench: 'product', view: 'workspace' };
 }
 
@@ -215,6 +221,8 @@ export function buildProductSectionHref(nav: ProductNavView): string {
       return '/users';
     case 'tokens':
       return '/tokens';
+    case 'webhooks':
+      return '/webhooks';
     case 'cockpit':
     default:
       return '/';

@@ -21,6 +21,7 @@ import {
   Workflow,
   ChevronDown,
   ChevronRight,
+  Webhook,
 } from 'lucide-react';
 import type {
   ActorRole,
@@ -76,6 +77,7 @@ import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AndonBanner } from './components/AndonBanner';
 import { WorkflowPipelinesView } from './components/WorkflowPipelinesView';
+import { WebhookSettingsView } from './components/WebhookSettingsView';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
@@ -179,6 +181,7 @@ export default function App() {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   const isAdmin = userRole === 'admin';
+  const canManageWebhooks = userRole === 'admin' || userRole === 'orchestrator';
   const isTestHub = workbench === 'test_hub';
 
   const activeNavLeaf = resolveActiveNavLeaf({
@@ -218,7 +221,10 @@ export default function App() {
         } else {
           const nextNav = getProductNavFromRoute(parsed);
           const guardedNav =
-            !isAdmin && (nextNav === 'users' || nextNav === 'tokens') ? 'cockpit' : nextNav;
+            (!isAdmin && (nextNav === 'users' || nextNav === 'tokens')) ||
+            (!canManageWebhooks && nextNav === 'webhooks')
+              ? 'cockpit'
+              : nextNav;
           setRouteTaskKey(null);
           setProductNav(guardedNav);
           if (guardedNav === 'device_test') {
@@ -258,7 +264,7 @@ export default function App() {
         setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
       }
     },
-    [isAdmin, productNav, replacePath, testHubSection],
+    [canManageWebhooks, isAdmin, productNav, replacePath, testHubSection],
   );
 
   // Sync browser Back / Forward (popstate) across all 4 modules & deep links
@@ -298,15 +304,19 @@ export default function App() {
     };
   }, [userMenuOpen]);
 
-  // Enforce RBAC guard when non-admin lands directly on /users or /tokens
+  // Enforce RBAC guard when non-admin lands directly on /users, /tokens, or /webhooks
   useEffect(() => {
     if (authState !== 'authenticated') return;
-    if (!isAdmin && !isTestHub && (productNav === 'users' || productNav === 'tokens')) {
+    if (
+      !isTestHub &&
+      ((!isAdmin && (productNav === 'users' || productNav === 'tokens')) ||
+        (!canManageWebhooks && productNav === 'webhooks'))
+    ) {
       setProductNav('cockpit');
       lastProductSubLeafRef.current = 'cockpit';
       replacePath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
     }
-  }, [authState, isAdmin, isTestHub, productNav, replacePath]);
+  }, [authState, canManageWebhooks, isAdmin, isTestHub, productNav, replacePath]);
 
   // Update browser tab title based on active module/view
   useEffect(() => {
@@ -325,6 +335,8 @@ export default function App() {
       document.title = 'Agent PM · 成员管理';
     } else if (productNav === 'tokens') {
       document.title = 'Agent PM · 接入与 Token';
+    } else if (productNav === 'webhooks') {
+      document.title = 'Agent PM · Webhook 设置';
     } else {
       document.title = 'Agent PM · 产品研发台';
     }
@@ -337,7 +349,10 @@ export default function App() {
   const navigateProductNav = useCallback(
     (next: ProductNavView) => {
       const target =
-        !isAdmin && (next === 'users' || next === 'tokens') ? 'cockpit' : next;
+        (!isAdmin && (next === 'users' || next === 'tokens')) ||
+        (!canManageWebhooks && next === 'webhooks')
+          ? 'cockpit'
+          : next;
       setWorkbench('product');
       setRouteTaskKey(null);
       setRouteTestTaskId(null);
@@ -367,7 +382,7 @@ export default function App() {
       pushPath(buildProductSectionHref(target), { workbench: 'product', nav: target });
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
-    [isAdmin, pushPath, queueTab, testHubSection],
+    [canManageWebhooks, isAdmin, pushPath, queueTab, testHubSection],
   );
 
   const navigateTestHubSection = useCallback(
@@ -507,7 +522,11 @@ export default function App() {
       setAuthState('authenticated');
       if (me.role !== 'admin') {
         setProductNav((prev) => {
-          if (prev === 'users' || prev === 'tokens') {
+          if (
+            prev === 'users' ||
+            prev === 'tokens' ||
+            (prev === 'webhooks' && me.role !== 'orchestrator')
+          ) {
             replacePath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
             return 'cockpit';
           }
@@ -822,7 +841,9 @@ export default function App() {
         ? '成员管理'
         : productNav === 'tokens'
           ? '接入与 Token'
-          : productNav === 'pipelines'
+          : productNav === 'webhooks'
+            ? 'Webhook 设置'
+            : productNav === 'pipelines'
             ? `${activeProject?.name ?? '项目'} · 流程记忆池`
             : productNav === 'submissions'
               ? `${activeProject?.name ?? '项目'} · 问题收件箱`
@@ -1458,7 +1479,24 @@ export default function App() {
               )}
             </div>
 
-            <div ref={mobileUserMenuRef} className="relative shrink-0">
+            <div ref={mobileUserMenuRef} className="relative flex items-center gap-1.5 shrink-0">
+              {canManageWebhooks && (
+                <button
+                  type="button"
+                  data-testid="mobile-webhook-settings-btn"
+                  aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('webhooks')}
+                  className={`inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl border active:bg-[#161c28] cursor-pointer ${
+                    activeNavLeaf === 'webhooks'
+                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                      : 'text-slate-200 bg-[#11161f] border-[#232c3d]'
+                  }`}
+                  aria-label="Webhook 设置"
+                  title="Webhook 设置"
+                >
+                  <Webhook className="w-4 h-4 text-sky-400" />
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="mobile-user-menu-btn"
@@ -1613,7 +1651,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Desktop Slim Top Bar (>= md) — Clean Title Only (Zero Duplicate User Entry / Submit CTA / Workbench Switcher) */}
+        {/* Desktop Slim Top Bar (>= md) */}
         <header
           data-testid="desktop-top-bar"
           className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4"
@@ -1622,12 +1660,34 @@ export default function App() {
             <h1 className="text-sm font-semibold text-slate-100 truncate">
               {desktopHeaderTitle}
             </h1>
-            {activeProject && (isTestHub || (productNav !== 'tokens' && productNav !== 'users')) && (
-              <span className="inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400 shrink-0">
-                {activeProject.key_prefix}
-              </span>
-            )}
+            {activeProject &&
+              (isTestHub ||
+                (productNav !== 'tokens' &&
+                  productNav !== 'users' &&
+                  productNav !== 'webhooks')) && (
+                <span className="inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400 shrink-0">
+                  {activeProject.key_prefix}
+                </span>
+              )}
           </div>
+          {canManageWebhooks && (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                data-testid="topbar-webhook-settings-btn"
+                aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
+                onClick={() => navigateProductNav('webhooks')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                  activeNavLeaf === 'webhooks'
+                    ? 'bg-sky-500/20 text-sky-100 border-sky-400/60'
+                    : 'bg-[#11161f] text-slate-200 border-[#232c3d] hover:border-sky-500/50 hover:text-sky-100 hover:bg-[#161c28]'
+                }`}
+              >
+                <Webhook className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                <span>Webhook 设置</span>
+              </button>
+            </div>
+          )}
         </header>
 
         {/* Scrollable Workspace */}
@@ -1712,6 +1772,12 @@ export default function App() {
               <TokensMcpView
                 projects={projects}
                 activeProjectId={activeProjectId}
+              />
+            ) : productNav === 'webhooks' && canManageWebhooks ? (
+              <WebhookSettingsView
+                projects={projects}
+                activeProjectId={activeProjectId}
+                onSelectProject={handleProjectChange}
               />
             ) : loadingProjects && projects.length === 0 ? (
               <div className="py-24 flex items-center justify-center text-slate-400 text-xs gap-2">

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   UpsertHumanWebhookConfigSchema,
+  maskWebhookUrl,
   type HumanExecutionWebhookEventType,
   type HumanExecutionWebhookPayload,
   type HumanStage,
@@ -8,6 +9,8 @@ import {
   type HumanWebhookConfigSource,
   type HumanWebhookDeliveryDTO,
   type HumanWebhookDeliveryStatus,
+  type WebhookTestPingPayload,
+  type WebhookTestPingResultDTO,
   type WorkflowPipelineWebhookPayload,
 } from '@agent-pm/shared';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
@@ -75,31 +78,46 @@ function maskTokenPreview(token: string | null | undefined): string | null {
 }
 
 function sanitizeUrlForLog(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl) return null;
-  try {
-    const parsed = new URL(rawUrl);
-    // Strip embedded credentials & query strings so sensitive tokens in query params never leak into logs/UI.
-    parsed.username = '';
-    parsed.password = '';
-    parsed.search = '';
-    parsed.hash = '';
-    return parsed.toString();
-  } catch {
-    return null;
-  }
+  return maskWebhookUrl(rawUrl);
 }
 
-function sanitizeErrorMessage(err: unknown): string {
+function sanitizeTextForDisplay(
+  rawText: string,
+  secretsToRedact: Array<string | null | undefined> = [],
+  maxLength = 500,
+): string {
+  let out = rawText;
+  for (const secret of secretsToRedact) {
+    const trimmed = secret?.trim();
+    if (!trimmed || trimmed.length < 4) continue;
+    if (out.includes(trimmed)) {
+      const replacement = /^https?:\/\//i.test(trimmed)
+        ? (maskWebhookUrl(trimmed) ?? '[REDACTED_URL]')
+        : '[REDACTED]';
+      out = out.split(trimmed).join(replacement);
+    }
+  }
+  return out
+    .replace(/(bearer\s+)[a-zA-Z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|secret|key|auth|signature|api_key)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/[^/\s]+\/(?:[^\s/?#]+\/)*)([^\s/?#]{10,})/gi, (_m, prefix, seg) => {
+      const s = String(seg);
+      return `${prefix}****${s.slice(-4)}`;
+    })
+    .slice(0, maxLength);
+}
+
+function sanitizeErrorMessage(
+  err: unknown,
+  secretsToRedact: Array<string | null | undefined> = [],
+): string {
   const raw =
     err instanceof Error
       ? err.name === 'TimeoutError' || err.name === 'AbortError'
         ? `Webhook request timed out (${err.message || err.name})`
         : err.message || err.name
       : String(err ?? 'Unknown webhook error');
-  return raw
-    .replace(/(bearer\s+)[a-zA-Z0-9._~+/=-]{6,}/gi, '$1[REDACTED]')
-    .replace(/([?&](?:token|secret|key|auth|signature)=)[^&\s]+/gi, '$1[REDACTED]')
-    .slice(0, 500);
+  return sanitizeTextForDisplay(raw, secretsToRedact, 500);
 }
 
 function parseHeadersMap(raw: unknown): Record<string, string> {
@@ -122,11 +140,14 @@ function toConfigDTO(
   const token = row.token === null || row.token === undefined ? null : String(row.token);
   const headers = parseHeadersMap(row.headers_json);
   const urlStr = typeof row.url === 'string' && row.url.trim().length > 0 ? row.url.trim() : null;
+  const maskedUrl = maskWebhookUrl(urlStr);
   return {
     scope,
     project_id: row.project_id === null || row.project_id === undefined ? null : String(row.project_id),
     enabled: intToBool(row.enabled),
-    url: urlStr,
+    url: maskedUrl,
+    has_url: Boolean(urlStr),
+    url_masked: maskedUrl,
     has_token: Boolean(token && token.trim().length > 0),
     token_preview: maskTokenPreview(token),
     header_names: Object.keys(headers).sort(),
@@ -151,8 +172,9 @@ function toDeliveryDTO(row: Row): HumanWebhookDeliveryDTO {
     id: String(row.id),
     event_id: String(row.event_id),
     event_key: String(row.event_key),
-    event_type: String(row.event_type) as HumanExecutionWebhookEventType,
-    project_id: String(row.project_id),
+    event_type: String(row.event_type) as HumanExecutionWebhookEventType | 'webhook.test_ping' | string,
+    project_id:
+      row.project_id === null || row.project_id === undefined ? null : String(row.project_id),
     test_task_id:
       row.test_task_id === null || row.test_task_id === undefined
         ? null
@@ -160,9 +182,11 @@ function toDeliveryDTO(row: Row): HumanWebhookDeliveryDTO {
     test_run_id: String(row.test_run_id),
     execution_id: String(row.execution_id),
     case_key: String(row.case_key),
-    human_stage: String(row.human_stage) as HumanStage | 'resumed',
+    human_stage: String(row.human_stage) as HumanStage | 'resumed' | string,
     target_url:
-      row.target_url === null || row.target_url === undefined ? null : String(row.target_url),
+      row.target_url === null || row.target_url === undefined
+        ? null
+        : maskWebhookUrl(String(row.target_url)),
     config_source: String(row.config_source) as HumanWebhookConfigSource,
     status: String(row.status) as HumanWebhookDeliveryStatus,
     http_status:
@@ -173,9 +197,9 @@ function toDeliveryDTO(row: Row): HumanWebhookDeliveryDTO {
       row.error_message === null || row.error_message === undefined
         ? null
         : String(row.error_message),
-    payload: parseJson<HumanExecutionWebhookPayload>(
+    payload: parseJson<HumanExecutionWebhookPayload | WebhookTestPingPayload | Record<string, unknown>>(
       row.payload_json,
-      {} as HumanExecutionWebhookPayload,
+      {},
     ),
     triggered_at: String(row.triggered_at),
     dispatched_at:
@@ -284,12 +308,63 @@ export class HumanWebhookDispatcher {
     };
   }
 
+  /**
+   * Resolve effective global webhook target:
+   * global_db override > env defaults.
+   */
+  resolveGlobalEffectiveTarget(): ResolvedWebhookTarget {
+    const globalRow = this.db
+      .prepare('SELECT * FROM webhook_configs WHERE scope_key = ?')
+      .get(GLOBAL_SCOPE_KEY) as Row | undefined;
+    if (globalRow) {
+      const enabled = intToBool(globalRow.enabled);
+      const url = typeof globalRow.url === 'string' && globalRow.url.trim() ? globalRow.url.trim() : null;
+      return {
+        enabled: enabled && Boolean(url),
+        url: enabled ? url : null,
+        token:
+          globalRow.token === null || globalRow.token === undefined
+            ? null
+            : String(globalRow.token),
+        headers: parseHeadersMap(globalRow.headers_json),
+        timeoutMs: clampTimeoutMs(Number(globalRow.timeout_ms)),
+        dedupeWindowMs: clampDedupeWindowMs(Number(globalRow.dedupe_window_ms)),
+        source: 'global_db',
+      };
+    }
+
+    if (this.envDefaults.url) {
+      return {
+        enabled: true,
+        url: this.envDefaults.url,
+        token: this.envDefaults.token,
+        headers: { ...this.envDefaults.headers },
+        timeoutMs: this.envDefaults.timeoutMs,
+        dedupeWindowMs: this.envDefaults.dedupeWindowMs,
+        source: 'env',
+      };
+    }
+
+    return {
+      enabled: false,
+      url: null,
+      token: null,
+      headers: {},
+      timeoutMs: this.envDefaults.timeoutMs,
+      dedupeWindowMs: this.envDefaults.dedupeWindowMs,
+      source: 'none',
+    };
+  }
+
   private toEnvConfigDTO(): HumanWebhookConfigDTO {
+    const maskedUrl = maskWebhookUrl(this.envDefaults.url);
     return {
       scope: 'global',
       project_id: null,
       enabled: Boolean(this.envDefaults.url),
-      url: this.envDefaults.url,
+      url: maskedUrl,
+      has_url: Boolean(this.envDefaults.url),
+      url_masked: maskedUrl,
       has_token: Boolean(this.envDefaults.token),
       token_preview: maskTokenPreview(this.envDefaults.token),
       header_names: Object.keys(this.envDefaults.headers).sort(),
@@ -428,9 +503,240 @@ export class HumanWebhookDispatcher {
     } ORDER BY created_at DESC LIMIT ?`;
     const rows = this.db.prepare(sql).all(...params, limit) as Row[];
     const items = rows
-      .filter((r) => hasProjectAccess(actor, String(r.project_id)))
+      .filter((r) => {
+        if (r.project_id === null || r.project_id === undefined) {
+          return actor.role === 'admin' || actor.project_ids.includes('*');
+        }
+        return hasProjectAccess(actor, String(r.project_id));
+      })
       .map(toDeliveryDTO);
     return { items };
+  }
+
+  /**
+   * APM-39: Controlled one-click connectivity test ping for a project's effective webhook
+   * (project_db > global_db > env). Uses ONLY persisted/env configuration (never arbitrary user URL).
+   */
+  async testProjectWebhook(
+    projectId: string,
+    actor: AuthActor,
+  ): Promise<WebhookTestPingResultDTO> {
+    assertRole(actor, WEBHOOK_MANAGE_ROLES, 'Only admin or orchestrator can test webhook config');
+    assertProjectAccess(actor, projectId);
+    const projectName = this.requireProject(projectId);
+    const target = this.resolveEffectiveTarget(projectId);
+    return this.executeTestPing('project', projectId, projectName, target, actor);
+  }
+
+  /**
+   * APM-39: Controlled one-click connectivity test ping for the global effective webhook
+   * (global_db > env). Uses ONLY persisted/env configuration (never arbitrary user URL).
+   */
+  async testGlobalWebhook(actor: AuthActor): Promise<WebhookTestPingResultDTO> {
+    assertRole(actor, WEBHOOK_MANAGE_ROLES, 'Only admin or orchestrator can test webhook config');
+    const target = this.resolveGlobalEffectiveTarget();
+    return this.executeTestPing('global', null, undefined, target, actor);
+  }
+
+  private async executeTestPing(
+    scope: 'global' | 'project',
+    projectId: string | null,
+    projectName: string | undefined,
+    target: ResolvedWebhookTarget,
+    actor: AuthActor,
+  ): Promise<WebhookTestPingResultDTO> {
+    const deliveryId = crypto.randomUUID();
+    const eventId = crypto.randomUUID();
+    const triggeredAt = nowIso();
+    const eventKey = `test_ping:${scope}:${projectId ?? 'global'}:${eventId}`;
+
+    const payload: WebhookTestPingPayload = {
+      event_type: 'webhook.test_ping',
+      event_id: eventId,
+      event_key: eventKey,
+      scope,
+      project_id: projectId,
+      ...(projectName ? { project_name: projectName } : {}),
+      test: true,
+      config_source: target.source,
+      triggered_at: triggeredAt,
+      actor_role: actor.role,
+      actor_name: actor.name,
+      message:
+        scope === 'project'
+          ? `AgentPM webhook connectivity test ping for project ${projectId}`
+          : 'AgentPM global webhook connectivity test ping',
+    };
+
+    const sanitizedTarget = maskWebhookUrl(target.url);
+
+    if (!target.enabled || !target.url) {
+      const completedAt = nowIso();
+      const errorMessage =
+        target.source === 'none'
+          ? 'Webhook URL is not configured'
+          : 'Webhook is currently disabled or URL is empty';
+      this.recordTestPingDeliveryRow({
+        id: deliveryId,
+        payload,
+        targetUrl: sanitizedTarget,
+        configSource: target.source,
+        status: 'not_configured',
+        httpStatus: null,
+        durationMs: 0,
+        errorMessage,
+        dispatchedAt: null,
+        completedAt,
+        createdAt: completedAt,
+      });
+      return {
+        delivery_id: deliveryId,
+        event_id: eventId,
+        event_type: 'webhook.test_ping',
+        scope,
+        project_id: projectId,
+        status: 'not_configured',
+        http_status: null,
+        duration_ms: 0,
+        source: target.source,
+        target_url: sanitizedTarget,
+        response_preview: null,
+        error_message: errorMessage,
+        triggered_at: triggeredAt,
+        completed_at: completedAt,
+      };
+    }
+
+    const effectiveTimeoutMs = clampTimeoutMs(target.timeoutMs);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'User-Agent': 'agent-pm-webhook/1.0',
+      'X-AgentPM-Event': 'webhook.test_ping',
+      'X-AgentPM-Event-Id': eventId,
+      'X-AgentPM-Event-Key': eventKey,
+      'X-AgentPM-Scope': scope,
+      ...(projectId ? { 'X-AgentPM-Project-Id': projectId } : {}),
+      'X-AgentPM-Delivery-Id': deliveryId,
+      'X-AgentPM-Test-Ping': 'true',
+      ...target.headers,
+    };
+    const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization');
+    if (target.token && !hasAuthHeader) {
+      headers.Authorization = `Bearer ${target.token}`;
+    }
+
+    const secretsToRedact = [target.url, target.token, ...Object.values(target.headers)];
+    const startMs = Date.now();
+    let httpStatus: number | null = null;
+    let responsePreview: string | null = null;
+    let errorMessage: string | null = null;
+    let finalStatus: HumanWebhookDeliveryStatus = 'failed';
+
+    try {
+      const res = await fetch(target.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
+      });
+      httpStatus = res.status;
+      const rawBody = (await res.text().catch(() => '')).trim();
+      const safeBody = rawBody ? sanitizeTextForDisplay(rawBody, secretsToRedact, 200) : null;
+      if (res.ok) {
+        finalStatus = 'delivered';
+        responsePreview = safeBody || `HTTP ${res.status} OK`;
+      } else {
+        responsePreview = safeBody;
+        errorMessage = sanitizeErrorMessage(
+          `Webhook responded with HTTP ${res.status}${safeBody ? `: ${safeBody}` : ''}`,
+          secretsToRedact,
+        );
+      }
+    } catch (err) {
+      errorMessage = sanitizeErrorMessage(err, secretsToRedact);
+    }
+
+    const durationMs = Math.max(0, Date.now() - startMs);
+    const completedAt = nowIso();
+
+    this.recordTestPingDeliveryRow({
+      id: deliveryId,
+      payload,
+      targetUrl: sanitizedTarget,
+      configSource: target.source,
+      status: finalStatus,
+      httpStatus,
+      durationMs,
+      errorMessage,
+      dispatchedAt: triggeredAt,
+      completedAt,
+      createdAt: completedAt,
+    });
+
+    return {
+      delivery_id: deliveryId,
+      event_id: eventId,
+      event_type: 'webhook.test_ping',
+      scope,
+      project_id: projectId,
+      status: finalStatus,
+      http_status: httpStatus,
+      duration_ms: durationMs,
+      source: target.source,
+      target_url: sanitizedTarget,
+      response_preview: responsePreview,
+      error_message: errorMessage,
+      triggered_at: triggeredAt,
+      completed_at: completedAt,
+    };
+  }
+
+  private recordTestPingDeliveryRow(args: {
+    id: string;
+    payload: WebhookTestPingPayload;
+    targetUrl: string | null;
+    configSource: HumanWebhookConfigSource;
+    status: HumanWebhookDeliveryStatus;
+    httpStatus: number | null;
+    durationMs: number | null;
+    errorMessage: string | null;
+    dispatchedAt: string | null;
+    completedAt: string | null;
+    createdAt: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+          (id, event_id, event_key, event_type, project_id, test_task_id, test_run_id,
+           execution_id, case_key, human_stage, target_url, config_source, status,
+           http_status, duration_ms, error_message, payload_json, triggered_at,
+           dispatched_at, completed_at, created_at)
+         VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        args.id,
+        args.payload.event_id,
+        args.payload.event_key,
+        args.payload.event_type,
+        args.payload.project_id,
+        args.payload.scope === 'project'
+          ? `test-ping:${args.payload.project_id}`
+          : 'test-ping:global',
+        args.id,
+        'webhook.test_ping',
+        args.payload.scope,
+        args.targetUrl,
+        args.configSource,
+        args.status,
+        args.httpStatus,
+        args.durationMs,
+        args.errorMessage,
+        JSON.stringify(args.payload),
+        args.payload.triggered_at,
+        args.dispatchedAt,
+        args.completedAt,
+        args.createdAt,
+      );
   }
 
   /**
@@ -1060,11 +1366,14 @@ export class HumanWebhookDispatcher {
       );
   }
 
-  private requireProject(projectId: string): void {
-    const row = this.db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  private requireProject(projectId: string): string {
+    const row = this.db
+      .prepare('SELECT id, name FROM projects WHERE id = ?')
+      .get(projectId) as { id: string; name?: string } | undefined;
     if (!row) {
       throw new HttpError(404, 'PROJECT_NOT_FOUND', `Project "${projectId}" not found`);
     }
+    return row.name ? String(row.name) : projectId;
   }
 
   private upsertConfig(
@@ -1085,19 +1394,31 @@ export class HumanWebhookDispatcher {
       );
     }
     const data = parsed.data;
-    if (data.enabled && !data.url) {
-      throw new HttpError(
-        400,
-        'VALIDATION_ERROR',
-        'url is required when webhook config is enabled',
-      );
-    }
 
     const now = nowIso();
     const row = withImmediateTransaction(this.db, () => {
       const existing = this.db
         .prepare('SELECT * FROM webhook_configs WHERE scope_key = ?')
         .get(scopeKey) as Row | undefined;
+
+      const existingUrl =
+        existing && typeof existing.url === 'string' && existing.url.trim().length > 0
+          ? existing.url.trim()
+          : '';
+      let nextUrl = existingUrl;
+      if (data.clear_url) {
+        nextUrl = '';
+      } else if (typeof data.url === 'string' && data.url.trim().length > 0) {
+        nextUrl = data.url.trim();
+      }
+
+      if (data.enabled && !nextUrl) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          'url is required when webhook config is enabled',
+        );
+      }
 
       let nextToken: string | null =
         existing && existing.token !== null && existing.token !== undefined
@@ -1148,7 +1469,7 @@ export class HumanWebhookDispatcher {
           scopeKey,
           projectId,
           boolToInt(data.enabled),
-          data.url,
+          nextUrl,
           nextToken,
           JSON.stringify(nextHeaders),
           nextTimeout,
