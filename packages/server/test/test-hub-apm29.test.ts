@@ -512,9 +512,9 @@ describe('APM-29: Two-Phase Human Signoff Launch Protocol & Atomic Revocation (A
       // Beta uses legacy pause (no human_stage) -> defaults to awaiting_action!
       const pauseBeta = await mcpCall(env.app, env.workerToken, 'pause_test_execution_for_human', {
         execution_id: betaExecId,
-        human_action_type: 'device_verify',
-        operation_guide: '确认真机通知栏弹出测试推送',
-        instruction_for_human: '请检查手机推送通知',
+        human_action_type: 'auth_challenge',
+        operation_guide: '确认短信/推送二次授权校验码后点击操作完成，测试程序将自动采集登录态日志',
+        instruction_for_human: '请在受控窗口输入收到的二次授权校验码',
       });
       assert.equal(pauseBeta.isError, false);
       assert.equal(
@@ -556,7 +556,7 @@ describe('APM-29: Two-Phase Human Signoff Launch Protocol & Atomic Revocation (A
       assert.equal(globalQueue.counts.awaiting_action, 1);
       assert.equal(globalQueue.items.length, 3);
       assert.ok(globalQueue.items.some((i) => i.project_name === 'Alpha App' && i.case_key === 'wx-login' && i.human_action_type === 'login'));
-      assert.ok(globalQueue.items.some((i) => i.project_name === 'Beta App' && i.case_key === 'device-push' && i.human_action_type === 'device_verify'));
+      assert.ok(globalQueue.items.some((i) => i.project_name === 'Beta App' && i.case_key === 'device-push' && i.human_action_type === 'auth_challenge'));
 
       // Filter by project_id & human_stage
       const filteredRes = await env.app.request(

@@ -96,7 +96,7 @@ async function seedProjectWithHumanTasks(
       caseKey: string;
       title: string;
       humanStage: 'awaiting_start' | 'awaiting_action';
-      actionType: 'login' | 'payment' | 'device_verify';
+      actionType: 'login' | 'payment' | 'auth_challenge';
     }>;
     cancelToRevoke?: boolean;
   },
@@ -305,7 +305,7 @@ describe('APM-30: Human Queue Cross-Project Isolation, RBAC Filtering & Frontend
         keyPrefix: 'PC',
         name: 'Project Gamma Revoked',
         cases: [
-          { caseKey: 'gamma-revoked', title: 'Gamma 已吊销', humanStage: 'awaiting_start', actionType: 'device_verify' },
+          { caseKey: 'gamma-revoked', title: 'Gamma 已吊销', humanStage: 'awaiting_start', actionType: 'auth_challenge' },
         ],
         cancelToRevoke: true,
       });

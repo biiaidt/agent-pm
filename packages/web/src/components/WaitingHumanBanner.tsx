@@ -89,7 +89,12 @@ export function HumanTaskCard({
 
   const stage: HumanStage = item.human_stage ?? 'awaiting_action';
   const stageMeta = HUMAN_STAGE_META[stage];
-  const actionTypeMeta = HUMAN_ACTION_TYPE_META[item.human_action_type ?? 'custom'];
+  const actionTypeMeta =
+    (item.human_action_type ? HUMAN_ACTION_TYPE_META[item.human_action_type] : undefined) ??
+    HUMAN_ACTION_TYPE_META.login;
+  const isLegacyActionType = Boolean(
+    item.human_action_type && HUMAN_ACTION_TYPE_META[item.human_action_type]?.legacy,
+  );
   const isRevoked = stage === 'revoked';
 
   const manualCheckpoints: FrozenTestCheckpoint[] = useMemo(
@@ -182,10 +187,10 @@ export function HumanTaskCard({
           observed:
             draft.observed.trim() ||
             (draft.status === 'passed'
-              ? '人工真机核验通过'
+              ? '已完成外部授权/支付配合操作，待测试执行器自动采集日志与真值校验'
               : draft.status === 'warning'
-                ? '人工真机核验存在非阻断告警'
-                : '人工真机核验不通过'),
+                ? '外部配合操作存在非阻断异常，待测试执行器采集日志复核'
+                : '外部配合操作失败或无法完成授权/支付'),
           artifact_ids: [],
         });
       }
@@ -267,8 +272,16 @@ export function HumanTaskCard({
                 data-testid={`human-action-type-${item.case_key}`}
                 className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold ${actionTypeMeta.bg} ${actionTypeMeta.text} ${actionTypeMeta.border}`}
               >
-                {actionTypeMeta.label}
+                {item.human_action_type ? actionTypeMeta.label : '外部授权/支付配合'}
               </span>
+              {isLegacyActionType && (
+                <span
+                  data-testid={`human-legacy-readonly-badge-${item.case_key}`}
+                  className="px-2 py-0.5 rounded-md bg-zinc-700/40 border border-zinc-500/50 text-[10px] font-mono text-zinc-300"
+                >
+                  历史兼容只读
+                </span>
+              )}
               <span
                 data-testid={`human-stage-badge-${item.case_key}`}
                 className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${stageMeta.bg} ${stageMeta.text} ${stageMeta.border}`}
@@ -435,7 +448,7 @@ export function HumanTaskCard({
             <FormattedText
               text={
                 item.instruction_for_human ||
-                '请按照操作要点完成真机操作后，选择「操作完成（通过）」或「操作失败」。'
+                '请按照操作要点完成测试主动拉起的外部授权/支付配合动作后，点击「操作完成（通过）」或「操作失败」，后续日志采集与真值校验由测试执行器自动完成。'
               }
             />
           </div>
@@ -659,7 +672,7 @@ export function HumanTaskCard({
                 <div className="text-xs font-semibold text-fuchsia-200 flex items-center gap-1.5">
                   <UserCheck className="w-4 h-4 text-fuchsia-300 shrink-0" />
                   <span>
-                    真机人工签核项 ({manualCheckpoints.length} 项 · 点击下方完成/失败将自动结构化补齐)
+                    外部配合关联检查点 ({manualCheckpoints.length} 项 · 完成配合后由测试执行器自动采集日志并校验真值)
                   </span>
                 </div>
               </div>
@@ -749,7 +762,7 @@ export function HumanTaskCard({
               htmlFor={`human-note-${item.execution_id}`}
               className="block text-[11px] font-semibold text-slate-300"
             >
-              操作观察与要点反馈（提交后将自动结构化回传至检查点，杜绝误判失败）
+              配合操作备注（可选 · 您只需完成扫码登录/支付等配合动作，后续结果由测试执行器自动采集日志与真值校验）
             </label>
             <textarea
               id={`human-note-${item.execution_id}`}
@@ -757,7 +770,7 @@ export function HumanTaskCard({
               data-testid={`human-resume-note-${item.case_key}`}
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="填写实测观察或异常现象（例如：已用微信扫码登录成功，1.2 秒进入首页并显示账号昵称；或：支付弹窗提示商户签名异常）..."
+              placeholder="可选填写配合备注（例如：已用微信扫码确认登录授权；或：支付二维码超时未回调）..."
               className="w-full min-h-[56px] px-3.5 py-2 rounded-xl bg-[#11161f] border border-[#232c3d] text-sm md:text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-emerald-400/70 resize-y"
             />
 
@@ -900,7 +913,7 @@ export function WaitingHumanBanner({
               待人工配合 · 两段式协同 ({waitingExecutions.length})
             </h3>
             <p className="text-xs text-amber-100/80 mt-0.5 leading-relaxed">
-              先确认并点击「开始任务」拉起最新二维码/画面，完成后点击「操作完成（通过）」或「操作失败」结构化回传。
+              仅承接测试主导发起的外部授权/支付配合（如扫码登录、扫码支付）：先点击「开始任务」拉起实时入口，完成配合后点击「操作完成（通过）」或「操作失败」，后续结果由测试执行器自动采集日志与真值校验。
             </p>
           </div>
         </div>

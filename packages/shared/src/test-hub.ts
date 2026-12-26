@@ -51,9 +51,31 @@ export type HumanStage = z.infer<typeof HumanStageSchema>;
 export const PauseHumanStageInputSchema = z.enum(['awaiting_start', 'awaiting_action']);
 export type PauseHumanStageInput = z.infer<typeof PauseHumanStageInputSchema>;
 
+/**
+ * APM-38: Active whitelist of test-driven external cooperation action types allowed
+ * to enter the active《待人工配合》queue. Subjective manual testing / external real-device
+ * verification (`device_verify`, `custom`) is strictly forbidden for new entries (422).
+ */
+export const ACTIVE_HUMAN_ACTION_TYPES = ['login', 'payment', 'auth_challenge'] as const;
+export const ActiveHumanActionTypeSchema = z.enum(ACTIVE_HUMAN_ACTION_TYPES, {
+  errorMap: () => ({
+    message:
+      '仅允许测试主导发起的外部授权/支付配合（白名单：login / payment / auth_challenge）；严禁 device_verify 及真人主观验证入队，无法自动化完成的测试请直接上报 warning 跳过。',
+  }),
+});
+export type ActiveHumanActionType = z.infer<typeof ActiveHumanActionTypeSchema>;
+
+/**
+ * Legacy human action types retained solely for read-only backwards compatibility with
+ * historical / completed / revoked database records.
+ */
+export const LEGACY_HUMAN_ACTION_TYPES = ['device_verify', 'custom'] as const;
+export type LegacyHumanActionType = (typeof LEGACY_HUMAN_ACTION_TYPES)[number];
+
 export const HumanActionTypeSchema = z.enum([
   'login',
   'payment',
+  'auth_challenge',
   'device_verify',
   'custom',
 ]);
@@ -309,6 +331,7 @@ export const TestCheckpointSchema = z.object({
   when: z.string().trim().max(500).optional(),
   verify_type: TestCheckpointVerifyTypeSchema.default('other'),
   execution_mode: TestCheckpointExecutionModeSchema.default('automated'),
+  human_action_type: ActiveHumanActionTypeSchema.optional(),
   required: z.boolean().default(true),
   evidence_required: z.boolean().default(false),
   smoke: z.boolean().default(false),
@@ -323,6 +346,7 @@ export const TestCheckpointPatchSchema = z.object({
   when: z.string().trim().max(500).nullable().optional(),
   verify_type: TestCheckpointVerifyTypeSchema.optional(),
   execution_mode: TestCheckpointExecutionModeSchema.optional(),
+  human_action_type: ActiveHumanActionTypeSchema.nullable().optional(),
   required: z.boolean().optional(),
   evidence_required: z.boolean().optional(),
   smoke: z.boolean().optional(),
@@ -349,6 +373,7 @@ export const CreateTestCaseSchema = z.object({
   instructions: z.string().max(50000).default(''),
   expected_criteria: ExpectedCriteriaSchema.default({}),
   checkpoints: z.array(TestCheckpointSchema).max(200).default([]),
+  human_action_type: ActiveHumanActionTypeSchema.optional(),
   lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
 });
 export type CreateTestCaseInput = z.input<typeof CreateTestCaseSchema>;
@@ -365,6 +390,7 @@ export const UpdateTestCaseSchema = z.object({
   instructions: z.string().max(50000).optional(),
   expected_criteria: ExpectedCriteriaSchema.optional(),
   checkpoints: z.array(TestCheckpointSchema).max(200).optional(),
+  human_action_type: ActiveHumanActionTypeSchema.nullable().optional(),
   lease_minutes: z.number().int().min(1).max(240).nullable().optional(),
 });
 export type UpdateTestCaseInput = z.infer<typeof UpdateTestCaseSchema>;
@@ -381,6 +407,7 @@ export const TestVariantOverrideSchema = z.discriminatedUnion('op', [
     when: z.string().trim().max(500).nullable().optional(),
     verify_type: TestCheckpointVerifyTypeSchema.optional(),
     execution_mode: TestCheckpointExecutionModeSchema.optional(),
+    human_action_type: ActiveHumanActionTypeSchema.nullable().optional(),
     required: z.boolean().optional(),
     evidence_required: z.boolean().optional(),
     smoke: z.boolean().optional(),
@@ -411,6 +438,7 @@ export const TestVariantOverrideSchema = z.discriminatedUnion('op', [
     when: z.string().trim().max(500).optional(),
     verify_type: TestCheckpointVerifyTypeSchema.optional(),
     execution_mode: TestCheckpointExecutionModeSchema.optional(),
+    human_action_type: ActiveHumanActionTypeSchema.nullable().optional(),
     required: z.boolean().optional(),
     evidence_required: z.boolean().optional(),
     smoke: z.boolean().optional(),
@@ -585,6 +613,7 @@ export type TestCheckpointResultDTO = TestCheckpointResultInput;
 export const ReportTestResultSchema = z.object({
   result: TestCaseOutcomeSchema,
   summary: z.string().trim().min(1).max(10000),
+  skip_reason: z.string().trim().max(2000).optional(),
   error_detail: z.string().max(50000).optional(),
   metrics: z.record(z.unknown()).optional(),
   artifact_ids: z.array(z.string().trim().min(1).max(80)).max(100).default([]),
@@ -598,7 +627,7 @@ export const PauseTestExecutionForHumanSchema = z.object({
   artifact_ids: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
   human_stage: PauseHumanStageInputSchema.optional(),
   operation_guide: z.string().max(20000).optional(),
-  human_action_type: HumanActionTypeSchema.optional(),
+  human_action_type: ActiveHumanActionTypeSchema.optional(),
 });
 export type PauseTestExecutionForHumanInput = z.infer<typeof PauseTestExecutionForHumanSchema>;
 
@@ -837,6 +866,7 @@ export interface TestCheckpointIssueDTO {
   execution_mode: TestCheckpointExecutionMode;
   expected: string;
   observed: string;
+  skip_reason?: string | null;
   artifact_ids: string[];
   artifact_urls: string[];
 }
@@ -916,7 +946,53 @@ export interface TestWarningSummaryItem {
   case_key: string;
   title: string;
   summary: string | null;
+  skip_reason?: string | null;
+  variant_key?: string | null;
+  spec_ref?: string | null;
+  channel?: string | null;
+  feature_tags?: string[];
+  warning_checkpoints?: Array<{
+    checkpoint_key: string;
+    checkpoint_title: string;
+    observed: string;
+    skip_reason: string | null;
+    required: boolean;
+  }>;
   inherited: boolean;
+}
+
+export interface PostTestSelfCheckItemDTO {
+  item_type: 'execution' | 'checkpoint';
+  execution_id: string;
+  test_task_id?: string;
+  round?: number;
+  stage_key: string;
+  stage_name: string;
+  case_key: string;
+  case_title: string;
+  checkpoint_key: string | null;
+  checkpoint_title: string | null;
+  reason: string;
+  skip_reason: string | null;
+  observed: string | null;
+  summary: string | null;
+  variant_key: string | null;
+  spec_ref: string | null;
+  channel: string | null;
+  feature_tags: string[];
+  inherited: boolean;
+  artifact_urls: string[];
+}
+
+export interface PostTestSelfCheckSummaryDTO {
+  title: string;
+  total_warning_executions: number;
+  total_warning_checkpoints: number;
+  total_items: number;
+  variant_key: string | null;
+  channel: string | null;
+  modules: string[];
+  items: PostTestSelfCheckItemDTO[];
 }
 
 export type TestRunExecutionCounts = Omit<Record<TestExecutionStatus, number>, 'waiting_for_human'> & {
@@ -1127,6 +1203,7 @@ export interface TestRunStatusResponse {
   run: TestRunDTO;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
+  post_test_self_check: PostTestSelfCheckSummaryDTO;
   checkpoint_stats: TestCheckpointStats;
   failed_checkpoints: TestCheckpointIssueDTO[];
   warning_checkpoints: TestCheckpointIssueDTO[];
@@ -1310,6 +1387,7 @@ export interface TestRunLineageRoundDTO {
   release_qualified: boolean;
   failed_executions: TestRunLineageFailedExecutionDTO[];
   warnings_summary: TestWarningSummaryItem[];
+  post_test_self_check: PostTestSelfCheckSummaryDTO;
 }
 
 export interface TestRunLineageChainDTO {
@@ -1325,6 +1403,7 @@ export interface TestRunLineageChainDTO {
   latest_artifact: TestBuildArtifact;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
+  post_test_self_check: PostTestSelfCheckSummaryDTO;
   linked_tasks: LineageLinkedTaskDTO[];
   all_linked_tasks_resolved: boolean;
   unlinked_failed_count: number;
@@ -1344,6 +1423,7 @@ export interface TestRunLineageResponse {
   latest_status: TestRunStatus | null;
   release_qualified: boolean;
   warnings_summary: TestWarningSummaryItem[];
+  post_test_self_check: PostTestSelfCheckSummaryDTO;
   linked_tasks: LineageLinkedTaskDTO[];
   rounds: TestRunLineageRoundDTO[];
   lineages: TestRunLineageChainDTO[];

@@ -776,7 +776,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'import_test_suites',
     {
       description:
-        'Idempotent JSON bulk upsert of suites/stages/cases keyed by suite_key/stage_key/case_key (prune=true deletes stages/cases absent from payload). Admin/orchestrator only; secrets rejected with 422.',
+        'Idempotent JSON bulk upsert of suites/stages/cases keyed by suite_key/stage_key/case_key (prune=true deletes stages/cases absent from payload). Admin/orchestrator only; secrets rejected with 422. Enforces APM-38 admission hard gate (422 HUMAN_ACTION_TYPE_FORBIDDEN / HUMAN_VERIFICATION_FORBIDDEN): forbids device_verify, custom, or subjective/external-device manual verification tasks in templates (only controlled test-driven external cooperation login | payment | auth_challenge is allowed; un-automatable tests should report warning skip instead).',
       inputSchema: {
         project_id: z.string().min(1),
         suites: z.array(ImportTestSuiteSchema).min(1).max(50),
@@ -833,7 +833,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'get_test_run_status',
     {
       description:
-        'Real-time Test Run status grouped by stage: per-execution state, progress, warnings list, failures, pending finish_stage_then_block info, blocked detail and stale leases. Workers allowed within project scope.',
+        'Real-time Test Run status grouped by stage: per-execution state, progress, warnings list, post_test_self_check («测后自验提醒（Warning 跳过项）» aggregating skipped warning cases & checkpoints with skip_reason, variant/channel, and modules), failures, pending finish_stage_then_block info, blocked detail and stale leases. Workers allowed within project scope.',
       inputSchema: { test_task_id: z.string().min(1) },
     },
     async ({ test_task_id }) => runTool(() => testHub.getTestRunStatus(test_task_id, actor)),
@@ -863,7 +863,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'report_test_result',
     {
       description:
-        'Report passed | warning | failed for a running execution (summary, error_detail, metrics, artifact_ids, checkpoint_results[]). When frozen applicable checkpoints exist, enforces strict 422 anti-skip gates (coverage, valid keys, concrete observed, required evidence, verdict consistency). Secrets rejected with 422.',
+        'Report passed | warning | failed for a running execution (summary, skip_reason?, error_detail, metrics, artifact_ids, checkpoint_results[]). When frozen applicable checkpoints exist, enforces strict 422 anti-skip gates (coverage, valid keys, concrete observed/skip_reason, required evidence, verdict consistency). APM-38 Warning Skip Path: for un-automatable environment-restricted tests (e.g. iOS simulator has no WeChat), report checkpoint_results[].status="warning" with concrete objective skip_reason (exempts evidence_required) and top-level result="warning" — never blocks pipeline, converges run to passed_with_warnings (release_qualified=true), and aggregates into post_test_self_check. Empty/perfunctory placeholders and secrets rejected with 422.',
       inputSchema: { execution_id: z.string().min(1), ...ReportTestResultSchema.shape },
     },
     async ({ execution_id, ...input }) => runTool(() => testHub.reportTestResult(execution_id, input, actor)),
@@ -974,7 +974,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'get_test_run_lineage',
     {
       description:
-        'Query version or root_run_id test lineage chaining R1 failures, real-time linked fix Ticket statuses (key, title, status, human_verification), R2/RN rerun outcomes, warnings_summary, and release_qualified release gate status. Admin/orchestrator only (workers 403).',
+        'Query version or root_run_id test lineage chaining R1 failures, real-time linked fix Ticket statuses (key, title, status, human_verification), R2/RN rerun outcomes, warnings_summary, post_test_self_check («测后自验提醒（Warning 跳过项）»), and release_qualified release gate status. Admin/orchestrator only (workers 403).',
       inputSchema: {
         project_id: z.string().min(1),
         root_run_id: z.string().trim().min(1).max(120).optional(),
@@ -1005,7 +1005,7 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
     'pause_test_execution_for_human',
     {
       description:
-        'Pause a running test execution in waiting_for_human status (or update an existing waiting_for_human task from starting/refresh_requested to awaiting_action with fresh screenshots). Supports two-phase human_stage ("awaiting_start" | "awaiting_action", default "awaiting_action"), operation_guide, and human_action_type ("login" | "payment" | "device_verify" | "custom"). Rejects revoked tasks or terminated runs with 409. Worker/orchestrator/admin allowed.',
+        'Pause a running test execution in waiting_for_human status (or update an existing waiting_for_human task from starting/refresh_requested to awaiting_action with fresh screenshots). Supports two-phase human_stage ("awaiting_start" | "awaiting_action", default "awaiting_action"), operation_guide, and strict active human_action_type whitelist ("login" | "payment" | "auth_challenge"). APM-38 HARD REDLINE (422): strictly forbids device_verify, custom, or any subjective/external-device manual verification — only test-driven external auth/payment cooperation followed by automated log & truth verification is permitted; un-automatable tests MUST be reported via report_test_result with warning + concrete skip_reason instead. Rejects revoked tasks or terminated runs with 409. Worker/orchestrator/admin allowed.',
       inputSchema: {
         execution_id: z.string().min(1),
         ...PauseTestExecutionForHumanSchema.shape,
