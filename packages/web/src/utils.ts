@@ -471,31 +471,39 @@ export const HUMAN_STAGE_META: Record<
 
 export const HUMAN_ACTION_TYPE_META: Record<
   HumanActionType,
-  { label: string; text: string; bg: string; border: string }
+  { label: string; text: string; bg: string; border: string; legacy?: boolean }
 > = {
   login: {
-    label: '登录认证',
+    label: '扫码登录授权',
     text: 'text-indigo-200',
     bg: 'bg-indigo-500/18',
     border: 'border-indigo-400/45',
   },
   payment: {
-    label: '真实支付',
+    label: '扫码真实支付',
     text: 'text-orange-200',
     bg: 'bg-orange-500/18',
     border: 'border-orange-400/45',
   },
+  auth_challenge: {
+    label: '外部授权校验',
+    text: 'text-cyan-200',
+    bg: 'bg-cyan-500/18',
+    border: 'border-cyan-400/45',
+  },
   device_verify: {
-    label: '真机验证',
-    text: 'text-teal-200',
-    bg: 'bg-teal-500/18',
-    border: 'border-teal-400/45',
+    label: '历史旧项（已停用·仅只读）',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/18',
+    border: 'border-zinc-500/45',
+    legacy: true,
   },
   custom: {
-    label: '人工配合',
-    text: 'text-violet-200',
-    bg: 'bg-violet-500/18',
-    border: 'border-violet-400/45',
+    label: '历史旧项（自定义·仅只读）',
+    text: 'text-zinc-300',
+    bg: 'bg-zinc-500/18',
+    border: 'border-zinc-500/45',
+    legacy: true,
   },
 };
 
@@ -682,8 +690,8 @@ export const TEST_CHECKPOINT_EXECUTION_MODE_META: Record<
     border: 'border-sky-500/30',
   },
   manual_signoff: {
-    label: '真机人工签核 (manual_signoff)',
-    shortLabel: '人工签核',
+    label: '外部授权/支付配合 (manual_signoff)',
+    shortLabel: '外部配合',
     text: 'text-fuchsia-200',
     bg: 'bg-fuchsia-500/16',
     border: 'border-fuchsia-400/45',

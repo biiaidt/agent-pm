@@ -635,10 +635,10 @@ export function ExecutionCheckpointsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-xs font-semibold text-fuchsia-200 flex items-center gap-1.5">
               <UserCheck className="w-4 h-4 text-fuchsia-300 shrink-0" />
-              <span>真机人工签核专区 (manual_signoff · {manualSignoffRows.length} 项)</span>
+              <span>外部授权/支付配合检查点 (manual_signoff · {manualSignoffRows.length} 项)</span>
             </h4>
             <span className="text-[11px] text-fuchsia-200/80">
-              AI 不可越权代签，须由管理员真机确认
+              仅限测试主导拉起的外部授权/支付配合，完成后由执行器自动采集日志与真值校验
             </span>
           </div>
 

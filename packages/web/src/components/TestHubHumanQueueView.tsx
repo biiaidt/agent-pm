@@ -444,9 +444,20 @@ export function TestHubHumanQueueView({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                两段式标准协议：查看当前项目独立任务与操作要点 → 勾选批量开始任务 → 等待 Worker 实时发起最新二维码/画面 → 结构化回传「操作完成（通过）」或「操作失败」。
+              <p
+                data-testid="human-queue-policy-desc"
+                className="text-xs text-slate-300 mt-1 leading-relaxed"
+              >
+                仅承接由测试主导发起的外部授权/支付配合动作（如扫码登录、扫码支付、短信/风控校验）。您只需按操作要点完成配合操作，后续结果均由测试执行器自动采集日志与真值校验；无法自动化的测试项不会进入本队列，而是直接标记 Warning 跳过并在测试报告「测后自验提醒」中汇总。
               </p>
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                <span className="px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-400/35 text-[11px] font-medium text-indigo-200">
+                  允许类型：扫码登录授权 / 扫码真实支付 / 外部授权校验
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 border border-emerald-400/35 text-[11px] font-medium text-emerald-200">
+                  测试主导发起 · 自动采日志与真值校验
+                </span>
+              </div>
             </div>
           </div>
 
@@ -707,8 +718,8 @@ export function TestHubHumanQueueView({
                 ? `项目「${project.name}」暂无已吊销 / 过期的人工任务记录`
                 : `项目「${project.name}」当前筛选下暂无待人工配合任务`}
             </div>
-            <p className="text-xs text-slate-400 mt-1 max-w-md leading-relaxed">
-              当项目「{project.name}」的发版测试流水线触发登录认证、真实支付或真机签核时，会以独立任务形态汇总至此，等待您点击「开始任务」后再实时生成画面。
+            <p className="text-xs text-slate-400 mt-1 max-w-lg leading-relaxed">
+              仅当项目「{project.name}」的测试执行器在受控环境主动发起外部授权/支付配合（如扫码登录、扫码支付、验证码校验）时，才会以独立任务形态汇总至此；您完成配合后，后续结果将由测试执行器自动采集日志与真值校验。无法自动化的测试项会直接标记 Warning 跳过并汇总在测试报告的「测后自验提醒」中。
             </p>
           </div>
           <button

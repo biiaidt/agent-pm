@@ -485,6 +485,34 @@ export function TestRunDetailView({
   const rerunMeta = TEST_RERUN_MODE_META[run.rerun_mode];
   const warningsList =
     statusData.warnings.length > 0 ? statusData.warnings : statusData.warnings_summary;
+  const postTestSelfCheck = statusData.post_test_self_check;
+  const selfCheckItems =
+    postTestSelfCheck && postTestSelfCheck.items.length > 0
+      ? postTestSelfCheck.items
+      : warningsList.map((w) => ({
+          item_type: 'execution' as const,
+          execution_id: w.execution_id,
+          stage_key: w.stage_key,
+          stage_name: w.stage_name ?? w.stage_key,
+          case_key: w.case_key,
+          case_title: w.title,
+          checkpoint_key: null,
+          checkpoint_title: null,
+          reason: w.skip_reason || w.summary || '自动化环境受限跳过，建议测后按需实机抽查',
+          skip_reason: w.skip_reason ?? null,
+          observed: null,
+          summary: w.summary,
+          variant_key: w.variant_key ?? run.variant_key,
+          spec_ref: w.spec_ref ?? run.spec_ref,
+          channel: w.channel ?? run.artifact.channel ?? null,
+          feature_tags: w.feature_tags ?? [],
+          inherited: w.inherited,
+          artifact_urls: [],
+        }));
+  const selfCheckModules =
+    postTestSelfCheck && postTestSelfCheck.modules.length > 0
+      ? postTestSelfCheck.modules
+      : Array.from(new Set(selfCheckItems.flatMap((item) => item.feature_tags)));
   const lineageRounds = lineageData?.rounds ?? [];
 
   return (
@@ -664,8 +692,8 @@ export function TestRunDetailView({
                     Release Qualified · 允许发版放行
                   </div>
                   <div className="text-[10px] text-emerald-300/80">
-                    {warningsList.length > 0
-                      ? `核心无失败阻断（含 ${warningsList.length} 项非阻断告警可人工确认）`
+                    {selfCheckItems.length > 0
+                      ? `核心无失败阻断（含 ${selfCheckItems.length} 项测后自验提醒 / Warning 跳过项，测后按需实机体验）`
                       : '全阶段全部用例 100% 验证通过'}
                   </div>
                 </div>
@@ -933,81 +961,142 @@ export function TestRunDetailView({
         }}
       />
 
-      {/* 2. Top Warning Highlight & Review Checklist (AC-3) */}
-      {warningsList.length > 0 && (
+      {/* 2. Post-Test Self-Check Reminder (Warning Skipped Items) Summary (APM-38 AC-3) */}
+      {(selfCheckItems.length > 0 || (statusData.warning_checkpoints?.length ?? 0) > 0) && (
         <section
-          data-testid="testhub-warnings-banner"
-          className="bg-amber-500/[0.09] border border-amber-400/50 rounded-xl p-4 space-y-3 min-w-0"
+          data-testid="testhub-post-test-self-check"
+          aria-label="测后自验提醒（Warning 跳过项）"
+          className="bg-amber-500/[0.09] border-2 border-amber-400/55 rounded-xl p-4 space-y-3.5 min-w-0 shadow-sm shadow-amber-950/20"
         >
-          <div className="flex flex-wrap items-start justify-between gap-2">
+          <div
+            data-testid="testhub-warnings-banner"
+            className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2.5"
+          >
             <div className="flex items-start gap-2.5 min-w-0">
               <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               <div className="min-w-0">
-                <h3 className="text-xs sm:text-sm font-semibold text-amber-200">
-                  告警复核清单（{warningsList.length} 项 Warning）
-                </h3>
-                <p className="text-[11px] text-amber-200/80 mt-0.5 leading-relaxed">
-                  以下用例标记为非阻断告警（不阻断流水线自动放行），建议在正式发版前人工抽检确认；点击任意条目可直接定位对应节点详情与附件证据。
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs sm:text-sm font-bold text-amber-100">
+                    测后自验提醒（Warning 跳过项）
+                  </h3>
+                  <span
+                    data-testid="post-test-self-check-count"
+                    className="px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/55 font-mono text-[11px] font-bold text-amber-200 tabular-nums"
+                  >
+                    {selfCheckItems.length} 项跳过警告
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/40 text-[10px] font-semibold text-emerald-300">
+                    不阻断流水线 · 测后按需自查
+                  </span>
+                </div>
+                <p className="text-[11px] text-amber-200/85 mt-1 leading-relaxed">
+                  以下用例或检查点因测试环境客观受限无法自动化完成，已按红线直接标记为 Warning 跳过（不阻断流水线放行，无需介入测试过程）。请在整轮测试结束后，按需基于真机真实体验自行抽查。
                 </p>
               </div>
             </div>
+
+            {/* Platform / Variant & Module Context Chips */}
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0 text-[11px]">
+              {(postTestSelfCheck?.variant_key ?? run.variant_key) && (
+                <span
+                  data-testid="self-check-variant-chip"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/20 border border-violet-400/45 font-mono text-violet-200"
+                >
+                  <GitBranch className="w-3 h-3" />
+                  变体: {postTestSelfCheck?.variant_key ?? run.variant_key}
+                </span>
+              )}
+              {(postTestSelfCheck?.channel ?? run.artifact.channel) && (
+                <span
+                  data-testid="self-check-channel-chip"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-400/40 font-mono text-sky-200"
+                >
+                  平台/渠道: {postTestSelfCheck?.channel ?? run.artifact.channel}
+                </span>
+              )}
+              {selfCheckModules.length > 0 && (
+                <span
+                  data-testid="self-check-modules-chip"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#0b0e14] border border-amber-400/35 text-amber-200"
+                >
+                  <Tag className="w-3 h-3 text-amber-300" />
+                  关联模块: {selfCheckModules.join(' / ')}
+                </span>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {warningsList.map((w) => (
+          <div
+            data-testid="post-test-self-check-list"
+            className="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+          >
+            {selfCheckItems.map((item, idx) => (
               <button
-                key={w.execution_id}
+                key={`${item.execution_id}-${item.checkpoint_key ?? 'exec'}-${idx}`}
                 type="button"
-                data-testid={`warning-locate-btn-${w.case_key}`}
-                onClick={() => focusNodeByExecutionId(w.execution_id)}
-                className="w-full min-h-[44px] p-3 rounded-xl bg-[#0b0e14]/85 hover:bg-[#11161f] border border-amber-400/35 text-left transition cursor-pointer flex items-start justify-between gap-2.5 min-w-0"
+                data-testid={
+                  item.checkpoint_key
+                    ? `self-check-item-${item.case_key}-${item.checkpoint_key}`
+                    : `warning-locate-btn-${item.case_key}`
+                }
+                onClick={() => focusNodeByExecutionId(item.execution_id, item.checkpoint_key)}
+                className="w-full min-h-[44px] p-3 rounded-xl bg-[#0b0e14]/90 hover:bg-[#11161f] border border-amber-400/40 text-left transition cursor-pointer flex items-start justify-between gap-2.5 min-w-0"
               >
-                <div className="min-w-0 space-y-1">
+                <div className="min-w-0 space-y-1.5 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-mono text-xs font-semibold text-amber-300">
-                      {w.case_key}
+                    <span className="font-mono text-xs font-bold text-amber-300">
+                      {item.case_key}
+                      {item.checkpoint_key ? ` / ${item.checkpoint_key}` : ''}
                     </span>
                     <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 font-mono">
-                      {w.stage_name ?? w.stage_key}
+                      {item.stage_name || item.stage_key}
                     </span>
-                    {w.inherited && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 font-mono">
+                    {(item.variant_key || item.channel) && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/18 text-violet-200 font-mono">
+                        {[item.variant_key, item.channel].filter(Boolean).join(' · ')}
+                      </span>
+                    )}
+                    {item.inherited && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 font-mono">
                         继承自前轮
                       </span>
                     )}
                   </div>
-                  <div className="text-xs font-medium text-slate-100 break-words">
-                    {w.title}
+
+                  <div className="text-xs font-semibold text-slate-100 break-words">
+                    {item.checkpoint_title
+                      ? `${item.case_title} · ${item.checkpoint_title}`
+                      : item.case_title}
                   </div>
-                  {w.summary && (
-                    <div className="text-[11px] text-amber-100/80 line-clamp-2 break-words">
-                      {w.summary}
+
+                  <div
+                    data-testid={`self-check-reason-${item.case_key}${item.checkpoint_key ? `-${item.checkpoint_key}` : ''}`}
+                    className="text-[11px] text-amber-100/90 bg-amber-500/[0.08] border border-amber-400/25 rounded-lg px-2 py-1.5 leading-relaxed break-words"
+                  >
+                    <span className="font-semibold text-amber-300 mr-1">跳过/警告原因：</span>
+                    {item.skip_reason || item.reason}
+                  </div>
+
+                  {item.feature_tags.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1">
+                      {item.feature_tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="text-[10px] px-1.5 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-300 font-mono"
+                        >
+                          #{tag}
+                        </span>
+                      ))}
                     </div>
                   )}
                 </div>
                 <span className="shrink-0 text-[11px] text-amber-300 font-medium inline-flex items-center gap-0.5 mt-0.5">
-                  查看
+                  定位
                   <ArrowRight className="w-3.5 h-3.5" />
                 </span>
               </button>
             ))}
           </div>
-
-          {(statusData.warning_checkpoints?.length ?? 0) > 0 && (
-            <div className="pt-2 border-t border-amber-400/25 flex flex-wrap items-center gap-1.5 text-[11px]">
-              <span className="text-amber-300 font-medium">告警检查点速定位：</span>
-              {statusData.warning_checkpoints.map((wc) => (
-                <button
-                  key={`${wc.execution_id}-${wc.checkpoint_key}`}
-                  type="button"
-                  onClick={() => focusNodeByExecutionId(wc.execution_id, wc.checkpoint_key)}
-                  className="px-2 py-0.5 rounded bg-[#0b0e14] hover:bg-amber-500/20 border border-amber-400/40 font-mono text-amber-200 cursor-pointer"
-                >
-                  {wc.case_key}/{wc.checkpoint_key}
-                </button>
-              ))}
-            </div>
-          )}
         </section>
       )}
 

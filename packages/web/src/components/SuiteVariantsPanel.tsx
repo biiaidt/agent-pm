@@ -1346,7 +1346,7 @@ export function SuiteVariantsPanel({
                                     >
                                       <option value="automated">AI 自动 (automated)</option>
                                       <option value="manual_signoff">
-                                        真机人工签核 (manual_signoff)
+                                        外部授权/支付配合 (manual_signoff)
                                       </option>
                                     </select>
                                   </>

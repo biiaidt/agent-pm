@@ -427,8 +427,8 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/submissions/<SUBMISSION_ID>/review" \
 | 校验顺序 | 错误码 (`error`) | 触发条件与防作弊细则 |
 | :--- | :--- | :--- |
 | 1 | `CHECKPOINT_INVALID_KEY` | `checkpoint_results[]` 含重复 `checkpoint_key`、未知键，或误报了 `not_applicable_by_variant`（`applicable: false`）的检查点；或 0-checkpoint 用例误传非空 `checkpoint_results`。 |
-| 2 | `CHECKPOINT_OBSERVED_INSUFFICIENT` | 非 `skipped` 项的 `observed` 去除首尾空白后长度 `< 4` 字符，或命中敷衍词黑名单（忽略大小写及末尾标点：`ok`/`okay`/`pass`/`passed`/`done`/`good`/`fine`/`yes`/`yep`/`true`/`lgtm`/`works`/`worked`/`success`/`succeeded`/`verified`/`checked`/`normal`/`n/a`/`na`/`none`/`null`/`test`/`通过`/`已通过`/`已验证`/`验证通过`/`正常`/`没问题`/`无问题`/`无异常`/`完成`/`已完成`/`好的`/`可以`/`符合`/`符合预期`）；或 `skipped` 项既未填 `skip_reason` 也未填 `observed`。 |
-| 3 | `CHECKPOINT_EVIDENCE_REQUIRED` | 检查点声明 `evidence_required: true` 且上报状态非 `skipped`，但 `checkpoint_results[].artifact_ids` 为空；或引用了不存在/不属于当前执行项的 `artifact_id`。 |
+| 2 | `CHECKPOINT_OBSERVED_INSUFFICIENT` / `WARNING_REASON_INSUFFICIENT` | 非 `skipped` 项的 `observed`（或 `warning` 项的 `skip_reason` / `observed`）去除首尾空白后长度 `< 4` 字符，或命中敷衍词黑名单（`ok`/`pass`/`passed`/`done`/`skip`/`skipped`/`warning`/`通过`/`正常`/`跳过`/`无法测试` 等）；或 `skipped` 项既未填 `skip_reason` 也未填 `observed`。**APM-38 Warning 跳过通路**：受限环境无法自动化完成的检查点/用例上报 `checkpoint_results[].status = "warning"` + 明确客观 `skip_reason`（如「iOS 模拟器无微信且不能安装，跳过原生微信登录自动化」）+ 顶层 `result = "warning"` 时顺畅通过且豁免该项 `evidence_required`，不阻断流水线并收敛为 `passed_with_warnings`（`release_qualified = true`）。 |
+| 3 | `CHECKPOINT_EVIDENCE_REQUIRED` | 检查点声明 `evidence_required: true` 且上报状态非 `skipped`（且非携带具体客观 `skip_reason` 的 `warning` 环境跳过），但 `checkpoint_results[].artifact_ids` 为空；或引用了不存在/不属于当前执行项的 `artifact_id`。 |
 | 4 | `CHECKPOINT_COVERAGE_INCOMPLETE` | 存在 `applicable: true && required: true && execution_mode === "automated"` 的检查点既未在本次 `checkpoint_results[]` 中上报，也未在已存储的 `manual_checkpoint_results[]` 中出现。 |
 | 5 | `CHECKPOINT_VERDICT_MISMATCH` | **防假通过**：① 任一 `required: true` 检查点为 `failed` 或 `skipped`，而顶层 `result !== "failed"`；② 任一检查点为 `warning`，而顶层 `result === "passed"`（此时顶层仅允许 `warning` 或 `failed`）。 |
 
@@ -436,6 +436,7 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/submissions/<SUBMISSION_ID>/review" \
   - `execution_mode: "manual_signoff"` 的检查点不计入第 4 步自动化覆盖率阻断，确保纯自动化跑测不会因等待人工签核而死锁（未签核数统计在 `checkpoint_stats.pending_manual_signoff`）；
   - 当人类或主控在 `resume_test_execution_from_human` 传入 `manual_checkpoint_results[]` 后，服务端会立即按第 1~3 步校验并持久化；随后 Worker 调用 `report_test_result` 时，服务端**自动将已存储的 `manual_checkpoint_results[]` 与 Worker 提交的 `checkpoint_results[]` 合并**（同键以 Worker 显式提交为准），统一参与第 5 步结论一致性校验并按冻结顺序落库。
 - **其他 422 校验错误码**：
+  - `HUMAN_ACTION_TYPE_FORBIDDEN` / `HUMAN_VERIFICATION_FORBIDDEN`（**APM-38 准入硬门禁**：`pause_test_execution_for_human`、`import_test_suites`、`create/updateCase`、`create/updateSuite` 严禁 `device_verify`、`custom` 及任何真人主观验证/外部真机手工验测任务入队；仅允许测试主导发起的外部配合白名单 `login` / `payment` / `auth_challenge`，历史库内旧记录保持只读兼容；无法自动化项请走 `warning` 跳过上报并在 `post_test_self_check`「测后自验提醒（Warning 跳过项）」汇总）
   - `VARIANT_INHERITANCE_CYCLE`（变体 `extends` 成环）
   - `VARIANT_PARENT_NOT_FOUND`（变体 `extends` 指向不存在的父变体）
   - `UNRESOLVED_TEMPLATE_PARAM`（适用检查点/指引存在未解析或畸形的 `{{params.*}}`）
@@ -444,9 +445,11 @@ curl -fsS -X POST "${AGENT_PM_URL}/api/submissions/<SUBMISSION_ID>/review" \
 
 ---
 
-### 4.4 人工配合挂起（`waiting_for_human`）与租约倒计时暂停协议
+### 4.4 人工配合挂起（`waiting_for_human`）准入硬门禁与租约倒计时暂停协议（APM-38）
 
-当自动化测试遇到必须由真机/人工介入的环节（如手机微信扫码登录/支付、短信验证码、物理外设确认）时，严禁让 Worker 死等直至租约超时被错误回收，必须使用**挂起 → 冻结倒计时 → 人工介入 → 恢复续期**协议：
+**准入红线（422 硬门禁）**：仅当“测试程序在受控环境主动发起实时入口（如二维码）+ 人类只做外部授权/支付配合（白名单：`login` / `payment` / `auth_challenge`）+ 测试执行器后续自动采集日志与真值校验”同时满足时，才允许调用 `pause_test_execution_for_human` 进入《待人工配合》队列。**严禁**以 `device_verify` / `custom` 或其他名义将“真人主观验证 / 外部真机装包手工验测”推入队列（服务端直接返回 `422 HUMAN_ACTION_TYPE_FORBIDDEN` / `HUMAN_VERIFICATION_FORBIDDEN`）；无法自动化完成的测试项应直接调用 `report_test_result` 上报 `warning` + 客观 `skip_reason` 跳过，并在测试单详情/报告的 `post_test_self_check`（「测后自验提醒（Warning 跳过项）」）中汇总。
+
+当合规的外部授权/支付配合触发时，严禁让 Worker 死等直至租约超时被错误回收，必须使用**挂起 → 冻结倒计时 → 人工配合 → 恢复续期 → 自动采日志验真**协议：
 
 #### A. 执行项状态流转图与人工协同时序图
 

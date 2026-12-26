@@ -721,7 +721,7 @@ export function TestHubView({
                       有 {runStats.waitingHumanRuns.length} 条测试运行正在等待老板人工配合（倒计时已暂停）
                     </div>
                     <div className="text-[11px] text-amber-200/85 mt-0.5">
-                      可进入「待人工配合队列」集中扫码签核，或点击对应单号直达流水线
+                      可进入「待人工配合队列」完成测试主导的外部授权/支付配合，或点击对应单号直达流水线
                     </div>
                   </div>
                 </div>
@@ -1026,6 +1026,16 @@ export function TestHubView({
                               >
                                 <Hand className="w-3 h-3" />
                                 待人工配合 ({waitingHumanCnt})
+                              </span>
+                            )}
+
+                            {warnCnt > 0 && (
+                              <span
+                                data-testid={`run-card-self-check-${run.test_task_id}`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/18 border border-amber-400/50 text-[11px] font-semibold text-amber-200"
+                              >
+                                <AlertTriangle className="w-3 h-3" />
+                                测后自验提醒 ({warnCnt})
                               </span>
                             )}
 

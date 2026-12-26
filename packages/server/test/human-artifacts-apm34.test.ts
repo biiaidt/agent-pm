@@ -265,7 +265,7 @@ describe('APM-34: Human Queue Artifact Metadata & Categorized Rendering (AC-1 ~ 
       );
       assert.equal(pause1.status, 200);
 
-      // Scenario 2: Text only (exact TR-SV-47 regression)
+      // Scenario 2: Text only (exact TR-SV-47 regression for text attachment rendering)
       const exec2 = execByKey.get('c2-text-only')!;
       const gestureGuideText =
         'Android 返回手势与安全区实测指引\n1. 从屏幕左侧边缘向右滑动触发系统返回\n2. 确认底部导航安全区不遮挡主操作按钮';
@@ -283,8 +283,8 @@ describe('APM-34: Human Queue Artifact Metadata & Categorized Rendering (AC-1 ~ 
         env.workerToken,
         {
           human_stage: 'awaiting_action',
-          human_action_type: 'device_verify',
-          instruction_for_human: '请展开阅读 android-gesture-guide.txt 并执行真机手势验证',
+          human_action_type: 'auth_challenge',
+          instruction_for_human: '请展开阅读 android-gesture-guide.txt 并完成外部风控授权校验',
           artifact_ids: [txtArt.id],
         },
       );
@@ -344,8 +344,8 @@ describe('APM-34: Human Queue Artifact Metadata & Categorized Rendering (AC-1 ~ 
         env.workerToken,
         {
           human_stage: 'awaiting_action',
-          human_action_type: 'device_verify',
-          instruction_for_human: '请下载 APK 安装包到测试机完成安装核验',
+          human_action_type: 'auth_challenge',
+          instruction_for_human: '请查阅受控沙箱导出的授权诊断附件并完成外部二次认证',
           artifact_ids: [apkArt.id, zipArt.id],
         },
       );

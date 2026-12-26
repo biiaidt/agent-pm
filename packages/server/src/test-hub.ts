@@ -109,13 +109,21 @@ import {
 } from './service.js';
 import {
   addCheckpointStats,
+  assertActiveHumanActionTypeAllowed,
+  assertNoForbiddenHumanActionInRawPayload,
+  assertNoForbiddenManualVerificationText,
+  buildPostTestSelfCheckSummary,
   computeExecutionCheckpointSummary,
   deriveSuite,
   emptyCheckpointStats,
   isInsufficientObserved,
+  isInsufficientWarningReason,
+  mergePostTestSelfCheckSummaries,
+  validateCaseHumanAdmissionPolicy,
   validateCheckpointResultsForReport,
   validateCheckpoints,
   validateManualOrPartialCheckpointResults,
+  validateVariantHumanAdmissionPolicy,
   validateVariants,
 } from './test-hub-engine.js';
 
@@ -1162,9 +1170,11 @@ export class TestHubService {
   createSuite(projectId: string, input: unknown, actor: AuthActor): TestSuiteDTO {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
     assertProjectAccess(actor, projectId);
+    assertNoForbiddenHumanActionInRawPayload(input, 'create_test_suite');
     const data = parseOrThrow(CreateTestSuiteSchema, input);
     assertNoSecrets(data, 'test suite');
     validateVariants(data.variants);
+    validateVariantHumanAdmissionPolicy(data.variants);
     const now = nowIso();
     const id = crypto.randomUUID();
     withImmediateTransaction(this.db, () => {
@@ -1205,10 +1215,12 @@ export class TestHubService {
 
   updateSuite(suiteId: string, input: unknown, actor: AuthActor): TestSuiteDTO {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    assertNoForbiddenHumanActionInRawPayload(input, 'update_test_suite');
     const data = parseOrThrow(UpdateTestSuiteSchema, input);
     assertNoSecrets(data, 'test suite');
     if (data.variants !== undefined) {
       validateVariants(data.variants);
+      validateVariantHumanAdmissionPolicy(data.variants);
     }
     const row = this.requireSuiteRow(suiteId);
     assertProjectAccess(actor, String(row.project_id));
@@ -1350,9 +1362,11 @@ export class TestHubService {
 
   createCase(stageId: string, input: unknown, actor: AuthActor): TestCaseDTO {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    assertNoForbiddenHumanActionInRawPayload(input, 'create_test_case');
     const data = parseOrThrow(CreateTestCaseSchema, input);
     assertNoSecrets(data, 'test case');
     const checkpoints = validateCheckpoints(data.checkpoints, data.case_key);
+    validateCaseHumanAdmissionPolicy({ ...data, checkpoints });
     const stage = this.requireStageRow(stageId);
     assertProjectAccess(actor, String(stage.project_id));
     const now = nowIso();
@@ -1415,6 +1429,7 @@ export class TestHubService {
 
   updateCase(caseId: string, input: unknown, actor: AuthActor): TestCaseDTO {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can modify test suites');
+    assertNoForbiddenHumanActionInRawPayload(input, 'update_test_case');
     const data = parseOrThrow(UpdateTestCaseSchema, input);
     assertNoSecrets(data, 'test case');
     const row = this.requireCaseRow(caseId);
@@ -1424,6 +1439,15 @@ export class TestHubService {
       data.checkpoints !== undefined
         ? validateCheckpoints(data.checkpoints, cur.case_key)
         : cur.checkpoints;
+    validateCaseHumanAdmissionPolicy({
+      case_key: cur.case_key,
+      title: data.title ?? cur.title,
+      feature_tags: data.feature_tags ?? cur.feature_tags,
+      required_capabilities: data.required_capabilities ?? cur.required_capabilities,
+      instructions: data.instructions ?? cur.instructions,
+      human_action_type: data.human_action_type ?? undefined,
+      checkpoints: nextCheckpoints,
+    });
     const now = nowIso();
     withImmediateTransaction(this.db, () => {
       this.db
@@ -1483,6 +1507,7 @@ export class TestHubService {
   } {
     assertRole(actor, TEMPLATE_WRITE_ROLES, 'Only admin or orchestrator can import test suites');
     assertProjectAccess(actor, projectId);
+    assertNoForbiddenHumanActionInRawPayload(input, 'import_test_suites');
     const data = parseOrThrow(ImportTestSuitesSchema, input);
     assertNoSecrets(data, 'test suite import');
 
@@ -1494,6 +1519,7 @@ export class TestHubService {
       }
       suiteKeys.add(s.suite_key);
       validateVariants(s.variants ?? []);
+      validateVariantHumanAdmissionPolicy(s.variants ?? []);
       const stageKeys = new Set<string>();
       const caseKeys = new Set<string>();
       for (const st of s.stages) {
@@ -1507,7 +1533,8 @@ export class TestHubService {
             throw new HttpError(400, 'DUPLICATE_KEY', `Duplicate case_key "${c.case_key}" in suite "${s.suite_key}"`);
           }
           caseKeys.add(c.case_key);
-          validateCheckpoints(c.checkpoints ?? [], c.case_key);
+          const validatedCps = validateCheckpoints(c.checkpoints ?? [], c.case_key);
+          validateCaseHumanAdmissionPolicy({ ...c, checkpoints: validatedCps });
         }
       }
     }
@@ -2971,6 +2998,7 @@ export class TestHubService {
           release_qualified: st.release_qualified,
           failed_executions: failedExecutions,
           warnings_summary: st.warnings_summary,
+          post_test_self_check: st.post_test_self_check,
         };
       });
 
@@ -2991,6 +3019,7 @@ export class TestHubService {
         latest_artifact: latestRoundNode.run.artifact,
         release_qualified: latestRoundNode.release_qualified,
         warnings_summary: latestRoundNode.warnings_summary,
+        post_test_self_check: latestRoundNode.post_test_self_check,
         linked_tasks: chainLinkedTasks,
         all_linked_tasks_resolved: chainLinkedTasks.every((t) => t.status === 'done'),
         unlinked_failed_count: unlinkedFailedCount,
@@ -3019,6 +3048,9 @@ export class TestHubService {
       latest_status: primary?.latest_status ?? null,
       release_qualified: lineages.length > 0 && lineages.every((l) => l.release_qualified),
       warnings_summary: lineages.flatMap((l) => l.warnings_summary),
+      post_test_self_check: mergePostTestSelfCheckSummaries(
+        lineages.map((l) => l.post_test_self_check),
+      ),
       linked_tasks: Array.from(allTasksMap.values()),
       rounds: primary?.rounds ?? [],
       lineages,
@@ -3153,6 +3185,18 @@ export class TestHubService {
             case_key: e.case_key,
             title: e.title,
             summary: e.summary,
+            skip_reason: e.skip_reason,
+            variant_key: baseRun.variant_key,
+            spec_ref: baseRun.spec_ref,
+            channel: baseRun.artifact.channel ?? null,
+            feature_tags: e.snapshot.feature_tags ?? [],
+            warning_checkpoints: e.warning_checkpoints.map((wc) => ({
+              checkpoint_key: wc.checkpoint_key,
+              checkpoint_title: wc.checkpoint_title,
+              observed: wc.observed,
+              skip_reason: wc.skip_reason ?? null,
+              required: wc.required,
+            })),
             inherited: e.inherited,
           });
         }
@@ -3224,11 +3268,40 @@ export class TestHubService {
     const total = stages.reduce((n, s) => n + s.counts.total, 0);
     const run = toTestRunDTO(runRow, warnings, { ...totals, total }, artifacts.length);
     const finished = totals.passed + totals.warning + totals.failed + totals.skipped;
+    const postTestSelfCheck = buildPostTestSelfCheckSummary({
+      test_task_id: run.test_task_id,
+      round: run.round,
+      variant_key: run.variant_key,
+      spec_ref: run.spec_ref,
+      channel: run.artifact.channel ?? null,
+      entries: stages.flatMap((st) =>
+        st.executions.map((e) => ({
+          execution_id: e.id,
+          stage_key: e.stage_key,
+          stage_name: st.name,
+          case_key: e.case_key,
+          case_title: e.title,
+          status: e.status,
+          summary: e.summary,
+          skip_reason: e.skip_reason,
+          feature_tags: e.snapshot.feature_tags ?? [],
+          inherited: e.inherited,
+          artifact_urls: Array.from(
+            new Set([
+              ...e.artifact_ids.map((id) => `/api/test-artifacts/${id}`),
+              ...(artifactUrlsByExecId.get(e.id) ?? []),
+            ]),
+          ),
+          warning_checkpoints: e.warning_checkpoints,
+        })),
+      ),
+    });
     return {
       generated_at: new Date(nowMs).toISOString(),
       run,
       release_qualified: run.release_qualified,
       warnings_summary: run.warnings_summary,
+      post_test_self_check: postTestSelfCheck,
       checkpoint_stats: runCheckpointStats,
       failed_checkpoints: runFailedCheckpoints,
       warning_checkpoints: runWarningCheckpoints,
@@ -3289,11 +3362,17 @@ export class TestHubService {
       return;
     }
 
+    const runArtifact = parseJson<TestBuildArtifact>(run.artifact_json, { version: '', commits: [] });
+    const runVariantKey =
+      run.variant_key === null || run.variant_key === undefined ? null : String(run.variant_key);
+    const runSpecRef =
+      run.spec_ref === null || run.spec_ref === undefined ? null : String(run.spec_ref);
     const warningsSummary: TestWarningSummaryItem[] = [];
     for (const b of bundles) {
       const stageName = String(b.stage.name);
       for (const e of b.execs) {
         if (String(e.status) === 'warning') {
+          const dto = toExecutionDTO(e, String(run.test_task_id), Date.parse(now), stageName);
           warningsSummary.push({
             execution_id: String(e.id),
             stage_key: b.stage_key,
@@ -3301,6 +3380,18 @@ export class TestHubService {
             case_key: String(e.case_key),
             title: String(e.title),
             summary: e.summary === null ? null : String(e.summary),
+            skip_reason: dto.skip_reason,
+            variant_key: runVariantKey,
+            spec_ref: runSpecRef,
+            channel: runArtifact.channel ?? null,
+            feature_tags: dto.snapshot.feature_tags ?? [],
+            warning_checkpoints: dto.warning_checkpoints.map((wc) => ({
+              checkpoint_key: wc.checkpoint_key,
+              checkpoint_title: wc.checkpoint_title,
+              observed: wc.observed,
+              skip_reason: wc.skip_reason ?? null,
+              required: wc.required,
+            })),
             inherited: intToBool(e.inherited),
           });
         }
@@ -4037,8 +4128,15 @@ export class TestHubService {
     actor: AuthActor,
   ): { execution: TestExecutionDTO; run_status: TestRunStatus } {
     assertRole(actor, AGENT_ROLES, 'Role is not permitted to pause test executions for human action');
+    // APM-38 AC-1: Enforce strict 422 admission gate BEFORE Zod parsing so forbidden
+    // human_action_type (e.g. `device_verify`, `custom`) always returns 422 with clear guidance.
+    assertNoForbiddenHumanActionInRawPayload(input, 'pause_test_execution_for_human');
     const data = parseOrThrow(PauseTestExecutionForHumanSchema, input);
     assertNoSecrets(data, 'pause test execution for human');
+    assertNoForbiddenManualVerificationText(
+      [data.instruction_for_human, data.operation_guide],
+      'pause_test_execution_for_human',
+    );
     const initial = this.requireExecutionRow(executionId);
     assertProjectAccess(actor, String(initial.project_id));
 
@@ -4134,6 +4232,11 @@ export class TestHubService {
           : isAlreadyWaiting && e.human_action_type !== null && e.human_action_type !== undefined
             ? String(e.human_action_type)
             : null;
+      // APM-38 AC-1: Even when updating an already-waiting legacy execution, refuse keeping
+      // forbidden legacy action types (device_verify / custom) active in the queue.
+      if (nextActionType !== null) {
+        assertActiveHumanActionTypeAllowed(nextActionType, 'pause_test_execution_for_human');
+      }
 
       if (isAlreadyWaiting) {
         const existingWaitArtifacts = parseJson<string[]>(e.waiting_artifact_ids_json, []);
@@ -5260,7 +5363,8 @@ export class TestHubService {
         });
       }
 
-      // APM-13 AC-3: Enforce strict 422 anti-skip checkpoint gate when applicable checkpoints exist
+      // APM-13 AC-3 & APM-38 AC-2: Enforce strict 422 anti-skip checkpoint gate when applicable
+      // checkpoints exist, while supporting concrete environment-restricted `warning` skips.
       const validatedCheckpointResults = validateCheckpointResultsForReport({
         frozenCheckpoints,
         submittedResults: data.checkpoint_results,
@@ -5268,6 +5372,46 @@ export class TestHubService {
         topLevelResult: data.result,
         validArtifactIds: validArtifactSet,
       });
+
+      // APM-38 AC-2: Prevent perfunctory empty-talk warning reports at top level as well
+      const explicitSkipReason = (data.skip_reason ?? '').trim();
+      if (data.result === 'warning') {
+        const cpSkipReasons = validatedCheckpointResults
+          .filter((r) => r.status === 'warning')
+          .map((r) => (r.skip_reason ?? '').trim() || (r.observed ?? '').trim())
+          .filter((s) => s.length > 0);
+        const topReasonCandidate = explicitSkipReason || data.summary.trim();
+        const topCheck = isInsufficientWarningReason(topReasonCandidate);
+        const hasConcreteCpReason = cpSkipReasons.some(
+          (r) => !isInsufficientWarningReason(r).insufficient,
+        );
+        if (topCheck.insufficient && !hasConcreteCpReason) {
+          throw new HttpError(
+            422,
+            'WARNING_REASON_INSUFFICIENT',
+            `Warning 上报说明过于敷衍或为空：${topCheck.reason}。请通过 skip_reason 或 summary 写明具体受限环境与客观原因（例如：iOS 模拟器无微信且不能安装，跳过原生微信登录自动化）。`,
+            {
+              summary: data.summary,
+              skip_reason: explicitSkipReason || null,
+            },
+          );
+        }
+      }
+
+      const derivedWarningSkipReason =
+        data.result === 'warning'
+          ? explicitSkipReason ||
+            Array.from(
+              new Set(
+                validatedCheckpointResults
+                  .filter((r) => r.status === 'warning' && (r.skip_reason ?? '').trim().length > 0)
+                  .map((r) => (r.skip_reason ?? '').trim()),
+              ),
+            )
+              .join('；')
+              .slice(0, 2000) ||
+            null
+          : null;
 
       const allBoundArtifactIds = Array.from(
         new Set([
@@ -5283,7 +5427,7 @@ export class TestHubService {
       }
       this.db
         .prepare(
-          `UPDATE test_executions SET status = ?, result = ?, summary = ?, error_detail = ?, metrics_json = ?,
+          `UPDATE test_executions SET status = ?, result = ?, summary = ?, skip_reason = COALESCE(?, skip_reason), error_detail = ?, metrics_json = ?,
              artifact_ids_json = ?, checkpoint_results_json = ?, finished_at = ?, updated_at = ?
            WHERE id = ? AND status = 'running'`,
         )
@@ -5291,6 +5435,7 @@ export class TestHubService {
           data.result,
           data.result,
           data.summary,
+          derivedWarningSkipReason,
           data.error_detail ?? null,
           data.metrics ? JSON.stringify(data.metrics) : null,
           JSON.stringify(allBoundArtifactIds),
