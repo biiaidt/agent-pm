@@ -351,8 +351,8 @@ export function SubmissionsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 w-full sm:w-auto">
-            <div className="relative flex-1 sm:w-56 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 min-w-[140px] sm:w-56">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 md:left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
@@ -372,8 +372,9 @@ export function SubmissionsView({
             </button>
             <button
               type="button"
+              data-testid="submissions-submit-issue-btn"
               onClick={onOpenSubmitModal}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 py-2 md:py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 active:bg-sky-300 text-slate-950 font-semibold text-xs transition cursor-pointer shrink-0 whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" />
               提交问题
@@ -445,8 +446,9 @@ export function SubmissionsView({
             </p>
             <button
               type="button"
+              data-testid="submissions-empty-submit-issue-btn"
               onClick={onOpenSubmitModal}
-              className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
+              className="mt-4 inline-flex items-center justify-center gap-1.5 min-h-[44px] md:min-h-0 px-4 md:px-3.5 py-2 md:py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
               提交问题
