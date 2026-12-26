@@ -128,10 +128,7 @@ export default function App() {
     getInitialExpandedGroups(initialRoute),
   );
   const lastProductSubLeafRef = useRef<ProductSubNavLeafId>(
-    initialProductNav === 'device_test' ||
-      initialProductNav === 'submissions' ||
-      initialProductNav === 'users' ||
-      initialProductNav === 'tokens'
+    initialProductNav === 'device_test' || initialProductNav === 'submissions'
       ? initialProductNav
       : 'cockpit',
   );
@@ -170,7 +167,6 @@ export default function App() {
   const projectDataSeqRef = useRef(0);
 
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
-  const desktopUserMenuRef = useRef<HTMLDivElement | null>(null);
   const mobileUserMenuRef = useRef<HTMLDivElement | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
   const [showSubmitIssue, setShowSubmitIssue] = useState(false);
@@ -233,9 +229,7 @@ export default function App() {
           if (
             guardedNav === 'cockpit' ||
             guardedNav === 'device_test' ||
-            guardedNav === 'submissions' ||
-            guardedNav === 'users' ||
-            guardedNav === 'tokens'
+            guardedNav === 'submissions'
           ) {
             lastProductSubLeafRef.current = guardedNav;
           }
@@ -288,7 +282,6 @@ export default function App() {
     function handlePointerDown(e: MouseEvent) {
       const target = e.target as Node | null;
       if (!target) return;
-      if (desktopUserMenuRef.current?.contains(target)) return;
       if (mobileUserMenuRef.current?.contains(target)) return;
       setUserMenuOpen(false);
     }
@@ -328,6 +321,10 @@ export default function App() {
       document.title = 'Agent PM · 项目知识库';
     } else if (productNav === 'pipelines') {
       document.title = 'Agent PM · 流程记忆池';
+    } else if (productNav === 'users') {
+      document.title = 'Agent PM · 成员管理';
+    } else if (productNav === 'tokens') {
+      document.title = 'Agent PM · 接入与 Token';
     } else {
       document.title = 'Agent PM · 产品研发台';
     }
@@ -356,9 +353,7 @@ export default function App() {
       if (
         target === 'cockpit' ||
         target === 'device_test' ||
-        target === 'submissions' ||
-        target === 'users' ||
-        target === 'tokens'
+        target === 'submissions'
       ) {
         lastProductSubLeafRef.current = target;
       }
@@ -1166,42 +1161,6 @@ export default function App() {
                     </span>
                   )}
                 </button>
-
-                {isAdmin && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="nav-users-btn"
-                      data-nav-leaf="users"
-                      aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
-                      onClick={() => navigateProductNav('users')}
-                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                        activeNavLeaf === 'users'
-                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
-                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-                      }`}
-                    >
-                      <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span className="whitespace-nowrap">成员管理</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="nav-tokens-btn"
-                      data-nav-leaf="tokens"
-                      aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
-                      onClick={() => navigateProductNav('tokens')}
-                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                        activeNavLeaf === 'tokens'
-                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
-                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-                      }`}
-                    >
-                      <KeyRound className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                      <span className="whitespace-nowrap">接入与 Token</span>
-                    </button>
-                  </>
-                )}
               </div>
             )}
           </div>
@@ -1353,16 +1312,75 @@ export default function App() {
           </div>
         </nav>
 
-        {/* User Footer / Personal Menu */}
-        <div className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-xs font-medium text-slate-200 truncate">
-                {userName || '管理员'}
+        {/* Bottom-Left Fixed Footer: System Admin Entries (admin-only) + User Info (APM-37) */}
+        <div
+          data-testid="sidebar-footer"
+          className="shrink-0 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] bg-[#0f141d] space-y-2"
+        >
+          {isAdmin && (
+            <div
+              data-testid="sidebar-admin-nav"
+              aria-label="系统管理"
+              className="space-y-1 pb-2 border-b border-[#232c3d]/70"
+            >
+              <button
+                type="button"
+                data-testid="nav-users-btn"
+                data-nav-leaf="users"
+                data-nav-region="sidebar-footer"
+                aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
+                onClick={() => navigateProductNav('users')}
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                  activeNavLeaf === 'users'
+                    ? 'bg-emerald-500/18 text-emerald-100 border border-emerald-400/50'
+                    : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                }`}
+              >
+                <Users className="w-4 h-4 md:w-3.5 md:h-3.5 text-emerald-400 shrink-0" />
+                <span className="whitespace-nowrap">成员管理</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="nav-tokens-btn"
+                data-nav-leaf="tokens"
+                data-nav-region="sidebar-footer"
+                aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
+                onClick={() => navigateProductNav('tokens')}
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                  activeNavLeaf === 'tokens'
+                    ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
+                    : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                }`}
+              >
+                <KeyRound className="w-4 h-4 md:w-3.5 md:h-3.5 text-cyan-400 shrink-0" />
+                <span className="whitespace-nowrap">接入与 Token</span>
+              </button>
+            </div>
+          )}
+
+          <div
+            data-testid="sidebar-user-section"
+            className="flex items-center justify-between gap-2 px-1"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-full bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
+                <UserCircle2 className="w-4 h-4 text-sky-400" />
               </div>
-              <div className="text-[10px] font-mono text-slate-500 truncate">
-                {currentUsername ? `@${currentUsername} · ` : ''}
-                {roleLabel}
+              <div className="min-w-0">
+                <div
+                  data-testid="sidebar-user-name"
+                  className="text-xs font-medium text-slate-200 truncate"
+                >
+                  {userName || '管理员'}
+                </div>
+                <div
+                  data-testid="sidebar-user-role"
+                  className="text-[10px] font-mono text-slate-500 truncate"
+                >
+                  {currentUsername ? `@${currentUsername} · ` : ''}
+                  {roleLabel}
+                </div>
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
@@ -1526,40 +1544,6 @@ export default function App() {
                     </span>
                   )}
                 </button>
-
-                {isAdmin && (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="mobile-subnav-users"
-                      aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
-                      onClick={() => navigateProductNav('users')}
-                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
-                        activeNavLeaf === 'users'
-                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
-                          : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
-                      }`}
-                    >
-                      <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>成员管理</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="mobile-subnav-tokens"
-                      aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
-                      onClick={() => navigateProductNav('tokens')}
-                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
-                        activeNavLeaf === 'tokens'
-                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
-                          : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
-                      }`}
-                    >
-                      <KeyRound className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-                      <span>接入与 Token</span>
-                    </button>
-                  </>
-                )}
               </>
             ) : (
               <>
@@ -1629,7 +1613,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Desktop Slim Top Bar (>= md) — ZERO Submit Issue CTA, ZERO Workbench Switcher Tabs */}
+        {/* Desktop Slim Top Bar (>= md) — Clean Title Only (Zero Duplicate User Entry / Submit CTA / Workbench Switcher) */}
         <header
           data-testid="desktop-top-bar"
           className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4"
@@ -1643,27 +1627,6 @@ export default function App() {
                 {activeProject.key_prefix}
               </span>
             )}
-          </div>
-
-          <div ref={desktopUserMenuRef} className="relative shrink-0">
-            <button
-              type="button"
-              data-testid="desktop-user-menu-btn"
-              aria-haspopup="menu"
-              aria-expanded={userMenuOpen}
-              onClick={() => setUserMenuOpen((prev) => !prev)}
-              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#11161f] hover:bg-[#161c28] border border-[#232c3d] text-xs text-slate-200 cursor-pointer whitespace-nowrap"
-            >
-              <UserCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
-              <span className="font-medium max-w-[120px] truncate">
-                {userName || '管理员'}
-              </span>
-              <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[#0b0e14] border border-[#232c3d] text-slate-400">
-                {roleLabel}
-              </span>
-              <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            </button>
-            {renderCompactUserMenuPopover('desktop-user-menu-popover')}
           </div>
         </header>
 

@@ -13,11 +13,13 @@ import {
   parseAppRoute,
 } from '../../web/src/routing.js';
 import {
+  FOOTER_ADMIN_NAV_ITEMS,
   TOP_LEVEL_NAV_MODULES,
   computeMobileBottomTestHubBadge,
   computeTestHubHumanBadgePlacement,
   getInitialExpandedGroups,
   getProductNavFromRoute,
+  getVisibleFooterAdminNavItems,
   getVisibleProductSubItems,
   reconcileExpandedGroupsOnLeaf,
   resolveActiveNavLeaf,
@@ -205,19 +207,20 @@ describe('APM-36: Unified 4-module navigation layout, routing & mutually-exclusi
     assert.equal(computeMobileBottomTestHubBadge(0, false), 0);
   });
 
-  it('5. RBAC product sub-item visibility hides admin-only items from member role', () => {
+  it('5. RBAC visibility keeps Product Workbench pure and isolates admin-only footer entries from member role (APM-37)', () => {
     assert.deepEqual([...getVisibleProductSubItems(true)], [
       'cockpit',
       'device_test',
       'submissions',
-      'users',
-      'tokens',
     ]);
     assert.deepEqual([...getVisibleProductSubItems(false)], [
       'cockpit',
       'device_test',
       'submissions',
     ]);
+    assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens']);
+    assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens']);
+    assert.deepEqual([...getVisibleFooterAdminNavItems(false)], []);
   });
 
   it('6. server SPA fallback serves index.html for /knowledge, /pipelines & all Product/Test Hub routes while blocking /api* and /mcp*', async () => {
