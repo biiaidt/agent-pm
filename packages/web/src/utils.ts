@@ -8,6 +8,7 @@ import type {
   HumanActionType,
   HumanStage,
   HumanVerification,
+  HumanWebhookDeliveryStatus,
   MeasurementCheckOutcome,
   RedactionReason,
   ReproGateState,
@@ -809,6 +810,89 @@ export function formatLeaseSeconds(seconds: number | null | undefined): string {
   if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(rem).padStart(2, '0')}s`;
   if (m > 0) return `${m}m ${String(rem).padStart(2, '0')}s`;
   return `${rem}s`;
+}
+
+export const HUMAN_WEBHOOK_STATUS_META: Record<
+  HumanWebhookDeliveryStatus,
+  {
+    badgeLabel: string;
+    headlinePrefix: string;
+    helperText: string;
+    text: string;
+    bg: string;
+    border: string;
+    dot: string;
+  }
+> = {
+  delivered: {
+    badgeLabel: 'Webhook 已送达',
+    headlinePrefix: '已触发执行器唤醒',
+    helperText:
+      '后端已通过 Webhook 秒级通知执行器，正在启动环境并实时生成最新二维码/实操画面（每 2 秒自动轮询更新）。',
+    text: 'text-emerald-200',
+    bg: 'bg-emerald-500/18',
+    border: 'border-emerald-400/50',
+    dot: 'bg-emerald-400',
+  },
+  pending: {
+    badgeLabel: 'Webhook 推送中',
+    headlinePrefix: '已触发执行器唤醒',
+    helperText:
+      '正在通过 Webhook 秒级唤起执行器并准备实时画面，请稍候（每 2 秒自动轮询更新）。',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/20',
+    border: 'border-sky-400/55',
+    dot: 'bg-sky-400',
+  },
+  deduped: {
+    badgeLabel: 'Webhook 已触发（幂等复用）',
+    headlinePrefix: '已触发执行器唤醒',
+    helperText:
+      '短窗口内已触发过执行器唤醒（幂等去重保护），正在等待执行器拉起画面（每 2 秒自动轮询更新）。',
+    text: 'text-sky-200',
+    bg: 'bg-sky-500/18',
+    border: 'border-sky-400/50',
+    dot: 'bg-sky-400',
+  },
+  not_configured: {
+    badgeLabel: '未配置 Webhook · 等待巡检兜底',
+    headlinePrefix: '等待执行器接单（巡检兜底中）',
+    helperText:
+      '当前未配置秒级 Webhook，状态已落库并纳入巡检兜底队列，执行器将在下一次巡检自动接单拉起画面。',
+    text: 'text-amber-200',
+    bg: 'bg-amber-500/18',
+    border: 'border-amber-400/50',
+    dot: 'bg-amber-400',
+  },
+  failed: {
+    badgeLabel: 'Webhook 推送异常 · 已切兜底',
+    headlinePrefix: '已尝试触发执行器唤醒（已切巡检兜底）',
+    helperText:
+      '秒级 Webhook 推送异常，但不影响任务状态落库；系统已自动切入巡检兜底通道等待执行器接单。',
+    text: 'text-rose-200',
+    bg: 'bg-rose-500/18',
+    border: 'border-rose-400/55',
+    dot: 'bg-rose-400',
+  },
+};
+
+export function formatElapsedClock(
+  startIso: string | null | undefined,
+  nowMs: number = Date.now(),
+): string {
+  if (!startIso) return '00:00';
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return '00:00';
+  const totalSeconds = Math.max(0, Math.floor((nowMs - startMs) / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mm = String(minutes).padStart(2, '0');
+  const ss = String(seconds).padStart(2, '0');
+  if (hours > 0) {
+    return `${String(hours).padStart(2, '0')}:${mm}:${ss}`;
+  }
+  return `${mm}:${ss}`;
 }
 
 export function formatDurationBetween(

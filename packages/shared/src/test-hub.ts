@@ -62,6 +62,126 @@ export type HumanActionType = z.infer<typeof HumanActionTypeSchema>;
 export const HumanOutcomeSchema = z.enum(['passed', 'failed']);
 export type HumanOutcome = z.infer<typeof HumanOutcomeSchema>;
 
+export const HumanExecutionWebhookEventTypeSchema = z.enum([
+  'human_execution.started',
+  'human_execution.refresh_requested',
+  'human_execution.resumed',
+]);
+export type HumanExecutionWebhookEventType = z.infer<typeof HumanExecutionWebhookEventTypeSchema>;
+
+export const HumanWebhookDeliveryStatusSchema = z.enum([
+  'not_configured',
+  'pending',
+  'delivered',
+  'failed',
+  'deduped',
+]);
+export type HumanWebhookDeliveryStatus = z.infer<typeof HumanWebhookDeliveryStatusSchema>;
+
+export const HumanWebhookConfigSourceSchema = z.enum([
+  'project_db',
+  'global_db',
+  'env',
+  'none',
+]);
+export type HumanWebhookConfigSource = z.infer<typeof HumanWebhookConfigSourceSchema>;
+
+const HttpWebhookUrlSchema = z
+  .string()
+  .trim()
+  .max(2000)
+  .refine((val) => {
+    if (val === '') return true;
+    try {
+      const parsed = new URL(val);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'Webhook url must be a valid http:// or https:// URL');
+
+export const UpsertHumanWebhookConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  url: HttpWebhookUrlSchema.default(''),
+  token: z.string().max(2000).optional(),
+  clear_token: z.boolean().optional(),
+  headers: z
+    .record(z.string().trim().min(1).max(120), z.string().max(4000))
+    .optional(),
+  clear_headers: z.boolean().optional(),
+  timeout_ms: z.number().int().min(100).max(5000).optional(),
+  dedupe_window_ms: z.number().int().min(0).max(60000).optional(),
+});
+export type UpsertHumanWebhookConfigInput = z.infer<typeof UpsertHumanWebhookConfigSchema>;
+
+export interface HumanExecutionWebhookPayload {
+  event_type: HumanExecutionWebhookEventType;
+  event_id: string;
+  event_key: string;
+  project_id: string;
+  project_name?: string;
+  test_task_id: string | null;
+  test_run_id: string;
+  execution_id: string;
+  case_key: string;
+  case_title?: string;
+  stage_key?: string;
+  stage_name?: string;
+  human_stage: HumanStage | 'resumed';
+  triggered_at: string;
+  human_action?: HumanActionType | null;
+  human_action_type?: HumanActionType | null;
+  human_outcome?: HumanOutcome | null;
+  human_response_note?: string | null;
+  refresh_count?: number;
+  refresh_note?: string | null;
+  checkpoint_key?: string | null;
+  batch_size?: number;
+  batch_execution_ids?: string[];
+  actor_role?: string;
+  actor_name?: string;
+}
+
+export interface HumanWebhookConfigDTO {
+  scope: 'global' | 'project';
+  project_id: string | null;
+  enabled: boolean;
+  url: string | null;
+  has_token: boolean;
+  token_preview: string | null;
+  header_names: string[];
+  timeout_ms: number;
+  dedupe_window_ms: number;
+  source: HumanWebhookConfigSource;
+  updated_by_role: string | null;
+  updated_by_name: string | null;
+  updated_at: string | null;
+}
+
+export interface HumanWebhookDeliveryDTO {
+  id: string;
+  event_id: string;
+  event_key: string;
+  event_type: HumanExecutionWebhookEventType;
+  project_id: string;
+  test_task_id: string | null;
+  test_run_id: string;
+  execution_id: string;
+  case_key: string;
+  human_stage: HumanStage | 'resumed';
+  target_url: string | null;
+  config_source: HumanWebhookConfigSource;
+  status: HumanWebhookDeliveryStatus;
+  http_status: number | null;
+  duration_ms: number | null;
+  error_message: string | null;
+  payload: HumanExecutionWebhookPayload;
+  triggered_at: string;
+  dispatched_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+}
+
 export const TestExecutionStatusSchema = z.enum([
   'pending',
   'running',
@@ -746,12 +866,18 @@ export interface WaitingHumanExecutionDTO {
   human_refresh_count: number;
   paused_at: string | null;
   human_started_at: string | null;
+  human_refresh_requested_at?: string | null;
   human_outcome: HumanOutcome | null;
   human_revoked_at: string | null;
   human_revoked_reason: string | null;
   remaining_lease_seconds: number | null;
   variant_key: string | null;
   spec_ref: string | null;
+  webhook_status?: HumanWebhookDeliveryStatus | null;
+  webhook_event_type?: HumanExecutionWebhookEventType | null;
+  webhook_dispatched_at?: string | null;
+  webhook_last_http_status?: number | null;
+  webhook_last_error?: string | null;
 }
 
 export interface HumanQueueCounts {
@@ -936,12 +1062,18 @@ export interface TestExecutionDTO {
   human_action_type: HumanActionType | null;
   human_refresh_count: number;
   human_started_at: string | null;
+  human_refresh_requested_at?: string | null;
   human_outcome: HumanOutcome | null;
   human_revoked_at: string | null;
   human_revoked_reason: string | null;
   human_response_note: string | null;
   human_resumed: boolean;
   manual_checkpoint_results: TestCheckpointResultDTO[];
+  webhook_status?: HumanWebhookDeliveryStatus | null;
+  webhook_event_type?: HumanExecutionWebhookEventType | null;
+  webhook_dispatched_at?: string | null;
+  webhook_last_http_status?: number | null;
+  webhook_last_error?: string | null;
   is_stale?: boolean;
   lease_remaining_seconds?: number | null;
 }

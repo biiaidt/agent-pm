@@ -155,6 +155,19 @@ cp -R skills/agent-pm-ticket ~/.hermes/skills/productivity/
 
 > 请加载 `agent-pm` 和 `agent-pm-loop` 两个技能，针对项目 `scenevoca` 启动 30 秒巡检循环：自动读取态势、派发新子 Agent 自编译自测、核对 `transcript.jsonl` 做三轴证据审计（不审业务代码），审计通过自动放行至待真机试测队列；同时巡检 Test Hub 阻断测试与未建单失败项推进自动修复闭环；空闲轮次仅输出一行心跳。
 
+## 待人工配合秒级 Webhook 唤醒配置（APM-32）
+
+当待人工配合队列执行「开始任务」（`start_human_test_executions`）、「刷新二维码/画面」（`request_human_execution_refresh`）或「回传结果恢复」（`resume_test_execution_from_human`）成功落库后，服务端将**异步、非阻塞**向已配置的 Webhook URL 推送标准 JSON 载荷（含 `event_type`、`event_id`、`event_key`、`project_id`、`test_task_id`、`test_run_id`、`execution_id`、`case_key`、`human_stage`、`triggered_at`）：
+
+- **全局环境变量（默认兜底）**：
+  - `AGENTPM_HUMAN_WEBHOOK_URL`：接收端 HTTP/HTTPS URL
+  - `AGENTPM_HUMAN_WEBHOOK_TOKEN`：可选 Bearer Token（自动注入 `Authorization: Bearer <token>`）
+  - `AGENTPM_HUMAN_WEBHOOK_HEADERS_JSON`：可选附加请求头 JSON（如 `{"X-Webhook-Secret":"..."}`）
+  - `AGENTPM_HUMAN_WEBHOOK_TIMEOUT_MS`：单次推送超时（默认 `4500`，硬上限 `<= 5000`）
+  - `AGENTPM_HUMAN_WEBHOOK_DEDUPE_WINDOW_MS`：同事件幂等去重窗口（默认 `5000`，范围 `0..60000`）
+- **配置优先级**：项目级 DB 覆盖（`PUT /api/projects/:id/webhook-config`）> 全局 DB 覆盖（`PUT /api/webhooks/human-execution/config`）> 环境变量；查询接口仅返回脱敏状态（`has_token` / `token_preview` / `header_names`），严禁明文回显凭据。
+- **投递审计与兜底**：所有投递记录持久化于 `webhook_deliveries`（`GET /api/webhooks/human-execution/deliveries`），且推送状态/错误摘要实时暴露于 `get_human_test_queue` 与 `get_project_snapshot.waiting_human_executions`，单次推送超时或失败绝不影响核心状态机落库。
+
 ## 公网部署（Docker Compose + Nginx HTTPS）
 
 ```bash

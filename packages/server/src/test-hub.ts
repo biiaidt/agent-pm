@@ -38,11 +38,14 @@ import {
   type DerivedSuitePreviewDTO,
   type FrozenTestCheckpoint,
   type HumanActionType,
+  type HumanExecutionWebhookEventType,
+  type HumanExecutionWebhookPayload,
   type HumanOutcome,
   type HumanQueueCounts,
   type HumanQueueResponse,
   type HumanStage,
   type HumanVerification,
+  type HumanWebhookDeliveryStatus,
   type ImportTestSuiteInput,
   type LineageLinkedTaskDTO,
   type TaskStatus,
@@ -86,6 +89,7 @@ import { assertAndonNotActive } from './andon.js';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
 import { HttpError } from './errors.js';
+import type { HumanWebhookDispatcher } from './human-webhook.js';
 import {
   MAX_ARTIFACT_BYTES,
   addMinutes,
@@ -504,6 +508,10 @@ function toExecutionDTO(
       row.human_started_at === null || row.human_started_at === undefined
         ? null
         : String(row.human_started_at),
+    human_refresh_requested_at:
+      row.human_refresh_requested_at === null || row.human_refresh_requested_at === undefined
+        ? null
+        : String(row.human_refresh_requested_at),
     human_outcome:
       row.human_outcome === null || row.human_outcome === undefined
         ? null
@@ -522,6 +530,26 @@ function toExecutionDTO(
         : String(row.human_response_note),
     human_resumed: intToBool(row.human_resumed),
     manual_checkpoint_results: manualCheckpointResults,
+    webhook_status:
+      row.webhook_status === null || row.webhook_status === undefined
+        ? null
+        : (String(row.webhook_status) as HumanWebhookDeliveryStatus),
+    webhook_event_type:
+      row.webhook_event_type === null || row.webhook_event_type === undefined
+        ? null
+        : (String(row.webhook_event_type) as HumanExecutionWebhookEventType),
+    webhook_dispatched_at:
+      row.webhook_dispatched_at === null || row.webhook_dispatched_at === undefined
+        ? null
+        : String(row.webhook_dispatched_at),
+    webhook_last_http_status:
+      row.webhook_last_http_status === null || row.webhook_last_http_status === undefined
+        ? null
+        : Number(row.webhook_last_http_status),
+    webhook_last_error:
+      row.webhook_last_error === null || row.webhook_last_error === undefined
+        ? null
+        : String(row.webhook_last_error),
     is_stale: running && lease !== null && leaseMs < nowMs,
     lease_remaining_seconds: running && lease !== null
       ? Math.max(0, Math.floor((leaseMs - nowMs) / 1000))
@@ -732,6 +760,7 @@ export class TestHubService {
   constructor(
     public readonly db: Db,
     public readonly artifactsDir: string,
+    public readonly webhookDispatcher?: HumanWebhookDispatcher,
   ) {}
 
   // =================================================================
@@ -2805,12 +2834,18 @@ export class TestHubService {
             human_refresh_count: e.human_refresh_count,
             paused_at: e.paused_at,
             human_started_at: e.human_started_at,
+            human_refresh_requested_at: e.human_refresh_requested_at ?? null,
             human_outcome: e.human_outcome,
             human_revoked_at: e.human_revoked_at,
             human_revoked_reason: e.human_revoked_reason,
             remaining_lease_seconds: e.remaining_lease_seconds,
             variant_key: baseRun.variant_key,
             spec_ref: baseRun.spec_ref,
+            webhook_status: e.webhook_status ?? null,
+            webhook_event_type: e.webhook_event_type ?? null,
+            webhook_dispatched_at: e.webhook_dispatched_at ?? null,
+            webhook_last_http_status: e.webhook_last_http_status ?? null,
+            webhook_last_error: e.webhook_last_error ?? null,
           });
         }
         if (e.status === 'warning') {
@@ -3796,10 +3831,17 @@ export class TestHubService {
                  human_action_type = ?,
                  human_refresh_count = 0,
                  human_started_at = NULL,
+                 human_refresh_requested_at = NULL,
                  human_outcome = NULL,
                  human_revoked_at = NULL,
                  human_revoked_reason = NULL,
                  human_resumed = 0,
+                 webhook_status = NULL,
+                 webhook_event_type = NULL,
+                 webhook_event_id = NULL,
+                 webhook_dispatched_at = NULL,
+                 webhook_last_http_status = NULL,
+                 webhook_last_error = NULL,
                  updated_at = ?
              WHERE id = ? AND status = 'running'`,
           )
@@ -3879,7 +3921,7 @@ export class TestHubService {
     const data = parseOrThrow(StartHumanTestExecutionsSchema, input);
     const uniqueIds = Array.from(new Set(data.execution_ids));
 
-    return withImmediateTransaction(this.db, () => {
+    const txResult = withImmediateTransaction(this.db, () => {
       const now = nowIso();
       const nowMs = Date.parse(now);
       const targets: Array<{ e: Row; run: Row; projectName: string; stageName: string }> = [];
@@ -4007,12 +4049,18 @@ export class TestHubService {
           human_refresh_count: dto.human_refresh_count,
           paused_at: dto.paused_at,
           human_started_at: dto.human_started_at,
+          human_refresh_requested_at: dto.human_refresh_requested_at ?? null,
           human_outcome: dto.human_outcome,
           human_revoked_at: dto.human_revoked_at,
           human_revoked_reason: dto.human_revoked_reason,
           remaining_lease_seconds: dto.remaining_lease_seconds,
           variant_key: baseRun.variant_key,
           spec_ref: baseRun.spec_ref,
+          webhook_status: dto.webhook_status ?? null,
+          webhook_event_type: dto.webhook_event_type ?? null,
+          webhook_dispatched_at: dto.webhook_dispatched_at ?? null,
+          webhook_last_http_status: dto.webhook_last_http_status ?? null,
+          webhook_last_error: dto.webhook_last_error ?? null,
         });
       }
 
@@ -4024,8 +4072,62 @@ export class TestHubService {
         started_count: executions.length,
         executions,
         items,
+        triggeredAt: now,
       };
     });
+
+    // APM-32 AC-1/AC-2: Async non-blocking webhook dispatch AFTER DB commit.
+    if (this.webhookDispatcher) {
+      const batchExecutionIds = txResult.items.map((item) => item.execution_id);
+      for (let i = 0; i < txResult.items.length; i++) {
+        const item = txResult.items[i]!;
+        const execDto = txResult.executions[i]!;
+        const eventId = crypto.randomUUID();
+        const eventType: HumanExecutionWebhookEventType = 'human_execution.started';
+        const payload: HumanExecutionWebhookPayload = {
+          event_type: eventType,
+          event_id: eventId,
+          event_key: `${eventType}:${item.execution_id}:${item.checkpoint_key ?? 'default'}`,
+          project_id: item.project_id ?? execDto.project_id,
+          project_name: item.project_name,
+          test_task_id: item.test_task_id || null,
+          test_run_id: item.test_run_id,
+          execution_id: item.execution_id,
+          case_key: item.case_key,
+          case_title: item.case_title,
+          stage_key: item.stage_key,
+          stage_name: item.stage_name,
+          human_stage: 'starting',
+          triggered_at: txResult.triggeredAt,
+          human_action: item.human_action_type,
+          human_action_type: item.human_action_type,
+          checkpoint_key: item.checkpoint_key,
+          batch_size: batchExecutionIds.length,
+          batch_execution_ids: batchExecutionIds,
+          actor_role: actor.role,
+          actor_name: actor.name,
+        };
+        const dispatched = this.webhookDispatcher.dispatchHumanEvent(payload);
+        if (dispatched.status !== 'deduped') {
+          item.webhook_status = dispatched.status;
+          item.webhook_event_type = eventType;
+          item.webhook_dispatched_at = dispatched.dispatched_at;
+          item.webhook_last_http_status = null;
+          item.webhook_last_error = null;
+          execDto.webhook_status = dispatched.status;
+          execDto.webhook_event_type = eventType;
+          execDto.webhook_dispatched_at = dispatched.dispatched_at;
+          execDto.webhook_last_http_status = null;
+          execDto.webhook_last_error = null;
+        }
+      }
+    }
+
+    return {
+      started_count: txResult.started_count,
+      executions: txResult.executions,
+      items: txResult.items,
+    };
   }
 
   /**
@@ -4048,7 +4150,7 @@ export class TestHubService {
     const initial = this.requireExecutionRow(executionId);
     assertProjectAccess(actor, String(initial.project_id));
 
-    return withImmediateTransaction(this.db, () => {
+    const txResult = withImmediateTransaction(this.db, () => {
       const now = nowIso();
       const nowMs = Date.parse(now);
       const e = this.requireExecutionRow(executionId);
@@ -4097,12 +4199,13 @@ export class TestHubService {
           `UPDATE test_executions
            SET human_stage = 'refresh_requested',
                human_refresh_count = ?,
+               human_refresh_requested_at = ?,
                remaining_lease_seconds = ?,
                phase_note = ?,
                updated_at = ?
            WHERE id = ? AND status = 'waiting_for_human'`,
         )
-        .run(nextCount, refreshedRemaining, nextPhaseNote, now, executionId);
+        .run(nextCount, now, refreshedRemaining, nextPhaseNote, now, executionId);
       this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
 
       recordEvent(this.db, {
@@ -4115,25 +4218,78 @@ export class TestHubService {
           stage_key: String(e.stage_key),
           case_key: String(e.case_key),
           human_refresh_count: nextCount,
+          human_refresh_requested_at: now,
           note: data.note ?? null,
         },
         created_at: now,
       });
 
+      const projRow = this.db
+        .prepare('SELECT name FROM projects WHERE id = ?')
+        .get(String(e.project_id)) as { name: string } | undefined;
       const stageRow = this.db
         .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
         .get(runId, String(e.stage_key)) as { name: string } | undefined;
+      const dto = toExecutionDTO(
+        this.requireExecutionRow(executionId),
+        String(run.test_task_id),
+        nowMs,
+        stageRow?.name,
+      );
       return {
-        execution: toExecutionDTO(
-          this.requireExecutionRow(executionId),
-          String(run.test_task_id),
-          nowMs,
-          stageRow?.name,
-        ),
+        execution: dto,
         run_status: runStatus,
         human_refresh_count: nextCount,
+        projectName: projRow ? String(projRow.name) : String(e.project_id),
+        stageName: stageRow ? String(stageRow.name) : String(e.stage_key),
+        triggeredAt: now,
+        refreshNote: data.note ?? null,
       };
     });
+
+    // APM-32 AC-1/AC-2: Async non-blocking webhook dispatch AFTER DB commit.
+    if (this.webhookDispatcher) {
+      const dto = txResult.execution;
+      const eventId = crypto.randomUUID();
+      const eventType: HumanExecutionWebhookEventType = 'human_execution.refresh_requested';
+      const payload: HumanExecutionWebhookPayload = {
+        event_type: eventType,
+        event_id: eventId,
+        event_key: `${eventType}:${dto.id}:${dto.waiting_checkpoint_key ?? 'default'}`,
+        project_id: dto.project_id,
+        project_name: txResult.projectName,
+        test_task_id: dto.test_task_id || null,
+        test_run_id: dto.run_id,
+        execution_id: dto.id,
+        case_key: dto.case_key,
+        case_title: dto.title,
+        stage_key: dto.stage_key,
+        stage_name: txResult.stageName,
+        human_stage: 'refresh_requested',
+        triggered_at: txResult.triggeredAt,
+        human_action: dto.human_action_type,
+        human_action_type: dto.human_action_type,
+        refresh_count: txResult.human_refresh_count,
+        refresh_note: txResult.refreshNote,
+        checkpoint_key: dto.waiting_checkpoint_key,
+        actor_role: actor.role,
+        actor_name: actor.name,
+      };
+      const dispatched = this.webhookDispatcher.dispatchHumanEvent(payload);
+      if (dispatched.status !== 'deduped') {
+        dto.webhook_status = dispatched.status;
+        dto.webhook_event_type = eventType;
+        dto.webhook_dispatched_at = dispatched.dispatched_at;
+        dto.webhook_last_http_status = null;
+        dto.webhook_last_error = null;
+      }
+    }
+
+    return {
+      execution: txResult.execution,
+      run_status: txResult.run_status,
+      human_refresh_count: txResult.human_refresh_count,
+    };
   }
 
   /**
@@ -4158,7 +4314,7 @@ export class TestHubService {
     const initial = this.requireExecutionRow(executionId);
     assertProjectAccess(actor, String(initial.project_id));
 
-    return withImmediateTransaction(this.db, () => {
+    const txResult = withImmediateTransaction(this.db, () => {
       const now = nowIso();
       const nowMs = Date.parse(now);
       const e = this.requireExecutionRow(executionId);
@@ -4351,6 +4507,9 @@ export class TestHubService {
         created_at: now,
       });
 
+      const projRow = this.db
+        .prepare('SELECT name FROM projects WHERE id = ?')
+        .get(String(e.project_id)) as { name: string } | undefined;
       const stageRow = this.db
         .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
         .get(runId, String(e.stage_key)) as { name: string } | undefined;
@@ -4363,8 +4522,56 @@ export class TestHubService {
         ),
         run_status: runStatus,
         restored_lease_seconds: restoredSeconds,
+        projectName: projRow ? String(projRow.name) : String(e.project_id),
+        stageName: stageRow ? String(stageRow.name) : String(e.stage_key),
+        triggeredAt: now,
       };
     });
+
+    // APM-32 AC-1/AC-2: Async non-blocking webhook dispatch AFTER DB commit.
+    if (this.webhookDispatcher) {
+      const dto = txResult.execution;
+      const eventId = crypto.randomUUID();
+      const eventType: HumanExecutionWebhookEventType = 'human_execution.resumed';
+      const payload: HumanExecutionWebhookPayload = {
+        event_type: eventType,
+        event_id: eventId,
+        event_key: `${eventType}:${dto.id}:${dto.waiting_checkpoint_key ?? 'default'}`,
+        project_id: dto.project_id,
+        project_name: txResult.projectName,
+        test_task_id: dto.test_task_id || null,
+        test_run_id: dto.run_id,
+        execution_id: dto.id,
+        case_key: dto.case_key,
+        case_title: dto.title,
+        stage_key: dto.stage_key,
+        stage_name: txResult.stageName,
+        human_stage: 'resumed',
+        triggered_at: txResult.triggeredAt,
+        human_action: dto.human_action_type,
+        human_action_type: dto.human_action_type,
+        human_outcome: dto.human_outcome,
+        human_response_note: dto.human_response_note,
+        refresh_count: dto.human_refresh_count,
+        checkpoint_key: dto.waiting_checkpoint_key,
+        actor_role: actor.role,
+        actor_name: actor.name,
+      };
+      const dispatched = this.webhookDispatcher.dispatchHumanEvent(payload);
+      if (dispatched.status !== 'deduped') {
+        dto.webhook_status = dispatched.status;
+        dto.webhook_event_type = eventType;
+        dto.webhook_dispatched_at = dispatched.dispatched_at;
+        dto.webhook_last_http_status = null;
+        dto.webhook_last_error = null;
+      }
+    }
+
+    return {
+      execution: txResult.execution,
+      run_status: txResult.run_status,
+      restored_lease_seconds: txResult.restored_lease_seconds,
+    };
   }
 
   /**
@@ -4521,6 +4728,10 @@ export class TestHubService {
           row.human_started_at === null || row.human_started_at === undefined
             ? null
             : String(row.human_started_at),
+        human_refresh_requested_at:
+          row.human_refresh_requested_at === null || row.human_refresh_requested_at === undefined
+            ? null
+            : String(row.human_refresh_requested_at),
         human_outcome:
           row.human_outcome === null || row.human_outcome === undefined
             ? null
@@ -4545,6 +4756,26 @@ export class TestHubService {
           row.run_spec_ref === null || row.run_spec_ref === undefined
             ? null
             : String(row.run_spec_ref),
+        webhook_status:
+          row.webhook_status === null || row.webhook_status === undefined
+            ? null
+            : (String(row.webhook_status) as HumanWebhookDeliveryStatus),
+        webhook_event_type:
+          row.webhook_event_type === null || row.webhook_event_type === undefined
+            ? null
+            : (String(row.webhook_event_type) as HumanExecutionWebhookEventType),
+        webhook_dispatched_at:
+          row.webhook_dispatched_at === null || row.webhook_dispatched_at === undefined
+            ? null
+            : String(row.webhook_dispatched_at),
+        webhook_last_http_status:
+          row.webhook_last_http_status === null || row.webhook_last_http_status === undefined
+            ? null
+            : Number(row.webhook_last_http_status),
+        webhook_last_error:
+          row.webhook_last_error === null || row.webhook_last_error === undefined
+            ? null
+            : String(row.webhook_last_error),
       });
     }
 
@@ -5299,6 +5530,10 @@ export function buildTestHubProjectSnapshot(
             e.human_started_at === null || e.human_started_at === undefined
               ? null
               : String(e.human_started_at),
+          human_refresh_requested_at:
+            e.human_refresh_requested_at === null || e.human_refresh_requested_at === undefined
+              ? null
+              : String(e.human_refresh_requested_at),
           human_outcome:
             e.human_outcome === null || e.human_outcome === undefined
               ? null
@@ -5317,6 +5552,26 @@ export function buildTestHubProjectSnapshot(
               : Number(e.remaining_lease_seconds),
           variant_key: variantKey,
           spec_ref: specRef,
+          webhook_status:
+            e.webhook_status === null || e.webhook_status === undefined
+              ? null
+              : (String(e.webhook_status) as HumanWebhookDeliveryStatus),
+          webhook_event_type:
+            e.webhook_event_type === null || e.webhook_event_type === undefined
+              ? null
+              : (String(e.webhook_event_type) as HumanExecutionWebhookEventType),
+          webhook_dispatched_at:
+            e.webhook_dispatched_at === null || e.webhook_dispatched_at === undefined
+              ? null
+              : String(e.webhook_dispatched_at),
+          webhook_last_http_status:
+            e.webhook_last_http_status === null || e.webhook_last_http_status === undefined
+              ? null
+              : Number(e.webhook_last_http_status),
+          webhook_last_error:
+            e.webhook_last_error === null || e.webhook_last_error === undefined
+              ? null
+              : String(e.webhook_last_error),
         });
       }
     }

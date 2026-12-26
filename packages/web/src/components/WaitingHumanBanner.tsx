@@ -18,6 +18,7 @@ import {
   Square,
   UserCheck,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   FrozenTestCheckpoint,
@@ -32,10 +33,11 @@ import type {
 import { api, ApiError } from '../api';
 import { buildTestRunHref, isPlainLeftClick } from '../routing';
 import {
-  formatDurationBetween,
+  formatElapsedClock,
   formatLeaseSeconds,
   HUMAN_ACTION_TYPE_META,
   HUMAN_STAGE_META,
+  HUMAN_WEBHOOK_STATUS_META,
 } from '../utils';
 import { FormattedText } from './FormattedText';
 import type { LightboxImageItem } from './ImageLightbox';
@@ -137,12 +139,14 @@ export function HumanTaskCard({
     return list;
   }, [item, artifactsById]);
 
-  const pausedDuration = item.paused_at
-    ? formatDurationBetween(item.paused_at, new Date(nowTick).toISOString())
-    : '-';
-  const startedDuration = item.human_started_at
-    ? formatDurationBetween(item.human_started_at, new Date(nowTick).toISOString())
-    : null;
+  const pausedDuration = item.paused_at ? formatElapsedClock(item.paused_at, nowTick) : '00:00';
+  const startingElapsed = formatElapsedClock(item.human_started_at ?? item.paused_at, nowTick);
+  const refreshingElapsed = formatElapsedClock(
+    item.human_refresh_requested_at ?? item.human_started_at ?? item.paused_at,
+    nowTick,
+  );
+  const webhookStatus = item.webhook_status ?? 'not_configured';
+  const webhookMeta = HUMAN_WEBHOOK_STATUS_META[webhookStatus];
 
   function updateManualDraft(cpKey: string, patch: Partial<ManualSignoffDraft>) {
     setSignoffByCpKey((prev) => {
@@ -156,10 +160,15 @@ export function HumanTaskCard({
     setBusyAction('start');
     setCardError(null);
     try {
-      await api.testHub.executions.startHuman({ execution_ids: [item.execution_id] });
-      await onActionCompleted(
-        `已开始任务「${item.case_key}」，正在唤醒项目 Worker 实时生成最新画面...`,
-      );
+      const res = await api.testHub.executions.startHuman({ execution_ids: [item.execution_id] });
+      const firstStatus = res.items?.[0]?.webhook_status;
+      const wakeupHint =
+        firstStatus === 'pending' || firstStatus === 'delivered' || firstStatus === 'deduped'
+          ? '已触发执行器唤醒（Webhook 秒级推送），正在拉起最新画面...'
+          : firstStatus === 'failed'
+            ? 'Webhook 推送异常，已自动切入巡检兜底等待执行器接单...'
+            : '未配置 Webhook，已切入巡检兜底等待执行器接单...';
+      await onActionCompleted(`已开始任务「${item.case_key}」，${wakeupHint}`);
     } catch (err) {
       setCardError(err instanceof ApiError ? err.message : '开始任务失败，请刷新重试');
     } finally {
@@ -175,8 +184,13 @@ export function HumanTaskCard({
       const res = await api.testHub.executions.refreshHuman(item.execution_id, {
         note: '用户请求刷新二维码 / 重新发起画面',
       });
+      const ws = res.execution?.webhook_status;
+      const wakeupHint =
+        ws === 'pending' || ws === 'delivered' || ws === 'deduped'
+          ? '已触发执行器唤醒刷新最新二维码/画面'
+          : '已记录刷新请求并等待执行器接单';
       await onActionCompleted(
-        `已通知 Worker 刷新「${item.case_key}」最新二维码/画面（第 ${res.human_refresh_count} 次刷新）`,
+        `${wakeupHint}：「${item.case_key}」（第 ${res.human_refresh_count} 次刷新）`,
       );
     } catch (err) {
       setCardError(err instanceof ApiError ? err.message : '刷新请求失败，请稍后重试');
@@ -591,22 +605,49 @@ export function HumanTaskCard({
           data-testid={`human-starting-banner-${item.case_key}`}
           className="pt-3 border-t border-sky-500/30"
         >
-          <div className="p-3.5 rounded-xl bg-sky-500/12 border border-sky-400/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <Loader2 className="w-5 h-5 text-sky-300 animate-spin shrink-0 mt-0.5" />
-              <div className="min-w-0">
-                <div className="text-xs sm:text-sm font-bold text-sky-100">
-                  任务发起中，请稍候…
+          <div className="p-3.5 rounded-xl bg-sky-500/12 border border-sky-400/50 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Loader2 className="w-5 h-5 text-sky-300 animate-spin shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs sm:text-sm font-bold text-sky-100">
+                      {webhookMeta.headlinePrefix}，正在拉起测试环境…
+                    </span>
+                    <span
+                      data-testid={`human-webhook-status-${item.case_key}`}
+                      data-webhook-status={webhookStatus}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${webhookMeta.bg} ${webhookMeta.text} ${webhookMeta.border}`}
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      <span>
+                        {webhookMeta.badgeLabel}
+                        {webhookStatus === 'delivered' && item.webhook_last_http_status
+                          ? ` (${item.webhook_last_http_status})`
+                          : ''}
+                      </span>
+                    </span>
+                  </div>
+                  <p className="text-xs text-sky-200/85 leading-relaxed">
+                    {webhookMeta.helperText}
+                  </p>
                 </div>
-                <p className="text-xs text-sky-200/80 mt-0.5 leading-relaxed">
-                  后端已通知项目 Worker 实时启动 VM / 真机 / 弹窗并生成最新二维码或实操画面（每 2 秒自动轮询更新）。
-                </p>
               </div>
-            </div>
-            {startedDuration && (
-              <span className="font-mono text-xs px-2.5 py-1 rounded-lg bg-sky-500/15 border border-sky-400/40 text-sky-200 shrink-0 self-start sm:self-center tabular-nums">
-                已发起 {startedDuration}
+              <span
+                data-testid={`human-starting-elapsed-${item.case_key}`}
+                className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-3 py-1.5 rounded-lg bg-sky-500/18 border border-sky-400/45 text-sky-100 shrink-0 self-start sm:self-center tabular-nums"
+              >
+                <Clock className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                <span>已等待 {startingElapsed}</span>
               </span>
+            </div>
+            {webhookStatus === 'failed' && item.webhook_last_error && (
+              <div
+                data-testid={`human-webhook-error-${item.case_key}`}
+                className="px-2.5 py-1.5 rounded-lg bg-rose-500/12 border border-rose-400/40 text-[11px] font-mono text-rose-200 break-words"
+              >
+                推送异常详情：{item.webhook_last_error}
+              </div>
             )}
           </div>
         </div>
@@ -615,16 +656,51 @@ export function HumanTaskCard({
           data-testid={`human-refreshing-banner-${item.case_key}`}
           className="pt-3 border-t border-cyan-500/30"
         >
-          <div className="p-3.5 rounded-xl bg-cyan-500/12 border border-cyan-400/50 flex items-start gap-2.5">
-            <Loader2 className="w-5 h-5 text-cyan-300 animate-spin shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-bold text-cyan-100">
-                正在刷新最新二维码 / 实操画面（第 {Math.max(1, item.human_refresh_count)} 次刷新），请稍候…
+          <div className="p-3.5 rounded-xl bg-cyan-500/12 border border-cyan-400/50 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Loader2 className="w-5 h-5 text-cyan-300 animate-spin shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs sm:text-sm font-bold text-cyan-100">
+                      {webhookMeta.headlinePrefix}，正在刷新最新二维码 / 实操画面（第{' '}
+                      {Math.max(1, item.human_refresh_count)} 次刷新）…
+                    </span>
+                    <span
+                      data-testid={`human-webhook-status-${item.case_key}`}
+                      data-webhook-status={webhookStatus}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border text-[11px] font-semibold ${webhookMeta.bg} ${webhookMeta.text} ${webhookMeta.border}`}
+                    >
+                      <Zap className="w-3 h-3 shrink-0" />
+                      <span>
+                        {webhookMeta.badgeLabel}
+                        {webhookStatus === 'delivered' && item.webhook_last_http_status
+                          ? ` (${item.webhook_last_http_status})`
+                          : ''}
+                      </span>
+                    </span>
+                  </div>
+                  <p className="text-xs text-cyan-200/85 leading-relaxed">
+                    {webhookMeta.helperText}
+                  </p>
+                </div>
               </div>
-              <p className="text-xs text-cyan-200/80 mt-0.5 leading-relaxed">
-                已通知项目 Worker 原地重新抓取最新画面并推送，画面就绪后将自动解锁操作反馈按钮。
-              </p>
+              <span
+                data-testid={`human-refreshing-elapsed-${item.case_key}`}
+                className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold px-3 py-1.5 rounded-lg bg-cyan-500/18 border border-cyan-400/45 text-cyan-100 shrink-0 self-start sm:self-center tabular-nums"
+              >
+                <Clock className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                <span>已等待 {refreshingElapsed}</span>
+              </span>
             </div>
+            {webhookStatus === 'failed' && item.webhook_last_error && (
+              <div
+                data-testid={`human-webhook-error-${item.case_key}`}
+                className="px-2.5 py-1.5 rounded-lg bg-rose-500/12 border border-rose-400/40 text-[11px] font-mono text-rose-200 break-words"
+              >
+                推送异常详情：{item.webhook_last_error}
+              </div>
+            )}
           </div>
         </div>
       ) : (
@@ -846,7 +922,7 @@ export function WaitingHumanBanner({
 
   useEffect(() => {
     if (waitingExecutions.length === 0) return;
-    const timer = window.setInterval(() => setNowTick(Date.now()), 5000);
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [waitingExecutions.length]);
 

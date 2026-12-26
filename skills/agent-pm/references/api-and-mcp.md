@@ -1325,6 +1325,14 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **Test Hub `TestDerivationSource`**：`base | overridden | added | not_applicable_by_variant`
 - **Test Hub `ClaimTestCaseStatus`（4 态）**：`assigned | wait_dependencies | pipeline_blocked | run_completed`
 - **Test Hub `TestArtifactKind`（6 类）**：`screenshot | storyboard | video | log | report_json | other`
+- **Test Hub `HumanStage`（5 态）**：`awaiting_start | starting | awaiting_action | refresh_requested | revoked`
+- **Test Hub `HumanExecutionWebhookEventType`（3 类）**：`human_execution.started | human_execution.refresh_requested | human_execution.resumed`
+- **Test Hub `HumanWebhookDeliveryStatus`（5 态）**：`not_configured | pending | delivered | failed | deduped`
+
+### 9.1.1 待人工配合 Webhook 配置与投递日志 REST 端点（`admin` / `orchestrator`）
+- `GET / PUT / DELETE /api/webhooks/human-execution/config` — 查询/覆盖/恢复全局人工唤醒 Webhook 配置（优先于环境变量，响应严格脱敏，仅返回 `has_token` / `token_preview` / `header_names`）。
+- `GET / PUT / DELETE /api/projects/:id/webhook-config` — 查询/覆盖/恢复单项目级 Webhook 配置（优先级：`project_db > global_db > env`）。
+- `GET /api/webhooks/human-execution/deliveries?project_id=&execution_id=&status=&limit=` — 查询异步 Webhook 投递审计日志与失败原因。
 
 ### 9.2 HTTP 错误码与业务 `error` 标识对照
 - **`400`**（请求或关联校验错误）：
