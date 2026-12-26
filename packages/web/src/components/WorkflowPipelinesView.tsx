@@ -101,8 +101,11 @@ const RECOVERY_ACTION_LABEL: Record<WorkflowRecoveryAction, string> = {
 
 const EVENT_TYPE_LABEL: Record<string, string> = {
   pipeline_created: '创建流水线',
+  test_run_linked: '自动挂接 Test Run',
+  test_run_rerun_linked: '重测复用并升级流水线',
+  pipeline_linked_tasks_updated: '同步关联修复单',
   step_started: '启动阶段',
-  step_waiting_external: '等待外部产物/CI',
+  step_waiting_external: '等待外部产物/人工配合',
   step_heartbeat: '心跳与回执更新',
   step_completed: '阶段完成',
   step_failed: '阶段失败',
@@ -535,7 +538,7 @@ export function WorkflowPipelinesView({
           <Workflow className="w-8 h-8 text-slate-600 mx-auto mb-3" />
           <div className="text-sm font-medium text-slate-200">当前筛选条件下暂无流水线记录</div>
           <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
-            当 Orchestrator 通过 MCP (`create_workflow_pipeline`) 或 REST API 创建跨阶段长流程时，状态机进度、心跳与断档告警会实时持久化并在此呈现。
+            发起 Test Hub 测试单（`create_test_run` / `rerun_test_run`）或通过 MCP（`create_workflow_pipeline`）创建跨阶段长流程时，状态机进度、心跳与断档告警会自动持久化并在此呈现。
           </p>
         </div>
       ) : (
@@ -575,6 +578,16 @@ export function WorkflowPipelinesView({
                         {p.external_refs.build_number && (
                           <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-violet-500/15 border border-violet-500/35 text-violet-200">
                             Build #{p.external_refs.build_number}
+                          </span>
+                        )}
+                        {p.external_refs.test_task_id && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-indigo-500/15 border border-indigo-500/35 text-indigo-200">
+                            {p.external_refs.test_task_id}
+                          </span>
+                        )}
+                        {p.external_refs.variant_key && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-teal-500/15 border border-teal-500/35 text-teal-200">
+                            {p.external_refs.variant_key}
                           </span>
                         )}
                       </div>
@@ -867,6 +880,15 @@ export function WorkflowPipelinesView({
                         {activePipeline.external_refs.version
                           ? ` (${activePipeline.external_refs.version})`
                           : ''}
+                      </span>
+                    )}
+
+                    {activePipeline.external_refs.variant_key && (
+                      <span
+                        data-testid="detail-pipeline-variant"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-500/12 border border-teal-500/30 text-teal-200 font-mono"
+                      >
+                        variant: {activePipeline.external_refs.variant_key}
                       </span>
                     )}
 

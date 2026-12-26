@@ -551,6 +551,7 @@ export const CreateTestRunSchema = z.object({
   spec_ref: z.string().trim().min(1).max(200).optional(),
   scope: TestVariantScopeSchema.optional(),
   note: z.string().max(5000).optional(),
+  pipeline_id: z.string().trim().min(1).max(120).optional(),
   idempotency_key: z.string().trim().min(1).max(200).optional(),
   force_new: z.boolean().optional(),
   allow_concurrent: z.boolean().optional(),
@@ -667,6 +668,7 @@ export const RerunTestRunSchema = z.object({
     .regex(/^[A-Fa-f0-9]{64}$/, 'sha256 must be 64 hex chars')
     .optional(),
   commits: z.array(TestCommitItemSchema).max(200).optional(),
+  pipeline_id: z.string().trim().min(1).max(120).optional(),
   idempotency_key: z.string().trim().min(1).max(200).optional(),
   force_new: z.boolean().optional(),
   allow_concurrent: z.boolean().optional(),
@@ -949,6 +951,8 @@ export interface TestRunDTO {
   note: string | null;
   blocked_reason: string | null;
   blocked_detail: TestRunBlockedDetail | null;
+  pipeline_id?: string | null;
+  pipeline_key?: string | null;
   idempotency_key?: string | null;
   created_by_role: string;
   created_by_name: string;

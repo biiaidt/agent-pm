@@ -34,6 +34,23 @@
 
 ---
 
+## 2.5 Test Hub 自动联动闭环（APM-35）
+
+服务端已在 `TestHubService` 内部事务中打通 Test Hub 与《流程记忆池》的自动原子联动，覆盖所有项目：
+- **自动建流与幂等挂接**：调用 `create_test_run` / `rerun_test_run` 成功创建测试单时：
+  - 若调用方显式传入 `pipeline_id`（`WP-*` 或 UUID），直接挂接该流程并合并 `external_refs`；
+  - 若为 `rerun_test_run`（或同 lineage），自动复用并升级同一条 `WP-*` 流程（绝不产生重复脏流）；
+  - 否则自动以幂等 `idempotency_key`（`testhub:idem:<key>` 或 `testhub:root:<root_run_id>`）创建标准 3 步流程：`auto_stages` → `human_signoff` → `release_summary`。
+- **状态自动原子同步**：
+  - 全部自动化阶段完成并进入 `waiting_for_human` → `auto_stages` 标记 `completed`，`human_signoff` 推进为 `waiting_external`；人工恢复后切回 `running`；
+  - Test Run 进入 `blocked` → 原子标记当前步骤 `failed`、递增重试计数、达上限自动熔断并派发 APM-32 Webhook；
+  - 绑定修复工单（`link_test_execution_task` 或 `create_task(source_test_execution_id)`）→ 自动将 `linked_task_keys` 同步到 `WP-*` 的 `external_refs`；
+  - Test Run 进入 `passed` / `passed_with_warnings` → 标准 3 步流自动全部 `completed`（自定义多步流仅完成测试步并保留下游步骤）；
+  - Test Run 进入 `canceled` → 原子取消关联 `WP-*` 并记录 `canceled_reason`。
+- **`external_refs` 留痕**：始终保留 `test_run_id`、`test_task_id`、`build_number`、`version`、`variant_key`、`linked_task_keys`。
+
+---
+
 ## 3. Snapshot 紧凑摘要（严守 APM-18 瘦身红线）
 
 `get_project_snapshot(project_id)` 新增 4 个紧凑字段（不含事件流或大段日志）：

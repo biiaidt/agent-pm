@@ -85,12 +85,19 @@ import {
   type TestWarningSummaryItem,
   type UnlinkedFailedExecutionSnapshotDTO,
   type WaitingHumanExecutionDTO,
+  type WorkflowPipelineWebhookPayload,
 } from '@agent-pm/shared';
 import { assertAndonNotActive } from './andon.js';
 import { assertProjectAccess, assertRole, hasProjectAccess, type AuthActor } from './auth.js';
 import { boolToInt, intToBool, parseJson, withImmediateTransaction, type Db } from './db.js';
 import { HttpError } from './errors.js';
 import type { HumanWebhookDispatcher } from './human-webhook.js';
+import {
+  ensureWorkflowPipelineForTestRunInTx,
+  syncWorkflowPipelineLinkedTasksInTx,
+  syncWorkflowPipelineWithTestRunInTx,
+  type SyncPipelineWithTestRunParams,
+} from './workflow-pipeline.js';
 import {
   MAX_ARTIFACT_BYTES,
   addMinutes,
@@ -402,6 +409,10 @@ function toTestRunDTO(
     note: row.note === null ? null : String(row.note),
     blocked_reason: row.blocked_reason === null ? null : String(row.blocked_reason),
     blocked_detail: parseJson<TestRunBlockedDetail | null>(row.blocked_detail_json, null),
+    pipeline_id:
+      row.pipeline_id === null || row.pipeline_id === undefined ? null : String(row.pipeline_id),
+    pipeline_key:
+      row.pipeline_key === null || row.pipeline_key === undefined ? null : String(row.pipeline_key),
     idempotency_key:
       row.idempotency_key === null || row.idempotency_key === undefined
         ? null
@@ -908,10 +919,12 @@ export class TestHubService {
   private findRunRow(idOrTestTaskId: string): Row | undefined {
     return this.db
       .prepare(
-        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id,
+                wp.pipeline_key AS pipeline_key
          FROM test_runs r
          LEFT JOIN test_runs p ON p.id = r.parent_run_id
          LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+         LEFT JOIN workflow_pipelines wp ON wp.id = r.pipeline_id
          WHERE r.id = ? OR UPPER(r.test_task_id) = UPPER(?)`,
       )
       .get(idOrTestTaskId, idOrTestTaskId) as Row | undefined;
@@ -960,6 +973,120 @@ export class TestHubService {
       actor_name: actor.display_name ?? actor.name,
       actor_user_id: actor.user_id,
     };
+  }
+
+  private collectRunLinkedTaskKeysInTx(runId: string): string[] {
+    const keys = new Set<string>();
+    const execRows = this.db
+      .prepare('SELECT id, linked_task_keys_json FROM test_executions WHERE run_id = ?')
+      .all(runId) as Row[];
+    for (const e of execRows) {
+      for (const k of parseJson<string[]>(e.linked_task_keys_json, [])) {
+        const trimmed = String(k).trim().toUpperCase();
+        if (trimmed) keys.add(trimmed);
+      }
+    }
+    const taskRows = this.db
+      .prepare(
+        `SELECT key FROM tasks
+         WHERE source_test_run_id = ?
+            OR source_test_execution_id IN (SELECT id FROM test_executions WHERE run_id = ?)`,
+      )
+      .all(runId, runId) as Array<{ key: string }>;
+    for (const t of taskRows) {
+      const trimmed = String(t.key).trim().toUpperCase();
+      if (trimmed) keys.add(trimmed);
+    }
+    return Array.from(keys);
+  }
+
+  private syncRunPipelineInTx(
+    runId: string,
+    trigger: SyncPipelineWithTestRunParams['trigger'],
+    actor: AuthActor | null,
+    now: string,
+    options?: { cancelReason?: string },
+  ): WorkflowPipelineWebhookPayload | null {
+    const runRow = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as
+      | Row
+      | undefined;
+    if (!runRow || !runRow.pipeline_id) return null;
+
+    const bundles = this.loadStageBundles(runId);
+    const counts = {
+      total: 0,
+      pending: 0,
+      running: 0,
+      waiting_for_human: 0,
+      passed: 0,
+      warning: 0,
+      failed: 0,
+      skipped: 0,
+    };
+    const waitingHumanExecs: NonNullable<SyncPipelineWithTestRunParams['waitingHumanExecs']> = [];
+
+    for (const b of bundles) {
+      for (const e of b.execs) {
+        const st = String(e.status) as TestExecutionStatus;
+        counts.total += 1;
+        if (st in counts) counts[st] += 1;
+        if (st === 'waiting_for_human') {
+          waitingHumanExecs.push({
+            case_key: String(e.case_key),
+            title: String(e.title),
+            human_stage: resolveEffectiveHumanStage(e),
+            instruction_for_human:
+              e.instruction_for_human === null || e.instruction_for_human === undefined
+                ? null
+                : String(e.instruction_for_human),
+          });
+        }
+      }
+    }
+
+    let waitingForHumanReady = false;
+    if (waitingHumanExecs.length > 0 && counts.running === 0) {
+      const activeStage = bundles.find((b) =>
+        b.execs.some((e) => isNonTerminalExec(String(e.status))),
+      );
+      if (activeStage) {
+        const stageHasWaiting = activeStage.execs.some(
+          (e) => String(e.status) === 'waiting_for_human',
+        );
+        const stageHasPending = activeStage.execs.some((e) => String(e.status) === 'pending');
+        if (stageHasWaiting) {
+          waitingForHumanReady = activeStage.mode === 'serial' || !stageHasPending;
+        }
+      }
+    }
+
+    const linkedTaskKeys = this.collectRunLinkedTaskKeysInTx(runId);
+    return syncWorkflowPipelineWithTestRunInTx(
+      this.db,
+      {
+        pipelineId: String(runRow.pipeline_id),
+        runRow,
+        trigger,
+        linkedTaskKeys,
+        waitingForHumanReady,
+        waitingHumanExecs,
+        executionSummary: counts,
+        cancelReason: options?.cancelReason,
+      },
+      actor,
+      now,
+    );
+  }
+
+  private dispatchPendingPipelineWebhooks(
+    payloads: ReadonlyArray<WorkflowPipelineWebhookPayload | null | undefined>,
+  ): void {
+    if (!this.webhookDispatcher) return;
+    for (const payload of payloads) {
+      if (payload) {
+        this.webhookDispatcher.dispatchPipelineEvent(payload);
+      }
+    }
   }
 
   // =================================================================
@@ -1645,6 +1772,7 @@ export class TestHubService {
     const newRunId = crypto.randomUUID();
     const idempotencyKey = data.idempotency_key ?? null;
     const allowConcurrent = Boolean(data.force_new || data.allow_concurrent);
+    const pendingPipelineWebhooks: WorkflowPipelineWebhookPayload[] = [];
 
     const txOutcome = withImmediateTransaction(this.db, (): { runId: string; deduplicated: boolean } => {
       const project = this.requireProjectRow(projectId);
@@ -1901,14 +2029,45 @@ export class TestHubService {
           : String(parent.id)
         : runId;
 
+      const parentPipelineId =
+        parent && parent.pipeline_id !== null && parent.pipeline_id !== undefined
+          ? String(parent.pipeline_id)
+          : null;
+      const parentLinkedTaskKeys = parent
+        ? this.collectRunLinkedTaskKeysInTx(String(parent.id))
+        : [];
+      const ensuredPipeline = ensureWorkflowPipelineForTestRunInTx(
+        this.db,
+        {
+          projectId,
+          projectKeyPrefix: String(project.key_prefix),
+          runId,
+          testTaskId,
+          rootRunId,
+          suiteKey: String(suite.suite_key),
+          suiteName: String(suite.name),
+          round,
+          rerunMode,
+          variantKey: derived.variant_key,
+          scope: derived.scope,
+          artifact: data.artifact,
+          explicitPipelineId: data.pipeline_id ?? null,
+          parentPipelineId,
+          runIdempotencyKey: idempotencyKey,
+          linkedTaskKeys: parentLinkedTaskKeys,
+        },
+        actor,
+        now,
+      );
+
       this.db
         .prepare(
           `INSERT INTO test_runs
             (id, test_task_id, project_id, suite_id, suite_key, suite_name, seq, round, root_run_id, parent_run_id, rerun_mode,
              variant_key, spec_ref, scope,
              status, release_qualified, warnings_summary_json, artifact_json, snapshot_json, note, blocked_reason,
-             blocked_detail_json, idempotency_key, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
+             blocked_detail_json, pipeline_id, idempotency_key, created_by_role, created_by_name, created_by_user_id, created_at, updated_at, started_at, completed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, '[]', ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
         )
         .run(
           runId,
@@ -1928,6 +2087,7 @@ export class TestHubService {
           JSON.stringify(data.artifact),
           JSON.stringify(snapshot),
           data.note ?? null,
+          ensuredPipeline.pipelineId,
           idempotencyKey,
           actor.role,
           actor.display_name ?? actor.name,
@@ -2067,16 +2227,19 @@ export class TestHubService {
           parent_test_task_id: parent ? String(parent.test_task_id) : null,
           version: data.artifact.version,
           build_number: data.artifact.build_number ?? null,
+          pipeline_id: ensuredPipeline.pipelineId,
+          pipeline_key: ensuredPipeline.pipelineKey,
           total_cases: totalCases,
           inherited_cases: inheritedCount,
         },
         created_at: now,
       });
 
-      this.advanceRun(runId, now, actor);
+      this.advanceRun(runId, now, actor, pendingPipelineWebhooks);
       return { runId, deduplicated: false };
     });
 
+    this.dispatchPendingPipelineWebhooks(pendingPipelineWebhooks);
     const status = this.buildStatus(this.requireRunRow(txOutcome.runId));
     return txOutcome.deduplicated ? { ...status, deduplicated: true } : status;
   }
@@ -2102,10 +2265,12 @@ export class TestHubService {
     const limit = Math.min(Math.max(filters.limit ?? 50, 1), 200);
     const rows = this.db
       .prepare(
-        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+        `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id,
+                wp.pipeline_key AS pipeline_key
          FROM test_runs r
          LEFT JOIN test_runs p ON p.id = r.parent_run_id
          LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+         LEFT JOIN workflow_pipelines wp ON wp.id = r.pipeline_id
          WHERE ${where.join(' AND ')} ORDER BY r.seq DESC LIMIT ${limit}`,
       )
       .all(...params) as Row[];
@@ -2479,6 +2644,7 @@ export class TestHubService {
         scope: data.scope ?? parentScope,
         artifact: mergedArtifact,
         note: data.note,
+        ...(data.pipeline_id !== undefined ? { pipeline_id: data.pipeline_id } : {}),
         ...(data.idempotency_key !== undefined ? { idempotency_key: data.idempotency_key } : {}),
         ...(data.force_new !== undefined ? { force_new: data.force_new } : {}),
         ...(data.allow_concurrent !== undefined ? { allow_concurrent: data.allow_concurrent } : {}),
@@ -2585,6 +2751,16 @@ export class TestHubService {
             now,
             String(taskRow.id),
           );
+      }
+
+      if (runRow.pipeline_id) {
+        syncWorkflowPipelineLinkedTasksInTx(
+          this.db,
+          String(runRow.pipeline_id),
+          nextKeys,
+          actor,
+          now,
+        );
       }
 
       if (!alreadyLinked) {
@@ -2718,10 +2894,12 @@ export class TestHubService {
     for (const rootId of rootIds) {
       const runRows = this.db
         .prepare(
-          `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id
+          `SELECT r.*, p.test_task_id AS parent_test_task_id, rt.test_task_id AS root_test_task_id,
+                  wp.pipeline_key AS pipeline_key
            FROM test_runs r
            LEFT JOIN test_runs p ON p.id = r.parent_run_id
            LEFT JOIN test_runs rt ON rt.id = COALESCE(r.root_run_id, r.id)
+           LEFT JOIN workflow_pipelines wp ON wp.id = r.pipeline_id
            WHERE r.project_id = ? AND (r.root_run_id = ? OR r.id = ?)
            ORDER BY r.round ASC, r.seq ASC`,
         )
@@ -3083,7 +3261,12 @@ export class TestHubService {
    * block (or fail_fast); 3. warning never blocks, final passed_with_warnings;
    * 4. inherited (from_failed) executions count as satisfied.
    */
-  private advanceRun(runId: string, now: string, actor: AuthActor | null): void {
+  private advanceRun(
+    runId: string,
+    now: string,
+    actor: AuthActor | null,
+    pendingWebhooks?: WorkflowPipelineWebhookPayload[],
+  ): void {
     const run = this.db.prepare('SELECT * FROM test_runs WHERE id = ?').get(runId) as Row;
     if (TERMINAL_RUN_STATUSES.has(String(run.status) as TestRunStatus)) return;
     const bundles = this.loadStageBundles(runId);
@@ -3094,7 +3277,7 @@ export class TestHubService {
       const nonTerminal = b.execs.filter((e) => isNonTerminalExec(String(e.status)));
       if (failed.length > 0) {
         if (b.failure_policy !== 'finish_stage_then_block' || nonTerminal.length === 0) {
-          this.blockRun(run, b, failed, now, actor);
+          this.blockRun(run, b, failed, now, actor, pendingWebhooks);
         }
         return;
       }
@@ -3147,6 +3330,8 @@ export class TestHubService {
       },
       created_at: now,
     });
+    const wh = this.syncRunPipelineInTx(runId, 'completed', actor, now);
+    if (wh && pendingWebhooks) pendingWebhooks.push(wh);
   }
 
   /** In parallel stages, pending cases whose dependency failed/skipped can never run → skipped. */
@@ -3264,7 +3449,14 @@ export class TestHubService {
     return { revoked_ids: revokedIds, skipped_from_waiting: skippedFromWaiting };
   }
 
-  private blockRun(run: Row, b: StageBundle, failed: Row[], now: string, actor: AuthActor | null): void {
+  private blockRun(
+    run: Row,
+    b: StageBundle,
+    failed: Row[],
+    now: string,
+    actor: AuthActor | null,
+    pendingWebhooks?: WorkflowPipelineWebhookPayload[],
+  ): void {
     const revoked = this.revokeHumanTasksForRun(
       run,
       'test_run_terminated:blocked',
@@ -3315,6 +3507,8 @@ export class TestHubService {
       },
       created_at: now,
     });
+    const wh = this.syncRunPipelineInTx(String(run.id), 'blocked', actor, now);
+    if (wh && pendingWebhooks) pendingWebhooks.push(wh);
   }
 
   /**
@@ -3393,6 +3587,8 @@ export class TestHubService {
         created_at: now,
       });
 
+      this.syncRunPipelineInTx(runId, 'canceled', actor, now, { cancelReason: data.reason });
+
       return {
         revoked_human_execution_ids: revoked.revoked_ids,
         skipped_execution_count: skippedTotal,
@@ -3418,7 +3614,12 @@ export class TestHubService {
     filter: { run_id?: string; execution_id?: string },
     now: string,
     actor: AuthActor | null,
-    options: { force?: boolean; action?: 'requeue' | 'fail'; reason?: string } = {},
+    options: {
+      force?: boolean;
+      action?: 'requeue' | 'fail';
+      reason?: string;
+      pendingWebhooks?: WorkflowPipelineWebhookPayload[];
+    } = {},
   ): TestExecutionDTO[] {
     const where: string[] = ["status = 'running'"];
     const params: string[] = [];
@@ -3496,7 +3697,7 @@ export class TestHubService {
       touchedRuns.add(String(e.run_id));
       recovered.push(String(e.id));
     }
-    for (const runId of touchedRuns) this.advanceRun(runId, now, actor);
+    for (const runId of touchedRuns) this.advanceRun(runId, now, actor, options.pendingWebhooks);
     const nowMs = Date.parse(now);
     return recovered.map((id) => {
       const row = this.requireExecutionRow(id);
@@ -3508,7 +3709,12 @@ export class TestHubService {
   /** Periodic sweeper hook (server timer). Returns recovered execution ids. */
   sweepExpiredExecutions(): string[] {
     const now = nowIso();
-    return withImmediateTransaction(this.db, () => this.recoverExpiredInTx({}, now, null)).map((e) => e.id);
+    const pendingWebhooks: WorkflowPipelineWebhookPayload[] = [];
+    const ids = withImmediateTransaction(this.db, () =>
+      this.recoverExpiredInTx({}, now, null, { pendingWebhooks }),
+    ).map((e) => e.id);
+    this.dispatchPendingPipelineWebhooks(pendingWebhooks);
+    return ids;
   }
 
   // =================================================================
@@ -3524,12 +3730,14 @@ export class TestHubService {
     const runId = String(initial.id);
     const caps = data.capabilities ? new Set(data.capabilities) : null;
 
-    return withImmediateTransaction(this.db, (): ClaimTestCaseResponse => {
+    const pendingWebhooks: WorkflowPipelineWebhookPayload[] = [];
+
+    const result = withImmediateTransaction(this.db, (): ClaimTestCaseResponse => {
       assertAndonNotActive(this.db, String(initial.project_id));
       const now = nowIso();
       const nowMs = Date.parse(now);
-      this.recoverExpiredInTx({ run_id: runId }, now, null);
-      this.advanceRun(runId, now, actor);
+      this.recoverExpiredInTx({ run_id: runId }, now, null, { pendingWebhooks });
+      this.advanceRun(runId, now, actor, pendingWebhooks);
       const run = this.requireRunRow(runId);
       const runDto = toTestRunDTO(run);
       const base = { test_task_id: runDto.test_task_id, run_status: runDto.status };
@@ -3711,6 +3919,7 @@ export class TestHubService {
         },
         created_at: now,
       });
+      this.syncRunPipelineInTx(runId, 'claimed', actor, now);
       const execution = toExecutionDTO(this.requireExecutionRow(String(pick.id)), runDto.test_task_id, nowMs);
       return {
         test_task_id: runDto.test_task_id,
@@ -3721,6 +3930,8 @@ export class TestHubService {
         artifact: runDto.artifact,
       };
     });
+    this.dispatchPendingPipelineWebhooks(pendingWebhooks);
+    return result;
   }
 
   heartbeatTestExecution(
@@ -3768,6 +3979,7 @@ export class TestHubService {
         },
         created_at: now,
       });
+      this.syncRunPipelineInTx(String(e.run_id), 'heartbeat', actor, now);
       const runStatus = String(run.status) as TestRunStatus;
       return {
         execution: toExecutionDTO(this.requireExecutionRow(executionId), String(run.test_task_id), Date.parse(now)),
@@ -4024,6 +4236,13 @@ export class TestHubService {
         created_at: now,
       });
 
+      this.syncRunPipelineInTx(
+        runId,
+        isAlreadyWaiting ? 'human_updated' : 'human_paused',
+        actor,
+        now,
+      );
+
       const stageRow = this.db
         .prepare('SELECT name FROM test_run_stages WHERE run_id = ? AND stage_key = ?')
         .get(runId, String(e.stage_key)) as { name: string } | undefined;
@@ -4216,6 +4435,7 @@ export class TestHubService {
 
       for (const rid of touchedRunIds) {
         this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, rid);
+        this.syncRunPipelineInTx(rid, 'human_updated', actor, now);
       }
 
       return {
@@ -4373,6 +4593,8 @@ export class TestHubService {
         },
         created_at: now,
       });
+
+      this.syncRunPipelineInTx(runId, 'human_updated', actor, now);
 
       const projRow = this.db
         .prepare('SELECT name FROM projects WHERE id = ?')
@@ -4656,6 +4878,8 @@ export class TestHubService {
         },
         created_at: now,
       });
+
+      this.syncRunPipelineInTx(runId, 'human_resumed', actor, now);
 
       const projRow = this.db
         .prepare('SELECT name FROM projects WHERE id = ?')
@@ -4993,6 +5217,7 @@ export class TestHubService {
     assertProjectAccess(actor, String(initial.project_id));
 
     let runId = '';
+    const pendingWebhooks: WorkflowPipelineWebhookPayload[] = [];
     withImmediateTransaction(this.db, () => {
       const now = nowIso();
       const e = this.requireExecutionRow(executionId);
@@ -5114,10 +5339,18 @@ export class TestHubService {
         }
       } else {
         this.db.prepare('UPDATE test_runs SET updated_at = ? WHERE id = ?').run(now, runId);
-        this.advanceRun(runId, now, actor);
+        this.advanceRun(runId, now, actor, pendingWebhooks);
+        const afterRun = this.db.prepare('SELECT status FROM test_runs WHERE id = ?').get(runId) as
+          | { status: string }
+          | undefined;
+        if (afterRun && !TERMINAL_RUN_STATUSES.has(String(afterRun.status) as TestRunStatus)) {
+          const wh = this.syncRunPipelineInTx(runId, 'result_reported', actor, now);
+          if (wh) pendingWebhooks.push(wh);
+        }
       }
     });
 
+    this.dispatchPendingPipelineWebhooks(pendingWebhooks);
     const run = toTestRunDTO(this.requireRunRow(runId));
     return {
       execution: toExecutionDTO(this.requireExecutionRow(executionId), run.test_task_id, Date.now()),
@@ -5163,14 +5396,16 @@ export class TestHubService {
       runRow = this.requireRunRow(target.test_task_id as string);
       assertProjectAccess(actor, String(runRow.project_id));
     }
+    const pendingWebhooks: WorkflowPipelineWebhookPayload[] = [];
     const recovered = withImmediateTransaction(this.db, () =>
       this.recoverExpiredInTx(
         target.execution_id ? { execution_id: target.execution_id } : { run_id: String(runRow.id) },
         nowIso(),
         actor,
-        { force: data.force, action: data.action, reason: data.reason },
+        { force: data.force, action: data.action, reason: data.reason, pendingWebhooks },
       ),
     );
+    this.dispatchPendingPipelineWebhooks(pendingWebhooks);
     return { recovered, run: toTestRunDTO(this.requireRunRow(String(runRow.id))) };
   }
 

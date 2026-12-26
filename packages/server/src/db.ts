@@ -442,6 +442,7 @@ CREATE TABLE IF NOT EXISTS test_runs (
   note TEXT,
   blocked_reason TEXT,
   blocked_detail_json TEXT,
+  pipeline_id TEXT,
   idempotency_key TEXT,
   created_by_role TEXT NOT NULL,
   created_by_name TEXT NOT NULL,
@@ -1311,6 +1312,14 @@ function runAdditiveMigrations(db: Db): void {
     'next_pipeline_seq INTEGER NOT NULL DEFAULT 1',
   );
   db.exec(WORKFLOW_PIPELINE_SCHEMA_SQL);
+
+  // APM-35: Automatic Test Hub <-> Workflow Pipeline linkage (strictly additive)
+  ensureColumn(db, 'test_runs', 'pipeline_id', 'pipeline_id TEXT');
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_test_runs_pipeline
+      ON test_runs(project_id, pipeline_id)
+      WHERE pipeline_id IS NOT NULL;
+  `);
 }
 
 export function openDatabase(dbPath: string): Db {

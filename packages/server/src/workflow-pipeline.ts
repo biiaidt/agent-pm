@@ -83,6 +83,7 @@ function mergeExternalRefs(
     if (patch.build_number !== undefined) merged.build_number = patch.build_number;
     if (patch.version !== undefined) merged.version = patch.version;
     if (patch.channel !== undefined) merged.channel = patch.channel;
+    if (patch.variant_key !== undefined) merged.variant_key = patch.variant_key;
     if (patch.test_run_id !== undefined) merged.test_run_id = patch.test_run_id;
     if (patch.test_task_id !== undefined) merged.test_task_id = patch.test_task_id;
     if (patch.worker_dispatch_id !== undefined) {
@@ -2118,5 +2119,1609 @@ export class WorkflowPipelineService {
     });
 
     return this.buildDetail(pipelineRow, stepRows, nowMs);
+  }
+}
+
+// =====================================================================
+// APM-35: Automatic Test Hub <-> Workflow Pipeline In-Transaction Sync
+// Must be invoked inside an active `withImmediateTransaction(db, ...)`
+// so Test Run mutations and Workflow Pipeline updates commit atomically.
+// =====================================================================
+
+export const TEST_HUB_STANDARD_STEPS = [
+  {
+    step_key: 'auto_stages',
+    title: '自动化测试阶段',
+    stage_type: 'test_hub',
+  },
+  {
+    step_key: 'human_signoff',
+    title: '人工配合与签收',
+    stage_type: 'human_signoff',
+  },
+  {
+    step_key: 'release_summary',
+    title: '测试结论与发布汇总',
+    stage_type: 'release',
+  },
+] as const;
+
+export function sanitizeWorkflowIdempotencyKey(raw: string): string {
+  const cleaned = raw.trim().replace(/[^A-Za-z0-9._:/@-]+/g, '-');
+  const prefixed = /^[A-Za-z0-9]/.test(cleaned) ? cleaned : `k-${cleaned || 'default'}`;
+  return prefixed.slice(0, 160);
+}
+
+function extractFirstCommitSha(commits: unknown): string | undefined {
+  if (!Array.isArray(commits) || commits.length === 0) return undefined;
+  const first = commits[0];
+  if (typeof first === 'string' && first.trim().length > 0) {
+    return first.trim().slice(0, 120);
+  }
+  if (first && typeof first === 'object' && 'sha' in first) {
+    const sha = String((first as { sha?: unknown }).sha ?? '').trim();
+    if (sha.length > 0) return sha.slice(0, 120);
+  }
+  return undefined;
+}
+
+function findPipelineRowInTx(db: Db, idOrKey: string): Row | undefined {
+  const trimmed = idOrKey.trim();
+  const byKey = db
+    .prepare('SELECT * FROM workflow_pipelines WHERE UPPER(pipeline_key) = UPPER(?)')
+    .get(trimmed) as Row | undefined;
+  if (byKey) return byKey;
+  return db.prepare('SELECT * FROM workflow_pipelines WHERE id = ?').get(trimmed) as
+    | Row
+    | undefined;
+}
+
+function loadPipelineStepsInTx(db: Db, pipelineId: string): Row[] {
+  return db
+    .prepare('SELECT * FROM workflow_steps WHERE pipeline_id = ? ORDER BY step_order ASC')
+    .all(pipelineId) as Row[];
+}
+
+function appendPipelineEventInTx(
+  db: Db,
+  pipelineId: string,
+  projectId: string,
+  stepKey: string | null,
+  eventType: string,
+  actor: { role: string; name: string },
+  payload: Record<string, unknown>,
+  createdAt: string,
+): void {
+  db.prepare(
+    `INSERT INTO workflow_pipeline_events
+      (pipeline_id, project_id, step_key, event_type, actor_role, actor_name, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    pipelineId,
+    projectId,
+    stepKey,
+    eventType,
+    actor.role,
+    actor.name,
+    JSON.stringify(payload),
+    createdAt,
+  );
+}
+
+function isStandardTestHubSteps(stepRows: Row[]): boolean {
+  const keys = new Set(stepRows.map((s) => String(s.step_key)));
+  return keys.has('auto_stages') && keys.has('human_signoff') && keys.has('release_summary');
+}
+
+function findTestHubAutoStep(stepRows: Row[], currentStepKey: string | null): Row | undefined {
+  return (
+    stepRows.find((s) => String(s.step_key) === 'auto_stages') ??
+    stepRows.find((s) => String(s.stage_type) === 'test_hub' || String(s.step_key) === 'test_hub') ??
+    (currentStepKey ? stepRows.find((s) => String(s.step_key) === currentStepKey) : undefined) ??
+    stepRows.find((s) => String(s.status) !== 'completed') ??
+    stepRows[0]
+  );
+}
+
+function findTestHubHumanStep(stepRows: Row[]): Row | undefined {
+  return (
+    stepRows.find((s) => String(s.step_key) === 'human_signoff') ??
+    stepRows.find((s) => String(s.stage_type) === 'human_signoff')
+  );
+}
+
+function findTestHubSummaryStep(stepRows: Row[]): Row | undefined {
+  return stepRows.find((s) => String(s.step_key) === 'release_summary');
+}
+
+function buildTestRunExternalRefs(params: {
+  runId: string;
+  testTaskId: string;
+  rootRunId: string;
+  suiteKey: string;
+  round: number;
+  rerunMode: string;
+  variantKey: string | null;
+  scope: string;
+  runStatus?: string;
+  artifact: {
+    version?: string;
+    build_number?: string;
+    channel?: string;
+    commits?: unknown[];
+  };
+  linkedTaskKeys?: string[];
+  extraPatch?: Record<string, string | number | boolean | null>;
+}): WorkflowExternalRefs {
+  const firstCommit = extractFirstCommitSha(params.artifact.commits);
+  const refs: WorkflowExternalRefs = {
+    test_run_id: params.runId,
+    test_task_id: params.testTaskId,
+    ...(params.artifact.version ? { version: params.artifact.version.slice(0, 80) } : {}),
+    ...(params.artifact.build_number
+      ? { build_number: params.artifact.build_number.slice(0, 120) }
+      : {}),
+    ...(params.artifact.channel ? { channel: params.artifact.channel.slice(0, 80) } : {}),
+    ...(params.variantKey ? { variant_key: params.variantKey.slice(0, 120) } : {}),
+    ...(firstCommit ? { commit: firstCommit } : {}),
+    ...(params.linkedTaskKeys && params.linkedTaskKeys.length > 0
+      ? { linked_task_keys: normalizeTaskKeys(params.linkedTaskKeys).slice(0, 50) }
+      : {}),
+    extra: {
+      suite_key: params.suiteKey,
+      scope: params.scope,
+      round: params.round,
+      root_run_id: params.rootRunId,
+      rerun_mode: params.rerunMode,
+      ...(params.runStatus ? { test_run_status: params.runStatus } : {}),
+      ...(params.extraPatch ?? {}),
+    },
+  };
+  return refs;
+}
+
+export interface EnsurePipelineForTestRunParams {
+  projectId: string;
+  projectKeyPrefix: string;
+  runId: string;
+  testTaskId: string;
+  rootRunId: string;
+  suiteKey: string;
+  suiteName: string;
+  round: number;
+  rerunMode: string;
+  variantKey: string | null;
+  scope: string;
+  artifact: {
+    version: string;
+    build_number?: string;
+    channel?: string;
+    commits?: unknown[];
+  };
+  explicitPipelineId?: string | null;
+  parentPipelineId?: string | null;
+  runIdempotencyKey?: string | null;
+  linkedTaskKeys?: string[];
+}
+
+export interface EnsurePipelineForTestRunResult {
+  pipelineId: string;
+  pipelineKey: string;
+  created: boolean;
+  reused: boolean;
+}
+
+/**
+ * APM-35 AC-1: Automatically creates (idempotently) or links/upgrades a `WP-*`
+ * workflow pipeline whenever `create_test_run` or `rerun_test_run` succeeds.
+ * Must be called inside an IMMEDIATE transaction.
+ */
+export function ensureWorkflowPipelineForTestRunInTx(
+  db: Db,
+  params: EnsurePipelineForTestRunParams,
+  actor: AuthActor,
+  now: string,
+): EnsurePipelineForTestRunResult {
+  const actorInfo = { role: actor.role, name: actor.display_name ?? actor.name };
+  const refsPatch = buildTestRunExternalRefs({
+    runId: params.runId,
+    testTaskId: params.testTaskId,
+    rootRunId: params.rootRunId,
+    suiteKey: params.suiteKey,
+    round: params.round,
+    rerunMode: params.rerunMode,
+    variantKey: params.variantKey,
+    scope: params.scope,
+    runStatus: 'queued',
+    artifact: params.artifact,
+    linkedTaskKeys: params.linkedTaskKeys,
+  });
+
+  const attachOrUpgradeExisting = (
+    pRow: Row,
+    options: { isExplicit: boolean; allowReopenTerminal: boolean },
+  ): EnsurePipelineForTestRunResult => {
+    const pipelineId = String(pRow.id);
+    const pipelineKey = String(pRow.pipeline_key);
+    const prevStatus = String(pRow.status) as WorkflowPipelineStatus;
+    const isTerminal = prevStatus === 'completed' || prevStatus === 'canceled';
+
+    if (isTerminal && !options.allowReopenTerminal) {
+      throw new HttpError(
+        409,
+        'PIPELINE_ALREADY_TERMINAL',
+        `Workflow pipeline "${pipelineKey}" is already ${prevStatus} and cannot be attached to a new test run`,
+      );
+    }
+
+    const stepRows = loadPipelineStepsInTx(db, pipelineId);
+    const standard = isStandardTestHubSteps(stepRows);
+    const testStep = findTestHubAutoStep(
+      stepRows,
+      pRow.current_step_key ? String(pRow.current_step_key) : null,
+    );
+
+    const existingPipelineRefs = parseJson<WorkflowExternalRefs>(pRow.external_refs_json, {});
+    const existingLinkedKeys = parseJson<string[]>(pRow.linked_task_keys_json, []);
+    const mergedPipelineRefs = mergeExternalRefs(
+      existingPipelineRefs,
+      refsPatch,
+      [...existingLinkedKeys, ...(params.linkedTaskKeys ?? [])],
+    );
+    const mergedLinkedKeys = mergedPipelineRefs.linked_task_keys ?? [];
+
+    let nextPipelineStatus: WorkflowPipelineStatus = prevStatus;
+    let nextCurrentStepKey: string | null = pRow.current_step_key
+      ? String(pRow.current_step_key)
+      : testStep
+        ? String(testStep.step_key)
+        : null;
+    let clearTerminalFields = false;
+
+    if (standard) {
+      // Standard 3-step Test Hub pipeline: upgrade/reopen for the new round cleanly
+      const autoStep = findTestHubAutoStep(stepRows, null);
+      const humanStep = findTestHubHumanStep(stepRows);
+      const summaryStep = findTestHubSummaryStep(stepRows);
+      if (autoStep) {
+        const mergedStepRefs = mergeExternalRefs(
+          parseJson<WorkflowExternalRefs>(autoStep.external_refs_json, {}),
+          refsPatch,
+          mergedLinkedKeys,
+        );
+        db.prepare(
+          `UPDATE workflow_steps
+           SET status = 'running',
+               external_refs_json = ?,
+               heartbeat_at = ?,
+               last_error = NULL,
+               result_summary = NULL,
+               started_at = COALESCE(started_at, ?),
+               completed_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(mergedStepRefs), now, now, now, String(autoStep.id));
+        nextCurrentStepKey = String(autoStep.step_key);
+      }
+      for (const downstream of [humanStep, summaryStep]) {
+        if (!downstream) continue;
+        db.prepare(
+          `UPDATE workflow_steps
+           SET status = 'pending',
+               last_error = NULL,
+               result_summary = NULL,
+               completed_at = NULL,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(now, String(downstream.id));
+      }
+      nextPipelineStatus = 'running';
+      clearTerminalFields = true;
+    } else if (testStep) {
+      // Custom pipeline explicitly attached (e.g. merge -> build -> test_hub -> human_signoff -> release)
+      const stepOrder = Number(testStep.step_order);
+      const hasIncompleteEarlierStep = stepRows.some(
+        (s) => Number(s.step_order) < stepOrder && String(s.status) !== 'completed',
+      );
+      const mergedStepRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(testStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      if (!hasIncompleteEarlierStep) {
+        const curStepStatus = String(testStep.status) as WorkflowStepStatus;
+        if (
+          curStepStatus === 'pending' ||
+          curStepStatus === 'stalled' ||
+          curStepStatus === 'failed' ||
+          curStepStatus === 'canceled' ||
+          (curStepStatus === 'completed' && options.allowReopenTerminal)
+        ) {
+          db.prepare(
+            `UPDATE workflow_steps
+             SET status = 'running',
+                 external_refs_json = ?,
+                 heartbeat_at = ?,
+                 last_error = NULL,
+                 completed_at = NULL,
+                 started_at = COALESCE(started_at, ?),
+                 updated_at = ?
+             WHERE id = ?`,
+          ).run(JSON.stringify(mergedStepRefs), now, now, now, String(testStep.id));
+          nextPipelineStatus = 'running';
+          nextCurrentStepKey = String(testStep.step_key);
+          clearTerminalFields = true;
+        } else {
+          db.prepare(
+            `UPDATE workflow_steps
+             SET external_refs_json = ?, heartbeat_at = ?, updated_at = ?
+             WHERE id = ?`,
+          ).run(JSON.stringify(mergedStepRefs), now, now, String(testStep.id));
+        }
+      } else {
+        // Earlier custom steps are still active/pending: preserve order and only attach refs
+        db.prepare(
+          `UPDATE workflow_steps
+           SET external_refs_json = ?, updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(mergedStepRefs), now, String(testStep.id));
+      }
+    }
+
+    let nextPipelineName = String(pRow.name);
+    if (standard && String(pRow.pipeline_type) === 'test_run') {
+      const buildTag = params.artifact.build_number ? ` #${params.artifact.build_number}` : '';
+      const variantTag = params.variantKey ? ` [${params.variantKey}]` : '';
+      nextPipelineName = `${params.suiteName} ${params.artifact.version}${buildTag}${variantTag} (${params.testTaskId})`.slice(0, 200);
+    }
+
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET name = ?,
+           status = ?,
+           current_step_key = ?,
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           heartbeat_at = ?,
+           needs_human_attention = CASE WHEN ? THEN 0 ELSE needs_human_attention END,
+           recovery_action = CASE WHEN ? THEN 'none' ELSE recovery_action END,
+           last_error = CASE WHEN ? THEN NULL ELSE last_error END,
+           completed_at = CASE WHEN ? THEN NULL ELSE completed_at END,
+           canceled_at = CASE WHEN ? THEN NULL ELSE canceled_at END,
+           canceled_reason = CASE WHEN ? THEN NULL ELSE canceled_reason END,
+           started_at = COALESCE(started_at, ?),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextPipelineName,
+      nextPipelineStatus,
+      nextCurrentStepKey,
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      clearTerminalFields ? 1 : 0,
+      clearTerminalFields ? 1 : 0,
+      clearTerminalFields ? 1 : 0,
+      clearTerminalFields ? 1 : 0,
+      clearTerminalFields ? 1 : 0,
+      clearTerminalFields ? 1 : 0,
+      now,
+      now,
+      pipelineId,
+    );
+
+    appendPipelineEventInTx(
+      db,
+      pipelineId,
+      params.projectId,
+      nextCurrentStepKey,
+      params.round > 1 || params.parentPipelineId ? 'test_run_rerun_linked' : 'test_run_linked',
+      actorInfo,
+      {
+        test_run_id: params.runId,
+        test_task_id: params.testTaskId,
+        suite_key: params.suiteKey,
+        round: params.round,
+        rerun_mode: params.rerunMode,
+        variant_key: params.variantKey,
+        build_number: params.artifact.build_number ?? null,
+        version: params.artifact.version,
+        previous_pipeline_status: prevStatus,
+        explicit: options.isExplicit,
+      },
+      now,
+    );
+
+    return { pipelineId, pipelineKey, created: false, reused: true };
+  };
+
+  // 1. Explicit pipeline_id passed by caller
+  if (params.explicitPipelineId) {
+    const explicitRow = findPipelineRowInTx(db, params.explicitPipelineId);
+    if (!explicitRow) {
+      throw new HttpError(
+        404,
+        'PIPELINE_NOT_FOUND',
+        `Workflow pipeline "${params.explicitPipelineId}" not found`,
+      );
+    }
+    const targetProjectId = String(explicitRow.project_id);
+    assertProjectAccess(actor, targetProjectId);
+    if (targetProjectId !== params.projectId) {
+      throw new HttpError(
+        400,
+        'PIPELINE_PROJECT_MISMATCH',
+        `Workflow pipeline "${String(explicitRow.pipeline_key)}" belongs to project "${targetProjectId}", not "${params.projectId}"`,
+      );
+    }
+    const isSameAsParent =
+      Boolean(params.parentPipelineId) && String(explicitRow.id) === params.parentPipelineId;
+    return attachOrUpgradeExisting(explicitRow, {
+      isExplicit: true,
+      allowReopenTerminal: isSameAsParent || params.round > 1,
+    });
+  }
+
+  // 2. Reuse existing pipeline from parent_run or same lineage root_run_id
+  if (params.parentPipelineId) {
+    const parentPipe = findPipelineRowInTx(db, params.parentPipelineId);
+    if (parentPipe && String(parentPipe.project_id) === params.projectId) {
+      return attachOrUpgradeExisting(parentPipe, {
+        isExplicit: false,
+        allowReopenTerminal: true,
+      });
+    }
+  }
+
+  const lineageSiblingWithPipe = db
+    .prepare(
+      `SELECT pipeline_id FROM test_runs
+       WHERE project_id = ?
+         AND (root_run_id = ? OR id = ?)
+         AND pipeline_id IS NOT NULL
+       ORDER BY seq DESC
+       LIMIT 1`,
+    )
+    .get(params.projectId, params.rootRunId, params.rootRunId) as
+    | { pipeline_id: string }
+    | undefined;
+  if (lineageSiblingWithPipe?.pipeline_id) {
+    const lineagePipe = findPipelineRowInTx(db, String(lineageSiblingWithPipe.pipeline_id));
+    if (lineagePipe && String(lineagePipe.project_id) === params.projectId) {
+      return attachOrUpgradeExisting(lineagePipe, {
+        isExplicit: false,
+        allowReopenTerminal: true,
+      });
+    }
+  }
+
+  // 3. Idempotent lookup by derived workflow idempotency_key
+  const idempotencyKey = params.runIdempotencyKey
+    ? sanitizeWorkflowIdempotencyKey(`testhub:idem:${params.runIdempotencyKey}`)
+    : sanitizeWorkflowIdempotencyKey(`testhub:root:${params.rootRunId}`);
+
+  const existingByIdem = db
+    .prepare('SELECT * FROM workflow_pipelines WHERE project_id = ? AND idempotency_key = ?')
+    .get(params.projectId, idempotencyKey) as Row | undefined;
+  if (existingByIdem) {
+    return attachOrUpgradeExisting(existingByIdem, {
+      isExplicit: false,
+      allowReopenTerminal: true,
+    });
+  }
+
+  // 4. Create new standard 3-step Test Hub pipeline atomically
+  const projectRow = db
+    .prepare('SELECT next_pipeline_seq, key_prefix FROM projects WHERE id = ?')
+    .get(params.projectId) as { next_pipeline_seq?: number; key_prefix: string };
+  const seq = Math.max(1, Number(projectRow?.next_pipeline_seq ?? 1));
+  const keyPrefix = String(projectRow?.key_prefix ?? params.projectKeyPrefix);
+  const pipelineKey = `WP-${keyPrefix}-${seq}`;
+  const pipelineId = crypto.randomUUID();
+
+  db.prepare('UPDATE projects SET next_pipeline_seq = ?, updated_at = ? WHERE id = ?').run(
+    seq + 1,
+    now,
+    params.projectId,
+  );
+
+  const buildTag = params.artifact.build_number ? ` #${params.artifact.build_number}` : '';
+  const variantTag = params.variantKey ? ` [${params.variantKey}]` : '';
+  const rawName = `${params.suiteName} ${params.artifact.version}${buildTag}${variantTag} (${params.testTaskId})`;
+  const safeName = rawName.slice(0, 200);
+  const linkedTaskKeys = normalizeTaskKeys(params.linkedTaskKeys);
+  const initialRefs = mergeExternalRefs({}, refsPatch, linkedTaskKeys);
+
+  db.prepare(
+    `INSERT INTO workflow_pipelines
+      (id, pipeline_key, project_id, idempotency_key, name, pipeline_type, status,
+       current_step_key, external_refs_json, linked_task_keys_json, heartbeat_at,
+       stall_timeout_seconds, retry_count, max_retries, needs_human_attention,
+       recovery_hint, recovery_action, last_error, claimed_by_role, claimed_by_name,
+       claimed_dispatch_id, created_by_role, created_by_name, redaction_reasons_json,
+       started_at, completed_at, canceled_at, canceled_reason, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'test_run', 'running', 'auto_stages', ?, ?, ?, 1800, 0, 3, 0, NULL, 'none', NULL, ?, ?, NULL, ?, ?, '[]', ?, NULL, NULL, NULL, ?, ?)`,
+  ).run(
+    pipelineId,
+    pipelineKey,
+    params.projectId,
+    idempotencyKey,
+    safeName,
+    JSON.stringify(initialRefs),
+    JSON.stringify(initialRefs.linked_task_keys ?? []),
+    now,
+    actorInfo.role,
+    actorInfo.name,
+    actorInfo.role,
+    actorInfo.name,
+    now,
+    now,
+    now,
+  );
+
+  const stepStmt = db.prepare(
+    `INSERT INTO workflow_steps
+      (id, pipeline_id, project_id, step_order, step_key, title, stage_type, status,
+       external_refs_json, heartbeat_at, stall_timeout_seconds, retry_count, max_retries,
+       recovery_hint, last_error, result_summary, worker_dispatch_id, started_at, completed_at,
+       created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1800, 0, 3, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)`,
+  );
+
+  TEST_HUB_STANDARD_STEPS.forEach((step, idx) => {
+    const isFirst = idx === 0;
+    stepStmt.run(
+      crypto.randomUUID(),
+      pipelineId,
+      params.projectId,
+      idx + 1,
+      step.step_key,
+      step.title,
+      step.stage_type,
+      isFirst ? 'running' : 'pending',
+      JSON.stringify(isFirst ? initialRefs : {}),
+      isFirst ? now : null,
+      isFirst ? now : null,
+      now,
+      now,
+    );
+  });
+
+  appendPipelineEventInTx(
+    db,
+    pipelineId,
+    params.projectId,
+    'auto_stages',
+    'pipeline_created',
+    actorInfo,
+    {
+      pipeline_key: pipelineKey,
+      name: safeName,
+      pipeline_type: 'test_run',
+      source: 'test_hub_auto',
+      steps_count: TEST_HUB_STANDARD_STEPS.length,
+      idempotency_key: idempotencyKey,
+      test_run_id: params.runId,
+      test_task_id: params.testTaskId,
+      suite_key: params.suiteKey,
+      round: params.round,
+      variant_key: params.variantKey,
+      build_number: params.artifact.build_number ?? null,
+    },
+    now,
+  );
+
+  return { pipelineId, pipelineKey, created: true, reused: false };
+}
+
+export interface SyncPipelineWithTestRunParams {
+  pipelineId: string;
+  runRow: Row;
+  trigger:
+    | 'created'
+    | 'claimed'
+    | 'heartbeat'
+    | 'human_paused'
+    | 'human_updated'
+    | 'human_resumed'
+    | 'result_reported'
+    | 'blocked'
+    | 'completed'
+    | 'canceled';
+  linkedTaskKeys?: string[];
+  waitingForHumanReady?: boolean;
+  waitingHumanExecs?: Array<{
+    case_key: string;
+    title: string;
+    human_stage: string | null;
+    instruction_for_human: string | null;
+  }>;
+  executionSummary?: {
+    total: number;
+    pending: number;
+    running: number;
+    waiting_for_human: number;
+    passed: number;
+    warning: number;
+    failed: number;
+    skipped: number;
+  };
+  cancelReason?: string;
+}
+
+/**
+ * APM-35 AC-2: Atomically synchronizes an associated `WP-*` workflow pipeline
+ * inside the same IMMEDIATE transaction as Test Run state transitions.
+ * Returns an optional webhook payload to dispatch AFTER commit.
+ */
+export function syncWorkflowPipelineWithTestRunInTx(
+  db: Db,
+  params: SyncPipelineWithTestRunParams,
+  actor: AuthActor | null,
+  now: string,
+): WorkflowPipelineWebhookPayload | null {
+  const pRow = findPipelineRowInTx(db, params.pipelineId);
+  if (!pRow) return null;
+
+  const pipelineId = String(pRow.id);
+  const projectId = String(pRow.project_id);
+  const runId = String(params.runRow.id);
+  const testTaskId = String(params.runRow.test_task_id);
+  const rootRunId = params.runRow.root_run_id ? String(params.runRow.root_run_id) : runId;
+  const runStatus = String(params.runRow.status);
+  const actorInfo = actor
+    ? { role: actor.role, name: actor.display_name ?? actor.name }
+    : { role: 'orchestrator', name: 'test-hub-auto-sync' };
+
+  const existingPipelineRefs = parseJson<WorkflowExternalRefs>(pRow.external_refs_json, {});
+  const existingLinkedKeys = parseJson<string[]>(pRow.linked_task_keys_json, []);
+
+  // Guard against out-of-order late updates from an older round overwriting a newer rerun on the same WP-*
+  if (
+    existingPipelineRefs.test_run_id &&
+    existingPipelineRefs.test_run_id !== runId
+  ) {
+    if (params.linkedTaskKeys && params.linkedTaskKeys.length > 0) {
+      syncWorkflowPipelineLinkedTasksInTx(db, pipelineId, params.linkedTaskKeys, actor, now);
+    }
+    return null;
+  }
+
+  const artifact = parseJson<{
+    version?: string;
+    build_number?: string;
+    channel?: string;
+    commits?: unknown[];
+  }>(params.runRow.artifact_json, {});
+  const variantKey =
+    params.runRow.variant_key === null || params.runRow.variant_key === undefined
+      ? null
+      : String(params.runRow.variant_key);
+  const scope =
+    params.runRow.scope === 'delta_plus_smoke' ? 'delta_plus_smoke' : 'full';
+  const summaryCounts = params.executionSummary;
+
+  const refsPatch = buildTestRunExternalRefs({
+    runId,
+    testTaskId,
+    rootRunId,
+    suiteKey: String(params.runRow.suite_key ?? ''),
+    round: Number(params.runRow.round ?? 1),
+    rerunMode: String(params.runRow.rerun_mode ?? 'full'),
+    variantKey,
+    scope,
+    runStatus,
+    artifact,
+    linkedTaskKeys: params.linkedTaskKeys,
+    extraPatch: summaryCounts
+      ? {
+          exec_total: summaryCounts.total,
+          exec_passed: summaryCounts.passed,
+          exec_warning: summaryCounts.warning,
+          exec_failed: summaryCounts.failed,
+          exec_waiting_human: summaryCounts.waiting_for_human,
+        }
+      : undefined,
+  });
+
+  const mergedPipelineRefs = mergeExternalRefs(
+    existingPipelineRefs,
+    refsPatch,
+    [...existingLinkedKeys, ...(params.linkedTaskKeys ?? [])],
+  );
+  const mergedLinkedKeys = mergedPipelineRefs.linked_task_keys ?? [];
+
+  const pStatus = String(pRow.status) as WorkflowPipelineStatus;
+  if (pStatus === 'completed' || pStatus === 'canceled') {
+    // Pipeline is already terminal; only keep linked_task_keys/refs fresh if needed
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET external_refs_json = ?, linked_task_keys_json = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      pipelineId,
+    );
+    return null;
+  }
+
+  const stepRows = loadPipelineStepsInTx(db, pipelineId);
+  if (stepRows.length === 0) return null;
+
+  const standard = isStandardTestHubSteps(stepRows);
+  const currentStepKey = pRow.current_step_key ? String(pRow.current_step_key) : null;
+  const autoStep = findTestHubAutoStep(stepRows, currentStepKey);
+  const humanStep = findTestHubHumanStep(stepRows);
+  const summaryStep = findTestHubSummaryStep(stepRows);
+  const nowMs = Date.parse(now);
+
+  // --- Branch A: Test Run canceled -> cancel_workflow_pipeline atomically ---
+  if (runStatus === 'canceled') {
+    const rawReason =
+      params.cancelReason ??
+      (params.runRow.blocked_reason ? String(params.runRow.blocked_reason) : null) ??
+      `Test run ${testTaskId} canceled`;
+    const safeReason = sanitizeOptionalText(rawReason, 2000);
+    const mergedReasons = mergeRedactionReasons(
+      parseJson<string[]>(pRow.redaction_reasons_json, []),
+      safeReason.reasons,
+    );
+
+    db.prepare(
+      `UPDATE workflow_steps
+       SET status = 'canceled', updated_at = ?
+       WHERE pipeline_id = ? AND status NOT IN ('completed', 'canceled')`,
+    ).run(now, pipelineId);
+
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET status = 'canceled',
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           needs_human_attention = 0,
+           recovery_action = 'none',
+           canceled_at = ?,
+           canceled_reason = ?,
+           redaction_reasons_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      safeReason.text,
+      JSON.stringify(mergedReasons),
+      now,
+      pipelineId,
+    );
+
+    appendPipelineEventInTx(
+      db,
+      pipelineId,
+      projectId,
+      currentStepKey,
+      'pipeline_canceled',
+      actorInfo,
+      {
+        source: 'test_hub_auto_sync',
+        test_task_id: testTaskId,
+        reason: safeReason.text,
+      },
+      now,
+    );
+    return null;
+  }
+
+  // --- Branch B: Test Run blocked -> fail_workflow_step atomically ---
+  if (runStatus === 'blocked') {
+    const humanActive =
+      humanStep &&
+      (String(humanStep.status) === 'running' ||
+        String(humanStep.status) === 'waiting_external' ||
+        String(humanStep.status) === 'stalled');
+    const targetStep =
+      (humanActive ? humanStep : autoStep) ??
+      stepRows.find((s) => String(s.status) !== 'completed') ??
+      stepRows[0];
+
+    const rawError = params.runRow.blocked_reason
+      ? String(params.runRow.blocked_reason)
+      : `Test run ${testTaskId} blocked`;
+    const safeError = sanitizeOptionalText(rawError, 4000);
+    const errorText = safeError.text ?? rawError;
+    const hintText = `修复 ${testTaskId} 失败测试项后发起 rerun_test_run，系统将自动复用并恢复当前流程。`;
+
+    // Idempotency guard: if already failed with the same error on this step, only refresh external_refs
+    if (
+      pStatus === 'failed' &&
+      String(targetStep.status) === 'failed' &&
+      String(pRow.last_error ?? '') === errorText
+    ) {
+      db.prepare(
+        `UPDATE workflow_pipelines
+         SET external_refs_json = ?, linked_task_keys_json = ?, updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        JSON.stringify(mergedPipelineRefs),
+        JSON.stringify(mergedLinkedKeys),
+        now,
+        pipelineId,
+      );
+      return null;
+    }
+
+    const nextStepRetry = Number(targetStep.retry_count ?? 0) + 1;
+    const stepMaxRetries = Number(targetStep.max_retries ?? pRow.max_retries ?? 3);
+    const nextPipeRetry = Number(pRow.retry_count ?? 0) + 1;
+    const pipeMaxRetries = Number(pRow.max_retries ?? 3);
+
+    const circuitBroken = nextStepRetry >= stepMaxRetries || nextPipeRetry >= pipeMaxRetries;
+    const recoveryAction: WorkflowRecoveryAction = circuitBroken
+      ? 'escalate_human'
+      : 'retry_failed_step';
+
+    const mergedStepRefs = mergeExternalRefs(
+      parseJson<WorkflowExternalRefs>(targetStep.external_refs_json, {}),
+      refsPatch,
+      mergedLinkedKeys,
+    );
+    const mergedReasons = mergeRedactionReasons(
+      parseJson<string[]>(pRow.redaction_reasons_json, []),
+      safeError.reasons,
+    );
+
+    db.prepare(
+      `UPDATE workflow_steps
+       SET status = 'failed',
+           external_refs_json = ?,
+           retry_count = ?,
+           last_error = ?,
+           recovery_hint = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      JSON.stringify(mergedStepRefs),
+      nextStepRetry,
+      errorText,
+      hintText,
+      now,
+      String(targetStep.id),
+    );
+
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET status = 'failed',
+           current_step_key = ?,
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           retry_count = ?,
+           needs_human_attention = ?,
+           recovery_action = ?,
+           recovery_hint = ?,
+           last_error = ?,
+           redaction_reasons_json = ?,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      String(targetStep.step_key),
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      nextPipeRetry,
+      boolToInt(circuitBroken),
+      recoveryAction,
+      hintText,
+      errorText,
+      JSON.stringify(mergedReasons),
+      now,
+      pipelineId,
+    );
+
+    appendPipelineEventInTx(
+      db,
+      pipelineId,
+      projectId,
+      String(targetStep.step_key),
+      'step_failed',
+      actorInfo,
+      {
+        source: 'test_hub_auto_sync',
+        test_task_id: testTaskId,
+        error: errorText,
+        retryable: true,
+        step_retry_count: nextStepRetry,
+        step_max_retries: stepMaxRetries,
+        pipeline_retry_count: nextPipeRetry,
+        pipeline_max_retries: pipeMaxRetries,
+        circuit_broken: circuitBroken,
+      },
+      now,
+    );
+
+    if (circuitBroken) {
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        String(targetStep.step_key),
+        'pipeline_circuit_broken',
+        actorInfo,
+        {
+          source: 'test_hub_auto_sync',
+          test_task_id: testTaskId,
+          reason: 'max_retries_exceeded',
+          retry_count: nextPipeRetry,
+          max_retries: pipeMaxRetries,
+        },
+        now,
+      );
+    }
+
+    const updatedPipeRow = db
+      .prepare('SELECT * FROM workflow_pipelines WHERE id = ?')
+      .get(pipelineId) as Row;
+    const updatedStepRows = loadPipelineStepsInTx(db, pipelineId);
+    const evalInfo = evaluatePipelineHealth(updatedPipeRow, updatedStepRows, nowMs);
+    const dto = toPipelineDTO(updatedPipeRow, evalInfo);
+    const eventType: WorkflowPipelineWebhookEventType = circuitBroken
+      ? 'workflow_pipeline.circuit_broken'
+      : 'workflow_pipeline.failed_retryable';
+    return buildWebhookPayload(eventType, dto, actorInfo);
+  }
+
+  // --- Branch C: Test Run passed / passed_with_warnings -> advance_workflow_step to completed ---
+  if (runStatus === 'passed' || runStatus === 'passed_with_warnings') {
+    const storedWarnings = parseJson<unknown[]>(params.runRow.warnings_summary_json, []);
+    const warningCount = storedWarnings.length;
+    const summaryText =
+      runStatus === 'passed_with_warnings'
+        ? `Test Run ${testTaskId} 通过（含 ${warningCount} 项警告，release_qualified=true）`
+        : `Test Run ${testTaskId} 全部通过（release_qualified=true）`;
+
+    if (standard && autoStep && humanStep && summaryStep) {
+      if (String(autoStep.status) !== 'completed') {
+        const autoRefs = mergeExternalRefs(
+          parseJson<WorkflowExternalRefs>(autoStep.external_refs_json, {}),
+          refsPatch,
+          mergedLinkedKeys,
+        );
+        db.prepare(
+          `UPDATE workflow_steps
+           SET status = 'completed',
+               external_refs_json = ?,
+               heartbeat_at = ?,
+               result_summary = COALESCE(result_summary, '自动化测试阶段全部通过'),
+               last_error = NULL,
+               started_at = COALESCE(started_at, ?),
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(autoRefs), now, now, now, now, String(autoStep.id));
+      }
+
+      if (String(humanStep.status) !== 'completed') {
+        const humanSummary = humanStep.started_at
+          ? '人工配合与签收已通过'
+          : '无人工阻塞项，自动通过';
+        const humanRefs = mergeExternalRefs(
+          parseJson<WorkflowExternalRefs>(humanStep.external_refs_json, {}),
+          refsPatch,
+          mergedLinkedKeys,
+        );
+        db.prepare(
+          `UPDATE workflow_steps
+           SET status = 'completed',
+               external_refs_json = ?,
+               heartbeat_at = ?,
+               result_summary = COALESCE(result_summary, ?),
+               recovery_hint = NULL,
+               last_error = NULL,
+               started_at = COALESCE(started_at, ?),
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(humanRefs), now, humanSummary, now, now, now, String(humanStep.id));
+      }
+
+      const summaryRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(summaryStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      db.prepare(
+        `UPDATE workflow_steps
+         SET status = 'completed',
+             external_refs_json = ?,
+             heartbeat_at = ?,
+             result_summary = ?,
+             recovery_hint = NULL,
+             last_error = NULL,
+             started_at = COALESCE(started_at, ?),
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(JSON.stringify(summaryRefs), now, summaryText, now, now, now, String(summaryStep.id));
+
+      db.prepare(
+        `UPDATE workflow_pipelines
+         SET status = 'completed',
+             current_step_key = 'release_summary',
+             external_refs_json = ?,
+             linked_task_keys_json = ?,
+             heartbeat_at = ?,
+             needs_human_attention = 0,
+             recovery_action = 'none',
+             recovery_hint = NULL,
+             last_error = NULL,
+             started_at = COALESCE(started_at, ?),
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        JSON.stringify(mergedPipelineRefs),
+        JSON.stringify(mergedLinkedKeys),
+        now,
+        now,
+        now,
+        now,
+        pipelineId,
+      );
+
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        'release_summary',
+        'step_completed',
+        actorInfo,
+        {
+          source: 'test_hub_auto_sync',
+          test_task_id: testTaskId,
+          test_run_status: runStatus,
+          result_summary: summaryText,
+        },
+        now,
+      );
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        'release_summary',
+        'pipeline_completed',
+        actorInfo,
+        {
+          source: 'test_hub_auto_sync',
+          test_task_id: testTaskId,
+          test_run_status: runStatus,
+          completed_at: now,
+        },
+        now,
+      );
+      return null;
+    }
+
+    // Custom pipeline: complete autoStep (and humanStep if active/waiting), preserving downstream custom steps
+    const completedStepKeys: string[] = [];
+    if (autoStep && String(autoStep.status) !== 'completed') {
+      const autoRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(autoStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      db.prepare(
+        `UPDATE workflow_steps
+         SET status = 'completed',
+             external_refs_json = ?,
+             heartbeat_at = ?,
+             result_summary = ?,
+             last_error = NULL,
+             started_at = COALESCE(started_at, ?),
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(JSON.stringify(autoRefs), now, summaryText, now, now, now, String(autoStep.id));
+      completedStepKeys.push(String(autoStep.step_key));
+    }
+    if (
+      humanStep &&
+      humanStep.id !== autoStep?.id &&
+      (String(humanStep.status) === 'running' ||
+        String(humanStep.status) === 'waiting_external' ||
+        String(humanStep.status) === 'stalled')
+    ) {
+      const humanRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(humanStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      db.prepare(
+        `UPDATE workflow_steps
+         SET status = 'completed',
+             external_refs_json = ?,
+             heartbeat_at = ?,
+             result_summary = ?,
+             recovery_hint = NULL,
+             last_error = NULL,
+             started_at = COALESCE(started_at, ?),
+             completed_at = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(JSON.stringify(humanRefs), now, summaryText, now, now, now, String(humanStep.id));
+      completedStepKeys.push(String(humanStep.step_key));
+    }
+
+    const refreshedSteps = loadPipelineStepsInTx(db, pipelineId);
+    const nextPending = refreshedSteps.find((s) => String(s.status) === 'pending');
+    const allCompleted = refreshedSteps.every((s) => String(s.status) === 'completed');
+
+    let nextPipelineStatus: WorkflowPipelineStatus;
+    let nextStepKey: string | null;
+    let nextRecoveryAction: WorkflowRecoveryAction = 'none';
+    let nextCompletedAt: string | null = null;
+
+    if (allCompleted) {
+      nextPipelineStatus = 'completed';
+      nextStepKey = completedStepKeys[completedStepKeys.length - 1] ?? currentStepKey;
+      nextCompletedAt = now;
+    } else if (nextPending) {
+      nextPipelineStatus = 'stalled';
+      nextStepKey = String(nextPending.step_key);
+      nextRecoveryAction = 'trigger_next_step';
+    } else {
+      const activeOther = refreshedSteps.find((s) => {
+        const st = String(s.status);
+        return st === 'running' || st === 'waiting_external';
+      });
+      nextStepKey = activeOther ? String(activeOther.step_key) : currentStepKey;
+      nextPipelineStatus = activeOther
+        ? (String(activeOther.status) as WorkflowPipelineStatus)
+        : 'running';
+    }
+
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET status = ?,
+           current_step_key = ?,
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           heartbeat_at = ?,
+           recovery_action = ?,
+           needs_human_attention = CASE WHEN ? = 'completed' THEN 0 ELSE needs_human_attention END,
+           last_error = NULL,
+           completed_at = COALESCE(?, completed_at),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextPipelineStatus,
+      nextStepKey,
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      nextRecoveryAction,
+      nextPipelineStatus,
+      nextCompletedAt,
+      now,
+      pipelineId,
+    );
+
+    if (completedStepKeys.length > 0) {
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        completedStepKeys[completedStepKeys.length - 1] ?? null,
+        'step_completed',
+        actorInfo,
+        {
+          source: 'test_hub_auto_sync',
+          test_task_id: testTaskId,
+          completed_steps: completedStepKeys,
+          next_step_key: nextStepKey,
+          pipeline_status: nextPipelineStatus,
+          result_summary: summaryText,
+        },
+        now,
+      );
+    }
+    if (nextPipelineStatus === 'completed') {
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        nextStepKey,
+        'pipeline_completed',
+        actorInfo,
+        { source: 'test_hub_auto_sync', test_task_id: testTaskId, completed_at: now },
+        now,
+      );
+    }
+    return null;
+  }
+
+  // --- Branch D: Active run (queued / running) ---
+  const waitingList = params.waitingHumanExecs ?? [];
+  if (params.waitingForHumanReady && waitingList.length > 0) {
+    const waitingDesc = waitingList
+      .slice(0, 3)
+      .map((w) => `${w.case_key}(${w.human_stage ?? 'awaiting_action'})`)
+      .join(', ');
+    const safeHint = sanitizeOptionalText(
+      `等待人工配合操作：${waitingDesc}${waitingList.length > 3 ? ` 等 ${waitingList.length} 项` : ''}`,
+      2000,
+    );
+    const mergedReasons = mergeRedactionReasons(
+      parseJson<string[]>(pRow.redaction_reasons_json, []),
+      safeHint.reasons,
+    );
+
+    if (humanStep) {
+      const autoWasIncomplete =
+        autoStep &&
+        autoStep.id !== humanStep.id &&
+        String(autoStep.status) !== 'completed';
+      if (autoWasIncomplete && autoStep) {
+        const autoRefs = mergeExternalRefs(
+          parseJson<WorkflowExternalRefs>(autoStep.external_refs_json, {}),
+          refsPatch,
+          mergedLinkedKeys,
+        );
+        db.prepare(
+          `UPDATE workflow_steps
+           SET status = 'completed',
+               external_refs_json = ?,
+               heartbeat_at = ?,
+               result_summary = COALESCE(result_summary, '自动化阶段已完成，进入人工配合与签收'),
+               last_error = NULL,
+               started_at = COALESCE(started_at, ?),
+               completed_at = ?,
+               updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(autoRefs), now, now, now, now, String(autoStep.id));
+
+        appendPipelineEventInTx(
+          db,
+          pipelineId,
+          projectId,
+          String(autoStep.step_key),
+          'step_completed',
+          actorInfo,
+          {
+            source: 'test_hub_auto_sync',
+            test_task_id: testTaskId,
+            next_step_key: String(humanStep.step_key),
+            result_summary: '自动化阶段已完成，进入人工配合与签收',
+          },
+          now,
+        );
+      }
+
+      const prevHumanStatus = String(humanStep.status) as WorkflowStepStatus;
+      const humanRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(humanStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      db.prepare(
+        `UPDATE workflow_steps
+         SET status = 'waiting_external',
+             external_refs_json = ?,
+             heartbeat_at = ?,
+             recovery_hint = ?,
+             last_error = NULL,
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(JSON.stringify(humanRefs), now, safeHint.text, now, now, String(humanStep.id));
+
+      db.prepare(
+        `UPDATE workflow_pipelines
+         SET status = 'waiting_external',
+             current_step_key = ?,
+             external_refs_json = ?,
+             linked_task_keys_json = ?,
+             heartbeat_at = ?,
+             recovery_action = 'none',
+             recovery_hint = ?,
+             redaction_reasons_json = ?,
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        String(humanStep.step_key),
+        JSON.stringify(mergedPipelineRefs),
+        JSON.stringify(mergedLinkedKeys),
+        now,
+        safeHint.text,
+        JSON.stringify(mergedReasons),
+        now,
+        now,
+        pipelineId,
+      );
+
+      if (
+        prevHumanStatus !== 'waiting_external' ||
+        params.trigger === 'human_paused' ||
+        params.trigger === 'human_updated'
+      ) {
+        appendPipelineEventInTx(
+          db,
+          pipelineId,
+          projectId,
+          String(humanStep.step_key),
+          'step_waiting_external',
+          actorInfo,
+          {
+            source: 'test_hub_auto_sync',
+            test_task_id: testTaskId,
+            waiting_cases: waitingList.map((w) => ({
+              case_key: w.case_key,
+              human_stage: w.human_stage,
+            })),
+          },
+          now,
+        );
+      }
+      return null;
+    }
+
+    // Custom pipeline without dedicated human_signoff step: mark autoStep waiting_external
+    if (autoStep) {
+      const autoRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(autoStep.external_refs_json, {}),
+        refsPatch,
+        mergedLinkedKeys,
+      );
+      db.prepare(
+        `UPDATE workflow_steps
+         SET status = 'waiting_external',
+             external_refs_json = ?,
+             heartbeat_at = ?,
+             recovery_hint = ?,
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(JSON.stringify(autoRefs), now, safeHint.text, now, now, String(autoStep.id));
+
+      db.prepare(
+        `UPDATE workflow_pipelines
+         SET status = 'waiting_external',
+             current_step_key = ?,
+             external_refs_json = ?,
+             linked_task_keys_json = ?,
+             heartbeat_at = ?,
+             recovery_action = 'none',
+             recovery_hint = ?,
+             redaction_reasons_json = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      ).run(
+        String(autoStep.step_key),
+        JSON.stringify(mergedPipelineRefs),
+        JSON.stringify(mergedLinkedKeys),
+        now,
+        safeHint.text,
+        JSON.stringify(mergedReasons),
+        now,
+        pipelineId,
+      );
+
+      appendPipelineEventInTx(
+        db,
+        pipelineId,
+        projectId,
+        String(autoStep.step_key),
+        'step_waiting_external',
+        actorInfo,
+        {
+          source: 'test_hub_auto_sync',
+          test_task_id: testTaskId,
+          waiting_cases: waitingList.map((w) => ({
+            case_key: w.case_key,
+            human_stage: w.human_stage,
+          })),
+        },
+        now,
+      );
+    }
+    return null;
+  }
+
+  // Human resumed and no longer waiting on human -> move human_signoff back to running
+  if (
+    params.trigger === 'human_resumed' &&
+    humanStep &&
+    String(humanStep.status) === 'waiting_external'
+  ) {
+    const humanRefs = mergeExternalRefs(
+      parseJson<WorkflowExternalRefs>(humanStep.external_refs_json, {}),
+      refsPatch,
+      mergedLinkedKeys,
+    );
+    db.prepare(
+      `UPDATE workflow_steps
+       SET status = 'running',
+           external_refs_json = ?,
+           heartbeat_at = ?,
+           recovery_hint = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(JSON.stringify(humanRefs), now, now, String(humanStep.id));
+
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET status = 'running',
+           current_step_key = ?,
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           heartbeat_at = ?,
+           recovery_action = 'none',
+           recovery_hint = NULL,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      String(humanStep.step_key),
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      now,
+      pipelineId,
+    );
+
+    appendPipelineEventInTx(
+      db,
+      pipelineId,
+      projectId,
+      String(humanStep.step_key),
+      'step_started',
+      actorInfo,
+      {
+        source: 'test_hub_auto_sync',
+        reason: 'human_resumed',
+        test_task_id: testTaskId,
+      },
+      now,
+    );
+    return null;
+  }
+
+  // Regular active heartbeat / progress sync on current active step
+  const activeStep =
+    stepRows.find((s) => {
+      const st = String(s.status);
+      return st === 'running' || st === 'waiting_external' || st === 'stalled';
+    }) ?? autoStep;
+
+  if (activeStep) {
+    const curSt = String(activeStep.status) as WorkflowStepStatus;
+    const nextStepSt: WorkflowStepStatus = curSt === 'stalled' ? 'running' : curSt;
+    const mergedStepRefs = mergeExternalRefs(
+      parseJson<WorkflowExternalRefs>(activeStep.external_refs_json, {}),
+      refsPatch,
+      mergedLinkedKeys,
+    );
+    db.prepare(
+      `UPDATE workflow_steps
+       SET status = ?,
+           external_refs_json = ?,
+           heartbeat_at = ?,
+           started_at = COALESCE(started_at, CASE WHEN ? IN ('running','waiting_external') THEN ? ELSE NULL END),
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(nextStepSt, JSON.stringify(mergedStepRefs), now, nextStepSt, now, now, String(activeStep.id));
+
+    const nextPipeSt: WorkflowPipelineStatus =
+      nextStepSt === 'running' || nextStepSt === 'waiting_external' ? nextStepSt : pStatus;
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET status = ?,
+           current_step_key = ?,
+           external_refs_json = ?,
+           linked_task_keys_json = ?,
+           heartbeat_at = ?,
+           recovery_action = CASE WHEN ? IN ('running','waiting_external') THEN 'none' ELSE recovery_action END,
+           updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      nextPipeSt,
+      String(activeStep.step_key),
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      nextPipeSt,
+      now,
+      pipelineId,
+    );
+  } else {
+    db.prepare(
+      `UPDATE workflow_pipelines
+       SET external_refs_json = ?, linked_task_keys_json = ?, heartbeat_at = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(
+      JSON.stringify(mergedPipelineRefs),
+      JSON.stringify(mergedLinkedKeys),
+      now,
+      now,
+      pipelineId,
+    );
+  }
+
+  return null;
+}
+
+/**
+ * APM-35 AC-2: Syncs newly linked fix ticket keys into the workflow pipeline's
+ * `external_refs.linked_task_keys` and `linked_task_keys_json` inside an active transaction.
+ */
+export function syncWorkflowPipelineLinkedTasksInTx(
+  db: Db,
+  pipelineIdOrKey: string,
+  extraLinkedTaskKeys: readonly string[],
+  actor: AuthActor | null,
+  now: string,
+): void {
+  const normalizedExtra = normalizeTaskKeys(extraLinkedTaskKeys);
+  if (normalizedExtra.length === 0) return;
+
+  const pRow = findPipelineRowInTx(db, pipelineIdOrKey);
+  if (!pRow) return;
+
+  const pipelineId = String(pRow.id);
+  const projectId = String(pRow.project_id);
+  const existingRefs = parseJson<WorkflowExternalRefs>(pRow.external_refs_json, {});
+  const existingKeys = normalizeTaskKeys([
+    ...parseJson<string[]>(pRow.linked_task_keys_json, []),
+    ...(existingRefs.linked_task_keys ?? []),
+  ]);
+  const existingSet = new Set(existingKeys);
+  const addedKeys = normalizedExtra.filter((k) => !existingSet.has(k));
+
+  const mergedRefs = mergeExternalRefs(existingRefs, undefined, [...existingKeys, ...normalizedExtra]);
+  const nextKeys = mergedRefs.linked_task_keys ?? [];
+
+  if (addedKeys.length === 0 && JSON.stringify(existingRefs.linked_task_keys ?? []) === JSON.stringify(nextKeys)) {
+    return;
+  }
+
+  db.prepare(
+    `UPDATE workflow_pipelines
+     SET external_refs_json = ?,
+         linked_task_keys_json = ?,
+         updated_at = ?
+     WHERE id = ?`,
+  ).run(JSON.stringify(mergedRefs), JSON.stringify(nextKeys), now, pipelineId);
+
+  if (pRow.current_step_key) {
+    const curStep = db
+      .prepare('SELECT id, external_refs_json FROM workflow_steps WHERE pipeline_id = ? AND step_key = ?')
+      .get(pipelineId, String(pRow.current_step_key)) as Row | undefined;
+    if (curStep) {
+      const mergedStepRefs = mergeExternalRefs(
+        parseJson<WorkflowExternalRefs>(curStep.external_refs_json, {}),
+        undefined,
+        nextKeys,
+      );
+      db.prepare('UPDATE workflow_steps SET external_refs_json = ?, updated_at = ? WHERE id = ?').run(
+        JSON.stringify(mergedStepRefs),
+        now,
+        String(curStep.id),
+      );
+    }
+  }
+
+  if (addedKeys.length > 0) {
+    const actorInfo = actor
+      ? { role: actor.role, name: actor.display_name ?? actor.name }
+      : { role: 'orchestrator', name: 'test-hub-auto-sync' };
+    appendPipelineEventInTx(
+      db,
+      pipelineId,
+      projectId,
+      pRow.current_step_key ? String(pRow.current_step_key) : null,
+      'pipeline_linked_tasks_updated',
+      actorInfo,
+      { added_task_keys: addedKeys, linked_task_keys: nextKeys },
+      now,
+    );
   }
 }
