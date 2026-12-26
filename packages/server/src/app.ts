@@ -1853,9 +1853,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   // --- Static Web UI + SPA fallback ---
-  // Serves index.html for both independent workbenches:
-  // - Product Workbench: /, /workspace/*, /tasks/:key, /projects/:projectId/tasks/:key
-  // - Test Hub Workbench: /test-hub, /test-hub/runs, /test-hub/runs/:testTaskId,
+  // Serves index.html for all unified navigation SPA routes:
+  // - Standalone top-level modules: /knowledge, /pipelines
+  // - Product Workbench: /, /workspace/*, /submissions, /device-test, /users, /tokens,
+  //   /tasks/:key, /projects/:projectId/tasks/:key
+  // - Test Hub: /test-hub, /test-hub/runs, /test-hub/runs/:testTaskId,
   //   /test-hub/human-queue, /test-hub/suites, /test-hub/suites/:suiteId
   app.get('*', (c) => {
     // Defense-in-depth: never fall back to HTML for /api* or /mcp* paths

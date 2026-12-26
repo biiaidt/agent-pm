@@ -1,5 +1,13 @@
 export type WorkbenchId = 'product' | 'test_hub';
 export type TestHubSection = 'runs' | 'human_queue' | 'suites';
+export type ProductNavView =
+  | 'cockpit'
+  | 'pipelines'
+  | 'submissions'
+  | 'device_test'
+  | 'context'
+  | 'users'
+  | 'tokens';
 
 export interface ParsedTaskRoute {
   taskKey: string;
@@ -8,6 +16,12 @@ export interface ParsedTaskRoute {
 
 export type ParsedAppRoute =
   | { workbench: 'product'; view: 'workspace' }
+  | { workbench: 'product'; view: 'knowledge' }
+  | { workbench: 'product'; view: 'pipelines' }
+  | { workbench: 'product'; view: 'submissions' }
+  | { workbench: 'product'; view: 'device_test' }
+  | { workbench: 'product'; view: 'users' }
+  | { workbench: 'product'; view: 'tokens' }
   | { workbench: 'product'; view: 'task_detail'; taskKey: string; projectId?: string }
   | { workbench: 'test_hub'; section: 'runs'; testTaskId?: string }
   | { workbench: 'test_hub'; section: 'human_queue' }
@@ -71,9 +85,11 @@ export function parseTaskRoute(pathname: string): ParsedTaskRoute | null {
 }
 
 /**
- * Parses top-level dual workbench SPA routes (APM-16 Scheme A):
- * - Product Workbench: `/`, `/workspace`, `/workspace/*`, `/tasks/:key`, `/projects/:projectId/tasks/:key`
- * - Test Hub Workbench: `/test-hub`, `/test-hub/runs`, `/test-hub/runs/:testTaskId`,
+ * Parses top-level unified navigation SPA routes (backward-compatible with APM-16 Scheme A):
+ * - Standalone top-level modules: `/knowledge`, `/pipelines`
+ * - Product Workbench: `/`, `/workspace`, `/workspace/*`, `/submissions`, `/device-test`,
+ *   `/users`, `/tokens`, `/tasks/:key`, `/projects/:projectId/tasks/:key`
+ * - Test Hub: `/test-hub`, `/test-hub/runs`, `/test-hub/runs/:testTaskId`,
  *   `/test-hub/human-queue`, `/test-hub/suites`, `/test-hub/suites/:suiteId`
  *
  * Never matches `/api/*` or `/mcp/*` (returns `null`).
@@ -134,6 +150,30 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'test_hub', section: 'runs' };
   }
 
+  if (/^\/knowledge(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'knowledge' };
+  }
+
+  if (/^\/pipelines(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'pipelines' };
+  }
+
+  if (/^\/submissions(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'submissions' };
+  }
+
+  if (/^\/device-test(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'device_test' };
+  }
+
+  if (/^\/users(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'users' };
+  }
+
+  if (/^\/tokens(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'tokens' };
+  }
+
   return { workbench: 'product', view: 'workspace' };
 }
 
@@ -142,6 +182,43 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
  */
 export function buildProductHref(): string {
   return '/';
+}
+
+/**
+ * Builds canonical Project Knowledge Base href.
+ */
+export function buildKnowledgeHref(): string {
+  return '/knowledge';
+}
+
+/**
+ * Builds canonical Workflow Pipelines Memory Pool href.
+ */
+export function buildPipelinesHref(): string {
+  return '/pipelines';
+}
+
+/**
+ * Builds canonical SPA href for any product/top-level nav view.
+ */
+export function buildProductSectionHref(nav: ProductNavView): string {
+  switch (nav) {
+    case 'context':
+      return '/knowledge';
+    case 'pipelines':
+      return '/pipelines';
+    case 'submissions':
+      return '/submissions';
+    case 'device_test':
+      return '/device-test';
+    case 'users':
+      return '/users';
+    case 'tokens':
+      return '/tokens';
+    case 'cockpit':
+    default:
+      return '/';
+  }
 }
 
 /**

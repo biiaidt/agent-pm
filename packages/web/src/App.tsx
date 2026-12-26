@@ -15,11 +15,12 @@ import {
   Inbox,
   Menu,
   X,
-  MoreHorizontal,
   UserCircle2,
   Hand,
   Layers,
   Workflow,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import type {
   ActorRole,
@@ -36,13 +37,28 @@ import {
   reconcileHumanQueueForProject,
 } from './humanQueueState';
 import {
+  computeMobileBottomTestHubBadge,
+  computeTestHubHumanBadgePlacement,
+  getInitialExpandedGroups,
+  getProductNavFromRoute,
+  reconcileExpandedGroupsOnLeaf,
+  resolveActiveNavLeaf,
+  resolveParentGroupForLeaf,
+  toggleExpandedGroup,
+  type NavExpandedState,
+  type NavGroupId,
+  type ProductSubNavLeafId,
+} from './navigation';
+import {
   buildProductHref,
+  buildProductSectionHref,
   buildTaskHref,
   buildTestHubHref,
   buildTestRunHref,
   buildTestSuiteHref,
   parseAppRoute,
   type ParsedAppRoute,
+  type ProductNavView,
   type TestHubSection,
   type WorkbenchId,
 } from './routing';
@@ -60,15 +76,6 @@ import { UsersView } from './components/UsersView';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AndonBanner } from './components/AndonBanner';
 import { WorkflowPipelinesView } from './components/WorkflowPipelinesView';
-
-type ProductNavView =
-  | 'cockpit'
-  | 'pipelines'
-  | 'submissions'
-  | 'device_test'
-  | 'context'
-  | 'users'
-  | 'tokens';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
@@ -90,6 +97,7 @@ export default function App() {
     initialRouteRef.current = readInitialRoute();
   }
   const initialRoute = initialRouteRef.current;
+  const initialProductNav = getProductNavFromRoute(initialRoute);
 
   const [authState, setAuthState] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
@@ -110,10 +118,23 @@ export default function App() {
   });
   const [loadingProjects, setLoadingProjects] = useState(false);
 
-  // Dual independent workbench state (APM-16 Scheme A)
+  // Unified 4-module navigation state (APM-36)
   const [workbench, setWorkbench] = useState<WorkbenchId>(initialRoute.workbench);
-  const [productNav, setProductNav] = useState<ProductNavView>('cockpit');
-  const [queueTab, setQueueTab] = useState<QueueTab>('all');
+  const [productNav, setProductNav] = useState<ProductNavView>(initialProductNav);
+  const [queueTab, setQueueTab] = useState<QueueTab>(
+    initialProductNav === 'device_test' ? 'awaiting_device_test' : 'all',
+  );
+  const [expandedGroups, setExpandedGroups] = useState<NavExpandedState>(() =>
+    getInitialExpandedGroups(initialRoute),
+  );
+  const lastProductSubLeafRef = useRef<ProductSubNavLeafId>(
+    initialProductNav === 'device_test' ||
+      initialProductNav === 'submissions' ||
+      initialProductNav === 'users' ||
+      initialProductNav === 'tokens'
+      ? initialProductNav
+      : 'cockpit',
+  );
 
   const [routeTaskKey, setRouteTaskKey] = useState<string | null>(
     initialRoute.workbench === 'product' && initialRoute.view === 'task_detail'
@@ -149,6 +170,8 @@ export default function App() {
   const projectDataSeqRef = useRef(0);
 
   const workspaceScrollRef = useRef<HTMLDivElement | null>(null);
+  const desktopUserMenuRef = useRef<HTMLDivElement | null>(null);
+  const mobileUserMenuRef = useRef<HTMLDivElement | null>(null);
   const [showCreateProject, setShowCreateProject] = useState(false);
   const [showSubmitIssue, setShowSubmitIssue] = useState(false);
   const [editingSubmission, setEditingSubmission] = useState<SubmissionDTO | null>(null);
@@ -157,33 +180,94 @@ export default function App() {
   const [focusTestExecutionId, setFocusTestExecutionId] = useState<string | null>(null);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   const isAdmin = userRole === 'admin';
   const isTestHub = workbench === 'test_hub';
 
-  const applyParsedRoute = useCallback((parsed: ParsedAppRoute) => {
-    setWorkbench(parsed.workbench);
-    if (parsed.workbench === 'product') {
-      setRouteTestTaskId(null);
-      setRouteSuiteId(null);
-      setFocusTestExecutionId(null);
-      if (parsed.view === 'task_detail') {
-        setRouteTaskKey(parsed.taskKey);
-        if (parsed.projectId) {
-          setActiveProjectId(parsed.projectId);
-        }
-      } else {
-        setRouteTaskKey(null);
-      }
-    } else {
-      setRouteTaskKey(null);
-      setTestHubSection(parsed.section);
-      setRouteTestTaskId(parsed.section === 'runs' ? (parsed.testTaskId ?? null) : null);
-      setRouteSuiteId(parsed.section === 'suites' ? (parsed.suiteId ?? null) : null);
+  const activeNavLeaf = resolveActiveNavLeaf({
+    workbench,
+    productNav,
+    routeTaskKey,
+    testHubSection,
+  });
+  const activeParentGroup = resolveParentGroupForLeaf(activeNavLeaf);
+
+  const pushPath = useCallback((nextPath: string, state: Record<string, unknown> = {}) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.pushState(state, '', nextPath);
     }
   }, []);
 
-  // Sync browser Back / Forward (popstate) across both workbenches & deep links
+  const replacePath = useCallback((nextPath: string, state: Record<string, unknown> = {}) => {
+    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+      window.history.replaceState(state, '', nextPath);
+    }
+  }, []);
+
+  const applyParsedRoute = useCallback(
+    (parsed: ParsedAppRoute) => {
+      setWorkbench(parsed.workbench);
+      setUserMenuOpen(false);
+      if (parsed.workbench === 'product') {
+        setRouteTestTaskId(null);
+        setRouteSuiteId(null);
+        setFocusTestExecutionId(null);
+        if (parsed.view === 'task_detail') {
+          setRouteTaskKey(parsed.taskKey);
+          if (parsed.projectId) {
+            setActiveProjectId(parsed.projectId);
+          }
+          setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, 'cockpit'));
+        } else {
+          const nextNav = getProductNavFromRoute(parsed);
+          const guardedNav =
+            !isAdmin && (nextNav === 'users' || nextNav === 'tokens') ? 'cockpit' : nextNav;
+          setRouteTaskKey(null);
+          setProductNav(guardedNav);
+          if (guardedNav === 'device_test') {
+            setQueueTab('awaiting_device_test');
+          } else if (guardedNav === 'cockpit') {
+            setQueueTab((prev) => (prev === 'awaiting_device_test' ? 'all' : prev));
+          }
+          if (
+            guardedNav === 'cockpit' ||
+            guardedNav === 'device_test' ||
+            guardedNav === 'submissions' ||
+            guardedNav === 'users' ||
+            guardedNav === 'tokens'
+          ) {
+            lastProductSubLeafRef.current = guardedNav;
+          }
+          const nextLeaf = resolveActiveNavLeaf({
+            workbench: 'product',
+            productNav: guardedNav,
+            routeTaskKey: null,
+            testHubSection,
+          });
+          setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
+          if (guardedNav !== nextNav) {
+            replacePath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
+          }
+        }
+      } else {
+        setRouteTaskKey(null);
+        setTestHubSection(parsed.section);
+        setRouteTestTaskId(parsed.section === 'runs' ? (parsed.testTaskId ?? null) : null);
+        setRouteSuiteId(parsed.section === 'suites' ? (parsed.suiteId ?? null) : null);
+        const nextLeaf = resolveActiveNavLeaf({
+          workbench: 'test_hub',
+          productNav,
+          routeTaskKey: null,
+          testHubSection: parsed.section,
+        });
+        setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
+      }
+    },
+    [isAdmin, productNav, replacePath, testHubSection],
+  );
+
+  // Sync browser Back / Forward (popstate) across all 4 modules & deep links
   useEffect(() => {
     function handlePopState() {
       const parsed = parseAppRoute(window.location.pathname) ?? {
@@ -198,66 +282,97 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, [applyParsedRoute]);
 
-  // Update browser tab title based on active workbench
+  // Close compact top-right user menu on outside click or Escape
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    function handlePointerDown(e: MouseEvent) {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (desktopUserMenuRef.current?.contains(target)) return;
+      if (mobileUserMenuRef.current?.contains(target)) return;
+      setUserMenuOpen(false);
+    }
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setUserMenuOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [userMenuOpen]);
+
+  // Enforce RBAC guard when non-admin lands directly on /users or /tokens
+  useEffect(() => {
+    if (authState !== 'authenticated') return;
+    if (!isAdmin && !isTestHub && (productNav === 'users' || productNav === 'tokens')) {
+      setProductNav('cockpit');
+      lastProductSubLeafRef.current = 'cockpit';
+      replacePath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
+    }
+  }, [authState, isAdmin, isTestHub, productNav, replacePath]);
+
+  // Update browser tab title based on active module/view
   useEffect(() => {
     if (typeof document === 'undefined') return;
     if (isTestHub) {
       document.title = routeTestTaskId
         ? `${routeTestTaskId} · Agent PM 测试中心`
         : 'Agent PM · 测试中心';
+    } else if (routeTaskKey) {
+      document.title = `${routeTaskKey} · Agent PM 产品研发台`;
+    } else if (productNav === 'context') {
+      document.title = 'Agent PM · 项目知识库';
+    } else if (productNav === 'pipelines') {
+      document.title = 'Agent PM · 流程记忆池';
     } else {
-      document.title = routeTaskKey
-        ? `${routeTaskKey} · Agent PM 产品研发台`
-        : 'Agent PM · 产品研发台';
+      document.title = 'Agent PM · 产品研发台';
     }
-  }, [isTestHub, routeTaskKey, routeTestTaskId]);
+  }, [isTestHub, productNav, routeTaskKey, routeTestTaskId]);
 
-  const pushPath = useCallback((nextPath: string, state: Record<string, unknown> = {}) => {
-    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
-      window.history.pushState(state, '', nextPath);
-    }
+  const handleToggleGroup = useCallback((group: NavGroupId) => {
+    setExpandedGroups((prev) => toggleExpandedGroup(prev, group));
   }, []);
-
-  const switchWorkbench = useCallback(
-    (next: WorkbenchId) => {
-      setMobileMenuOpen(false);
-      setFocusTestExecutionId(null);
-      if (next === 'product') {
-        setWorkbench('product');
-        setRouteTaskKey(null);
-        setRouteTestTaskId(null);
-        setRouteSuiteId(null);
-        pushPath(buildProductHref(), { workbench: 'product' });
-      } else {
-        setWorkbench('test_hub');
-        setRouteTaskKey(null);
-        setTestHubSection('runs');
-        setRouteTestTaskId(null);
-        setRouteSuiteId(null);
-        pushPath(buildTestHubHref('runs'), { workbench: 'test_hub', section: 'runs' });
-      }
-      workspaceScrollRef.current?.scrollTo({ top: 0 });
-    },
-    [pushPath],
-  );
 
   const navigateProductNav = useCallback(
     (next: ProductNavView) => {
+      const target =
+        !isAdmin && (next === 'users' || next === 'tokens') ? 'cockpit' : next;
       setWorkbench('product');
       setRouteTaskKey(null);
       setRouteTestTaskId(null);
       setRouteSuiteId(null);
-      setProductNav(next);
+      setProductNav(target);
       setMobileMenuOpen(false);
-      if (next === 'device_test') {
+      setUserMenuOpen(false);
+      if (target === 'device_test') {
         setQueueTab('awaiting_device_test');
-      } else if (next === 'cockpit' && queueTab === 'awaiting_device_test') {
+      } else if (target === 'cockpit' && queueTab === 'awaiting_device_test') {
         setQueueTab('all');
       }
-      pushPath(buildProductHref(), { workbench: 'product', nav: next });
+      if (
+        target === 'cockpit' ||
+        target === 'device_test' ||
+        target === 'submissions' ||
+        target === 'users' ||
+        target === 'tokens'
+      ) {
+        lastProductSubLeafRef.current = target;
+      }
+      const nextLeaf = resolveActiveNavLeaf({
+        workbench: 'product',
+        productNav: target,
+        routeTaskKey: null,
+        testHubSection,
+      });
+      setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
+      pushPath(buildProductSectionHref(target), { workbench: 'product', nav: target });
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
-    [pushPath, queueTab],
+    [isAdmin, pushPath, queueTab, testHubSection],
   );
 
   const navigateTestHubSection = useCallback(
@@ -269,10 +384,18 @@ export default function App() {
       setRouteSuiteId(null);
       setFocusTestExecutionId(null);
       setMobileMenuOpen(false);
+      setUserMenuOpen(false);
+      const nextLeaf = resolveActiveNavLeaf({
+        workbench: 'test_hub',
+        productNav,
+        routeTaskKey: null,
+        testHubSection: section,
+      });
+      setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
       pushPath(buildTestHubHref(section), { workbench: 'test_hub', section });
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
-    [pushPath],
+    [productNav, pushPath],
   );
 
   const navigateToTask = useCallback(
@@ -286,6 +409,8 @@ export default function App() {
       setRouteTestTaskId(null);
       setRouteSuiteId(null);
       setMobileMenuOpen(false);
+      setUserMenuOpen(false);
+      setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, 'cockpit'));
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
     [pushPath],
@@ -304,6 +429,8 @@ export default function App() {
       setRouteSuiteId(null);
       setFocusTestExecutionId(executionId && executionId.trim() ? executionId : null);
       setMobileMenuOpen(false);
+      setUserMenuOpen(false);
+      setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, 'test_runs'));
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
     [pushPath],
@@ -323,6 +450,7 @@ export default function App() {
       setTestHubSection('suites');
       setRouteTestTaskId(null);
       setRouteSuiteId(suiteId);
+      setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, 'test_suites'));
       pushPath(suiteId ? buildTestSuiteHref(suiteId) : buildTestHubHref('suites'), {
         workbench: 'test_hub',
         section: 'suites',
@@ -333,12 +461,15 @@ export default function App() {
   );
 
   const handleBackFromTaskDetail = useCallback(() => {
+    const targetNav: ProductNavView =
+      productNav === 'device_test' ? 'device_test' : 'cockpit';
     setRouteTaskKey(null);
     setWorkbench('product');
-    setProductNav((prev) => (prev === 'cockpit' || prev === 'device_test' ? prev : 'cockpit'));
-    pushPath(buildProductHref(), { workbench: 'product' });
+    setProductNav(targetNav);
+    setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, targetNav));
+    pushPath(buildProductSectionHref(targetNav), { workbench: 'product', nav: targetNav });
     workspaceScrollRef.current?.scrollTo({ top: 0 });
-  }, [pushPath]);
+  }, [productNav, pushPath]);
 
   const handleProjectChange = useCallback(
     (nextProjectId: string) => {
@@ -354,7 +485,7 @@ export default function App() {
         }
       } else if (routeTaskKey) {
         setRouteTaskKey(null);
-        pushPath(buildProductHref(), { workbench: 'product' });
+        pushPath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
       }
     },
     [workbench, routeTestTaskId, routeSuiteId, routeTaskKey, pushPath],
@@ -380,7 +511,13 @@ export default function App() {
       setUserRole(me.role);
       setAuthState('authenticated');
       if (me.role !== 'admin') {
-        setProductNav((prev) => (prev === 'users' || prev === 'tokens' ? 'cockpit' : prev));
+        setProductNav((prev) => {
+          if (prev === 'users' || prev === 'tokens') {
+            replacePath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
+            return 'cockpit';
+          }
+          return prev;
+        });
       }
     } catch {
       setAuthState('unauthenticated');
@@ -459,7 +596,8 @@ export default function App() {
     }
   }, []);
 
-  // Initial load + 5s polling for live agent monitor, Andon status & current-project waiting-human counts
+  // Initial load + 5s polling for live agent monitor, Andon status & current-project waiting-human counts.
+  // Strictly adheres to APM-17 guardrail: never resets navigation expand/collapse, modal, or lightbox state.
   useEffect(() => {
     projectDataAbortRef.current?.abort();
     projectDataSeqRef.current += 1;
@@ -559,7 +697,7 @@ export default function App() {
     if (activeProjectId) void loadProjectData(activeProjectId, true);
   }, [activeProjectId, loadProjectData]);
 
-  // Global shortcut: N to open Submit Issue modal (Product Workbench only)
+  // Global shortcut: N to open Submit Issue modal (Product Workbench views)
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   useEffect(() => {
@@ -583,6 +721,8 @@ export default function App() {
     } catch {
       // ignore
     }
+    setUserMenuOpen(false);
+    setMobileMenuOpen(false);
     setAuthState('unauthenticated');
     setCurrentUserId(null);
     setCurrentUsername(null);
@@ -625,9 +765,12 @@ export default function App() {
   const pendingKnowledgeProposalsCount = isAdmin
     ? (activeSnapshot?.pending_knowledge_proposals_count ?? 0)
     : 0;
-  const activePipelinesCount = activeSnapshot?.pipeline_counts?.active ?? activeSnapshot?.active_pipelines?.length ?? 0;
-  const actionablePipelinesCount = activeSnapshot?.pipeline_counts?.actionable ?? activeSnapshot?.actionable_pipelines?.length ?? 0;
-  const stalledPipelinesCount = activeSnapshot?.pipeline_counts?.stalled ?? activeSnapshot?.stalled_pipelines?.length ?? 0;
+  const activePipelinesCount =
+    activeSnapshot?.pipeline_counts?.active ?? activeSnapshot?.active_pipelines?.length ?? 0;
+  const actionablePipelinesCount =
+    activeSnapshot?.pipeline_counts?.actionable ?? activeSnapshot?.actionable_pipelines?.length ?? 0;
+  const stalledPipelinesCount =
+    activeSnapshot?.pipeline_counts?.stalled ?? activeSnapshot?.stalled_pipelines?.length ?? 0;
   const activeTestRunsCount = activeSnapshot?.active_test_runs?.length ?? 0;
   const blockedTestRunsCount = activeSnapshot?.blocked_test_runs?.length ?? 0;
   const waitingHumanExecutions = (activeSnapshot?.waiting_human_executions ?? []).filter(
@@ -638,6 +781,15 @@ export default function App() {
   const humanStartingCount = activeHumanCounts?.starting ?? 0;
   const humanReadyCount =
     (activeHumanCounts?.awaiting_action ?? 0) + (activeHumanCounts?.refresh_requested ?? 0);
+
+  const testHubHumanBadge = computeTestHubHumanBadgePlacement(
+    waitingHumanCount,
+    expandedGroups.test_hub,
+  );
+  const mobileBottomTestHubBadge = computeMobileBottomTestHubBadge(
+    waitingHumanCount,
+    activeParentGroup === 'test_hub',
+  );
 
   if (authState === 'checking') {
     return (
@@ -658,6 +810,9 @@ export default function App() {
     );
   }
 
+  const roleLabel =
+    userRole === 'admin' ? '管理员' : userRole === 'member' ? '普通成员' : userRole;
+
   const desktopHeaderTitle = isTestHub
     ? routeTestTaskId
       ? `${activeProject?.name ?? 'Agent PM'} · 测试运行 / ${routeTestTaskId}`
@@ -671,7 +826,7 @@ export default function App() {
       : productNav === 'users'
         ? '成员管理'
         : productNav === 'tokens'
-          ? 'Token 管理'
+          ? '接入与 Token'
           : productNav === 'pipelines'
             ? `${activeProject?.name ?? '项目'} · 流程记忆池`
             : productNav === 'submissions'
@@ -682,10 +837,55 @@ export default function App() {
                   ? `${activeProject?.name ?? '项目'} · 待真机试测`
                   : `${activeProject?.name ?? 'Agent PM'} · 总览看板`;
 
+  const renderCompactUserMenuPopover = (testId: string) =>
+    userMenuOpen ? (
+      <div
+        data-testid={testId}
+        role="menu"
+        className="absolute right-0 top-full mt-2 w-52 rounded-xl bg-[#11161f] border border-[#2d394f] shadow-xl shadow-black/50 p-1.5 z-50"
+      >
+        <div className="px-2.5 py-2 border-b border-[#232c3d]">
+          <div className="text-xs font-semibold text-slate-100 truncate">
+            {userName || '管理员'}
+          </div>
+          <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+            {currentUsername ? `@${currentUsername} · ` : ''}
+            {roleLabel}
+          </div>
+        </div>
+        <div className="pt-1 space-y-0.5">
+          <button
+            type="button"
+            role="menuitem"
+            data-testid={`${testId}-change-password`}
+            onClick={() => {
+              setUserMenuOpen(false);
+              setShowChangePassword(true);
+            }}
+            className="w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs text-slate-200 hover:bg-[#161c28] cursor-pointer"
+          >
+            <Lock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+            <span>修改密码</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid={`${testId}-logout`}
+            onClick={handleLogout}
+            className="w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs text-red-300 hover:bg-red-500/10 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5 shrink-0" />
+            <span>退出登录</span>
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   return (
     <div
       data-testid="app-shell"
       data-workbench={workbench}
+      data-active-leaf={activeNavLeaf}
       className="min-h-[100dvh] h-[100dvh] flex bg-[#0b0e14] text-slate-100 overflow-hidden"
     >
       {/* Mobile Sidebar Backdrop */}
@@ -697,52 +897,31 @@ export default function App() {
         />
       )}
 
-      {/* Left Sidebar — Dedicated Brand & Navigation per Active Workbench */}
+      {/* Unified Left Sidebar (4 Top-Level Modules + 2 Collapsible Secondary Groups) */}
       <aside
         data-testid="app-sidebar"
-        className={`fixed inset-y-0 left-0 z-40 w-[280px] max-w-[85vw] md:w-60 shrink-0 bg-[#11161f] border-r flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
-          isTestHub ? 'border-violet-500/30' : 'border-[#232c3d]'
-        } ${mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'}`}
+        className={`fixed inset-y-0 left-0 z-40 w-[280px] max-w-[85vw] md:w-60 shrink-0 bg-[#11161f] border-r border-[#232c3d] flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
       >
-        {/* Dedicated Brand Identity */}
+        {/* Unified Brand Identity */}
         <div
           data-testid="sidebar-brand"
-          className={`px-4 py-3 md:py-3.5 border-b flex items-center justify-between gap-2 ${
-            isTestHub ? 'border-violet-500/25 bg-violet-500/[0.04]' : 'border-[#232c3d]'
-          }`}
+          className="px-4 py-3 md:py-3.5 border-b border-[#232c3d] flex items-center justify-between gap-2"
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div
-              className={`w-7 h-7 rounded-lg border flex items-center justify-center shrink-0 ${
-                isTestHub
-                  ? 'bg-violet-500/15 border-violet-400/45'
-                  : 'bg-[#161c28] border-[#2d394f]'
-              }`}
-            >
-              {isTestHub ? (
-                <FlaskConical className="w-4 h-4 text-violet-300" />
-              ) : (
-                <Terminal className="w-4 h-4 text-sky-400" />
-              )}
+            <div className="w-7 h-7 rounded-lg bg-[#161c28] border border-[#2d394f] flex items-center justify-center shrink-0">
+              <Terminal className="w-4 h-4 text-sky-400" />
             </div>
             <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-semibold text-slate-100 leading-tight truncate">
-                  Agent PM
-                </span>
-                {isTestHub && (
-                  <span className="font-mono text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-violet-500/20 border border-violet-400/40 text-violet-200 shrink-0">
-                    QA
-                  </span>
-                )}
+              <div className="text-sm font-semibold text-slate-100 leading-tight truncate">
+                Agent PM
               </div>
               <div
                 data-testid="sidebar-brand-subtitle"
-                className={`text-[10px] truncate ${
-                  isTestHub ? 'text-violet-300 font-medium' : 'text-sky-400/85 font-medium'
-                }`}
+                className="text-[10px] text-slate-400 font-medium truncate"
               >
-                {isTestHub ? 'AgentPM · 测试中心' : 'AgentPM · 产品研发台'}
+                项目研发与测试控制面
               </div>
             </div>
           </div>
@@ -762,7 +941,7 @@ export default function App() {
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               当前项目
             </span>
-            {isAdmin && !isTestHub && (
+            {isAdmin && (
               <button
                 type="button"
                 onClick={() => {
@@ -790,7 +969,7 @@ export default function App() {
                 </option>
               ))}
             </select>
-          ) : isAdmin && !isTestHub ? (
+          ) : isAdmin ? (
             <button
               type="button"
               onClick={() => {
@@ -808,307 +987,371 @@ export default function App() {
           )}
         </div>
 
-        {/* Product-only Submit Issue CTA (NEVER shown in Test Hub) */}
-        {!isTestHub && activeProject && (
-          <div className="px-3 pt-3">
-            <button
-              type="button"
-              data-testid="sidebar-submit-issue-btn"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setEditingSubmission(null);
-                setShowSubmitIssue(true);
-              }}
-              className="w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5" />
-                提交问题
-              </span>
-              <kbd className="hidden md:inline font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/15">
-                N
-              </kbd>
-            </button>
-          </div>
-        )}
-
-        {/* Workbench-Isolated Navigation */}
-        {isTestHub ? (
-          <nav
-            data-testid="testhub-sidebar-nav"
-            aria-label="测试中心导航"
-            className="flex-1 p-3 space-y-1 overflow-y-auto"
+        {/* Unified 4-Module Primary Navigation */}
+        <nav
+          data-testid="unified-sidebar-nav"
+          aria-label="主导航"
+          className="flex-1 p-3 space-y-1.5 overflow-y-auto"
+        >
+          {/* 1. 项目知识库 (Standalone Top-Level Entry) */}
+          <button
+            type="button"
+            data-testid="nav-knowledge-btn"
+            data-top-level-module="knowledge"
+            data-nav-leaf="knowledge"
+            aria-current={activeNavLeaf === 'knowledge' ? 'page' : undefined}
+            onClick={() => navigateProductNav('context')}
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              activeNavLeaf === 'knowledge'
+                ? 'bg-indigo-500/18 text-indigo-100 border border-indigo-400/50'
+                : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/60 border border-transparent'
+            }`}
           >
-            <div className="pb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-violet-400/80">
-              发版测试与放行
-            </div>
+            <span className="inline-flex items-center gap-2 whitespace-nowrap">
+              <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
+              项目知识库
+            </span>
+            {pendingKnowledgeProposalsCount > 0 && (
+              <span
+                data-testid="nav-context-proposals-badge"
+                className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums"
+              >
+                {pendingKnowledgeProposalsCount}
+              </span>
+            )}
+          </button>
 
+          {/* 2. 流程记忆池 (Standalone Top-Level Entry) */}
+          <button
+            type="button"
+            data-testid="nav-pipelines-btn"
+            data-top-level-module="pipelines"
+            data-nav-leaf="pipelines"
+            aria-current={activeNavLeaf === 'pipelines' ? 'page' : undefined}
+            onClick={() => navigateProductNav('pipelines')}
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              activeNavLeaf === 'pipelines'
+                ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
+                : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/60 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 whitespace-nowrap">
+              <Workflow className="w-4 h-4 text-cyan-400 shrink-0" />
+              流程记忆池
+            </span>
+            {actionablePipelinesCount > 0 ? (
+              <span
+                data-testid="nav-pipelines-alert-badge"
+                className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums ${
+                  stalledPipelinesCount > 0
+                    ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                    : 'bg-red-500/25 text-red-200 border border-red-400/50'
+                }`}
+              >
+                {actionablePipelinesCount}
+              </span>
+            ) : activePipelinesCount > 0 ? (
+              <span
+                data-testid="nav-pipelines-active-badge"
+                className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 tabular-nums"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse-soft" />
+                {activePipelinesCount}
+              </span>
+            ) : null}
+          </button>
+
+          {/* 3. 产品研发台 (Collapsible Group + Secondary Sub-Menu) */}
+          <div
+            data-testid="nav-group-product"
+            data-top-level-module="product"
+            data-expanded={expandedGroups.product ? 'true' : 'false'}
+            className="pt-1 space-y-1"
+          >
             <button
               type="button"
-              data-testid="nav-testhub-runs-btn"
-              aria-current={testHubSection === 'runs' ? 'page' : undefined}
-              onClick={() => navigateTestHubSection('runs')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                testHubSection === 'runs'
-                  ? 'bg-violet-500/18 text-violet-100 border border-violet-400/45'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+              data-testid="nav-group-product-toggle"
+              aria-expanded={expandedGroups.product}
+              aria-controls="nav-group-product-children"
+              onClick={() => handleToggleGroup('product')}
+              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold duration-0 cursor-pointer border border-transparent hover:bg-[#161c28]/50 ${
+                activeParentGroup === 'product'
+                  ? 'text-slate-100'
+                  : 'text-slate-300 hover:text-slate-100'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                <Terminal className="w-4 h-4 text-sky-400 shrink-0" />
+                产品研发台
+              </span>
+              {expandedGroups.product ? (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+            </button>
+
+            {expandedGroups.product && (
+              <div
+                id="nav-group-product-children"
+                data-testid="nav-group-product-children"
+                className="ml-3 pl-2.5 border-l border-[#232c3d] space-y-1"
+              >
+                <button
+                  type="button"
+                  data-testid="nav-cockpit-btn"
+                  data-nav-leaf="cockpit"
+                  aria-current={activeNavLeaf === 'cockpit' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('cockpit')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'cockpit'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <LayoutDashboard className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    总览看板
+                  </span>
+                  {activeAgentCount > 0 && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
+                      {activeAgentCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="nav-device-test-btn"
+                  data-nav-leaf="device_test"
+                  aria-current={activeNavLeaf === 'device_test' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('device_test')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'device_test'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <CheckSquare className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    待真机试测
+                  </span>
+                  {awaitingDeviceTestCount > 0 && (
+                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
+                      {awaitingDeviceTestCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="nav-submissions-btn"
+                  data-nav-leaf="submissions"
+                  aria-current={activeNavLeaf === 'submissions' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('submissions')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'submissions'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <Inbox className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    问题收件箱
+                  </span>
+                  {pendingSubmissionsCount > 0 && (
+                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
+                      {pendingSubmissionsCount}
+                    </span>
+                  )}
+                </button>
+
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="nav-users-btn"
+                      data-nav-leaf="users"
+                      aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('users')}
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                        activeNavLeaf === 'users'
+                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                      }`}
+                    >
+                      <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="whitespace-nowrap">成员管理</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="nav-tokens-btn"
+                      data-nav-leaf="tokens"
+                      aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('tokens')}
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                        activeNavLeaf === 'tokens'
+                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span className="whitespace-nowrap">接入与 Token</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 4. 测试中心 (Collapsible Group + Secondary Sub-Menu + Mutually-Exclusive Interactive Task Badge) */}
+          <div
+            data-testid="nav-group-testhub"
+            data-top-level-module="test_hub"
+            data-expanded={expandedGroups.test_hub ? 'true' : 'false'}
+            className="pt-1 space-y-1"
+          >
+            <button
+              type="button"
+              data-testid="nav-group-testhub-toggle"
+              aria-expanded={expandedGroups.test_hub}
+              aria-controls="nav-group-testhub-children"
+              onClick={() => handleToggleGroup('test_hub')}
+              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-semibold duration-0 cursor-pointer border border-transparent hover:bg-[#161c28]/50 ${
+                activeParentGroup === 'test_hub'
+                  ? 'text-slate-100'
+                  : 'text-slate-300 hover:text-slate-100'
               }`}
             >
               <span className="inline-flex items-center gap-2 whitespace-nowrap">
                 <FlaskConical className="w-4 h-4 text-violet-400 shrink-0" />
-                发版测试大盘
+                测试中心
               </span>
-              {blockedTestRunsCount > 0 ? (
-                <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/40 tabular-nums">
-                  {blockedTestRunsCount}
-                </span>
-              ) : activeTestRunsCount > 0 ? (
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/35 tabular-nums">
-                  <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse-soft" />
-                  {activeTestRunsCount}
-                </span>
-              ) : null}
-            </button>
-
-            <button
-              type="button"
-              data-testid="nav-testhub-human-queue-btn"
-              aria-current={testHubSection === 'human_queue' ? 'page' : undefined}
-              onClick={() => navigateTestHubSection('human_queue')}
-              className={`w-full min-h-[44px] md:min-h-0 flex flex-col gap-1 px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                testHubSection === 'human_queue'
-                  ? 'bg-amber-500/18 text-amber-100 border border-amber-400/50'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="w-full flex items-center justify-between">
-                <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                  <Hand className="w-4 h-4 text-amber-400 shrink-0" />
-                  待人工配合
-                </span>
-                {waitingHumanCount > 0 && (
+              <span className="inline-flex items-center gap-1.5 shrink-0">
+                {testHubHumanBadge.showOnGroupHeader && (
                   <span
-                    data-testid="nav-testhub-human-queue-badge"
+                    data-testid="nav-group-testhub-human-badge"
+                    title={`当前项目有 ${testHubHumanBadge.count} 项待人工配合任务`}
                     className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 tabular-nums"
                   >
-                    {waitingHumanCount}
+                    {testHubHumanBadge.count}
                   </span>
                 )}
+                {expandedGroups.test_hub ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                )}
               </span>
-              {waitingHumanCount > 0 && (
-                <span
-                  data-testid="nav-testhub-human-queue-breakdown"
-                  className="w-full flex flex-wrap items-center gap-1 pl-6 text-[10px] font-mono"
-                >
-                  {humanAwaitingStartCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 tabular-nums">
-                      待开始 {humanAwaitingStartCount}
-                    </span>
-                  )}
-                  {humanStartingCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-200 tabular-nums">
-                      发起中 {humanStartingCount}
-                    </span>
-                  )}
-                  {humanReadyCount > 0 && (
-                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 tabular-nums">
-                      待操作 {humanReadyCount}
-                    </span>
-                  )}
-                </span>
-              )}
             </button>
 
-            <button
-              type="button"
-              data-testid="nav-testhub-suites-btn"
-              aria-current={testHubSection === 'suites' ? 'page' : undefined}
-              onClick={() => navigateTestHubSection('suites')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                testHubSection === 'suites'
-                  ? 'bg-violet-500/18 text-violet-100 border border-violet-400/45'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <Layers className="w-4 h-4 text-teal-400 shrink-0" />
-                用例库与渠道变体
-              </span>
-            </button>
-          </nav>
-        ) : (
-          <nav
-            data-testid="product-sidebar-nav"
-            aria-label="产品研发台导航"
-            className="flex-1 p-3 space-y-1 overflow-y-auto"
-          >
-            <button
-              type="button"
-              data-testid="nav-cockpit-btn"
-              aria-current={!routeTaskKey && productNav === 'cockpit' ? 'page' : undefined}
-              onClick={() => navigateProductNav('cockpit')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                !routeTaskKey && productNav === 'cockpit'
-                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <LayoutDashboard className="w-4 h-4 text-sky-400 shrink-0" />
-                总览看板
-              </span>
-              {activeAgentCount > 0 && (
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-soft" />
-                  {activeAgentCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              data-testid="nav-pipelines-btn"
-              aria-current={!routeTaskKey && productNav === 'pipelines' ? 'page' : undefined}
-              onClick={() => navigateProductNav('pipelines')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                !routeTaskKey && productNav === 'pipelines'
-                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <Workflow className="w-4 h-4 text-cyan-400 shrink-0" />
-                流程记忆池
-              </span>
-              {actionablePipelinesCount > 0 ? (
-                <span
-                  data-testid="nav-pipelines-alert-badge"
-                  className={`font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums ${
-                    stalledPipelinesCount > 0
-                      ? 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
-                      : 'bg-red-500/25 text-red-200 border border-red-400/50'
-                  }`}
-                >
-                  {actionablePipelinesCount}
-                </span>
-              ) : activePipelinesCount > 0 ? (
-                <span
-                  data-testid="nav-pipelines-active-badge"
-                  className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 tabular-nums"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse-soft" />
-                  {activePipelinesCount}
-                </span>
-              ) : null}
-            </button>
-
-            <button
-              type="button"
-              data-testid="nav-device-test-btn"
-              aria-current={!routeTaskKey && productNav === 'device_test' ? 'page' : undefined}
-              onClick={() => navigateProductNav('device_test')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                !routeTaskKey && productNav === 'device_test'
-                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <CheckSquare className="w-4 h-4 text-amber-400 shrink-0" />
-                待真机试测
-              </span>
-              {awaitingDeviceTestCount > 0 && (
-                <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
-                  {awaitingDeviceTestCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              data-testid="nav-submissions-btn"
-              aria-current={!routeTaskKey && productNav === 'submissions' ? 'page' : undefined}
-              onClick={() => navigateProductNav('submissions')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                !routeTaskKey && productNav === 'submissions'
-                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <Inbox className="w-4 h-4 text-amber-400 shrink-0" />
-                问题收件箱
-              </span>
-              {pendingSubmissionsCount > 0 && (
-                <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 tabular-nums">
-                  {pendingSubmissionsCount}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              data-testid="nav-context-btn"
-              aria-current={!routeTaskKey && productNav === 'context' ? 'page' : undefined}
-              onClick={() => navigateProductNav('context')}
-              className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                !routeTaskKey && productNav === 'context'
-                  ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 whitespace-nowrap">
-                <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
-                项目知识库
-              </span>
-              {pendingKnowledgeProposalsCount > 0 && (
-                <span
-                  data-testid="nav-context-proposals-badge"
-                  className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums"
-                >
-                  {pendingKnowledgeProposalsCount}
-                </span>
-              )}
-            </button>
-
-            {isAdmin && (
-              <>
-                <div className="pt-2 pb-1 px-2 text-[10px] font-semibold uppercase tracking-wider text-slate-600">
-                  系统管理
-                </div>
+            {expandedGroups.test_hub && (
+              <div
+                id="nav-group-testhub-children"
+                data-testid="nav-group-testhub-children"
+                className="ml-3 pl-2.5 border-l border-violet-500/25 space-y-1"
+              >
                 <button
                   type="button"
-                  data-testid="nav-users-btn"
-                  aria-current={!routeTaskKey && productNav === 'users' ? 'page' : undefined}
-                  onClick={() => navigateProductNav('users')}
-                  className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                    !routeTaskKey && productNav === 'users'
-                      ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                  data-testid="nav-testhub-runs-btn"
+                  data-nav-leaf="test_runs"
+                  aria-current={activeNavLeaf === 'test_runs' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('runs')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_runs'
+                      ? 'bg-violet-500/18 text-violet-100 border border-violet-400/50'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
                   }`}
                 >
-                  <Users className="w-4 h-4 text-emerald-400 shrink-0" />
-                  <span className="whitespace-nowrap">成员管理</span>
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <FlaskConical className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                    发版测试大盘
+                  </span>
+                  {blockedTestRunsCount > 0 ? (
+                    <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-red-500/20 text-red-300 border border-red-500/40 tabular-nums">
+                      {blockedTestRunsCount}
+                    </span>
+                  ) : activeTestRunsCount > 0 ? (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/35 tabular-nums">
+                      <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse-soft" />
+                      {activeTestRunsCount}
+                    </span>
+                  ) : null}
                 </button>
 
                 <button
                   type="button"
-                  data-testid="nav-tokens-btn"
-                  aria-current={!routeTaskKey && productNav === 'tokens' ? 'page' : undefined}
-                  onClick={() => navigateProductNav('tokens')}
-                  className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                    !routeTaskKey && productNav === 'tokens'
-                      ? 'bg-[#161c28] text-slate-100 border border-[#2d394f]'
+                  data-testid="nav-testhub-human-queue-btn"
+                  data-nav-leaf="test_human_queue"
+                  aria-current={activeNavLeaf === 'test_human_queue' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('human_queue')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex flex-col gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_human_queue'
+                      ? 'bg-amber-500/18 text-amber-100 border border-amber-400/50'
                       : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
                   }`}
                 >
-                  <KeyRound className="w-4 h-4 text-cyan-400 shrink-0" />
-                  <span className="whitespace-nowrap">Token 管理</span>
+                  <span className="w-full flex items-center justify-between">
+                    <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                      <Hand className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      待人工配合
+                    </span>
+                    {testHubHumanBadge.showOnHumanQueueChild && (
+                      <span
+                        data-testid="nav-testhub-human-queue-badge"
+                        className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 tabular-nums"
+                      >
+                        {testHubHumanBadge.count}
+                      </span>
+                    )}
+                  </span>
+                  {testHubHumanBadge.showOnHumanQueueChild && (
+                    <span
+                      data-testid="nav-testhub-human-queue-breakdown"
+                      className="w-full flex flex-wrap items-center gap-1 pl-5 text-[10px] font-mono"
+                    >
+                      {humanAwaitingStartCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-200 tabular-nums">
+                          待开始 {humanAwaitingStartCount}
+                        </span>
+                      )}
+                      {humanStartingCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-200 tabular-nums">
+                          发起中 {humanStartingCount}
+                        </span>
+                      )}
+                      {humanReadyCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-200 tabular-nums">
+                          待操作 {humanReadyCount}
+                        </span>
+                      )}
+                    </span>
+                  )}
                 </button>
-              </>
+
+                <button
+                  type="button"
+                  data-testid="nav-testhub-suites-btn"
+                  data-nav-leaf="test_suites"
+                  aria-current={activeNavLeaf === 'test_suites' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('suites')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_suites'
+                      ? 'bg-violet-500/18 text-violet-100 border border-violet-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <Layers className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                    用例库与渠道变体
+                  </span>
+                </button>
+              </div>
             )}
-          </nav>
-        )}
+          </div>
+        </nav>
 
         {/* User Footer / Personal Menu */}
         <div className="p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] space-y-2">
@@ -1119,7 +1362,7 @@ export default function App() {
               </div>
               <div className="text-[10px] font-mono text-slate-500 truncate">
                 {currentUsername ? `@${currentUsername} · ` : ''}
-                {userRole === 'admin' ? '管理员' : userRole === 'member' ? '普通成员' : userRole}
+                {roleLabel}
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
@@ -1153,12 +1396,10 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {/* Mobile Compact Top Bar (< md) — Row 1: Menu/Project/Action, Row 2: >=44px Segmented Workbench Switcher */}
+        {/* Mobile Slim Top Bar (< md) — ZERO Submit Issue button, ZERO Workbench Switcher */}
         <header
           data-testid="mobile-top-bar"
-          className={`md:hidden shrink-0 px-2.5 py-2 bg-[#0e131b] border-b space-y-2 ${
-            isTestHub ? 'border-violet-500/30' : 'border-[#232c3d]'
-          }`}
+          className="md:hidden shrink-0 px-2.5 py-2 bg-[#0e131b] border-b border-[#232c3d]"
         >
           <div className="flex items-center justify-between gap-2 min-w-0">
             <button
@@ -1166,7 +1407,7 @@ export default function App() {
               data-testid="mobile-menu-btn"
               onClick={() => setMobileMenuOpen(true)}
               className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl text-slate-200 hover:text-white bg-[#11161f] border border-[#232c3d] active:bg-[#161c28] cursor-pointer shrink-0"
-              aria-label="打开导航与个人菜单"
+              aria-label="打开主导航菜单"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -1192,104 +1433,208 @@ export default function App() {
                     {!isTestHub && productNav === 'users'
                       ? '成员管理'
                       : !isTestHub && productNav === 'tokens'
-                        ? 'Token 管理'
-                        : isTestHub
-                          ? 'AgentPM · 测试中心'
-                          : 'AgentPM · 产品研发台'}
+                        ? '接入与 Token'
+                        : 'Agent PM'}
                   </span>
                 </div>
               )}
             </div>
 
-            {!isTestHub && activeProject && productNav !== 'users' && productNav !== 'tokens' ? (
+            <div ref={mobileUserMenuRef} className="relative shrink-0">
               <button
                 type="button"
-                data-testid="mobile-header-submit-issue-btn"
-                onClick={() => {
-                  setEditingSubmission(null);
-                  setShowSubmitIssue(true);
-                }}
-                className="inline-flex items-center justify-center gap-1 min-h-[44px] px-3 rounded-xl bg-sky-500 hover:bg-sky-400 active:bg-sky-300 text-slate-950 text-xs font-semibold cursor-pointer shrink-0 whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                <span>提问题</span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(true)}
-                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl text-slate-300 bg-[#11161f] border border-[#232c3d] cursor-pointer shrink-0"
+                data-testid="mobile-user-menu-btn"
+                aria-haspopup="menu"
+                aria-expanded={userMenuOpen}
+                onClick={() => setUserMenuOpen((prev) => !prev)}
+                className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl text-slate-200 bg-[#11161f] border border-[#232c3d] active:bg-[#161c28] cursor-pointer"
                 aria-label="个人账号菜单"
               >
-                <UserCircle2 className={`w-5 h-5 ${isTestHub ? 'text-violet-400' : 'text-sky-400'}`} />
+                <UserCircle2 className="w-5 h-5 text-sky-400" />
               </button>
-            )}
-          </div>
-
-          {/* Mobile Single-Hand Workbench Switcher (>=44px touch height, instant duration-0 single-active) */}
-          <div
-            role="group"
-            aria-label="工作台切换"
-            data-testid="mobile-workbench-switcher"
-            className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b0e14] border border-[#232c3d]"
-          >
-            <button
-              type="button"
-              data-testid="mobile-switcher-product"
-              aria-pressed={!isTestHub}
-              onClick={() => switchWorkbench('product')}
-              className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold duration-0 cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                !isTestHub
-                  ? 'bg-sky-500/20 border-sky-400/60 text-sky-100'
-                  : 'bg-transparent border-transparent text-slate-400'
-              }`}
-            >
-              <Terminal className="w-3.5 h-3.5 shrink-0" />
-              <span>产品研发台</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="mobile-switcher-testhub"
-              aria-pressed={isTestHub}
-              onClick={() => switchWorkbench('test_hub')}
-              className={`min-h-[44px] px-2.5 rounded-lg border text-xs font-semibold duration-0 cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
-                isTestHub
-                  ? 'bg-violet-500/22 border-violet-400/65 text-violet-100'
-                  : 'bg-transparent border-transparent text-slate-400'
-              }`}
-            >
-              <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-              <span>测试中心</span>
-              {waitingHumanCount > 0 && (
-                <span
-                  data-testid="mobile-switcher-human-badge"
-                  className="font-mono text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 tabular-nums leading-tight"
-                >
-                  {waitingHumanCount}
-                </span>
-              )}
-            </button>
+              {renderCompactUserMenuPopover('mobile-user-menu-popover')}
+            </div>
           </div>
         </header>
 
-        {/* Desktop Top Bar (>= md) with Clean Top-Corner Workbench Switcher */}
+        {/* Mobile Lightweight Secondary Sub-Nav Strip (< md, only inside 产品研发台 or 测试中心) */}
+        {activeParentGroup && (
+          <div
+            data-testid="mobile-sub-nav"
+            data-group={activeParentGroup}
+            aria-label={activeParentGroup === 'test_hub' ? '测试中心子菜单' : '产品研发台子菜单'}
+            className="md:hidden shrink-0 flex items-center gap-1.5 px-2.5 py-1.5 bg-[#0b0e14] border-b border-[#232c3d] overflow-x-auto no-scrollbar max-w-full"
+          >
+            {activeParentGroup === 'product' ? (
+              <>
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-cockpit"
+                  aria-current={activeNavLeaf === 'cockpit' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('cockpit')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'cockpit'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <LayoutDashboard className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>总览看板</span>
+                  {activeAgentCount > 0 && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 tabular-nums">
+                      {activeAgentCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-device-test"
+                  aria-current={activeNavLeaf === 'device_test' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('device_test')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'device_test'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <CheckSquare className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>待真机试测</span>
+                  {awaitingDeviceTestCount > 0 && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 tabular-nums">
+                      {awaitingDeviceTestCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-submissions"
+                  aria-current={activeNavLeaf === 'submissions' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('submissions')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'submissions'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <Inbox className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>问题收件箱</span>
+                  {pendingSubmissionsCount > 0 && (
+                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-amber-500/20 text-amber-300 tabular-nums">
+                      {pendingSubmissionsCount}
+                    </span>
+                  )}
+                </button>
+
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="mobile-subnav-users"
+                      aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('users')}
+                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                        activeNavLeaf === 'users'
+                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                          : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                      }`}
+                    >
+                      <Users className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>成员管理</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="mobile-subnav-tokens"
+                      aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('tokens')}
+                      className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                        activeNavLeaf === 'tokens'
+                          ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                          : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                      }`}
+                    >
+                      <KeyRound className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                      <span>接入与 Token</span>
+                    </button>
+                  </>
+                )}
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-testhub-runs"
+                  aria-current={activeNavLeaf === 'test_runs' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('runs')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_runs'
+                      ? 'bg-violet-500/18 text-violet-100 border border-violet-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <FlaskConical className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                  <span>发版测试大盘</span>
+                  {blockedTestRunsCount > 0 ? (
+                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-red-500/20 text-red-300 tabular-nums">
+                      {blockedTestRunsCount}
+                    </span>
+                  ) : activeTestRunsCount > 0 ? (
+                    <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-sky-500/20 text-sky-300 tabular-nums">
+                      {activeTestRunsCount}
+                    </span>
+                  ) : null}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-testhub-human-queue"
+                  aria-current={activeNavLeaf === 'test_human_queue' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('human_queue')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_human_queue'
+                      ? 'bg-amber-500/18 text-amber-100 border border-amber-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <Hand className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <span>待人工配合</span>
+                  {waitingHumanCount > 0 && (
+                    <span
+                      data-testid="mobile-subnav-testhub-human-badge"
+                      className="font-mono text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 tabular-nums"
+                    >
+                      {waitingHumanCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-testhub-suites"
+                  aria-current={activeNavLeaf === 'test_suites' ? 'page' : undefined}
+                  onClick={() => navigateTestHubSection('suites')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'test_suites'
+                      ? 'bg-violet-500/18 text-violet-100 border border-violet-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <Layers className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                  <span>用例库与渠道变体</span>
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* Desktop Slim Top Bar (>= md) — ZERO Submit Issue CTA, ZERO Workbench Switcher Tabs */}
         <header
           data-testid="desktop-top-bar"
-          className={`hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b items-center justify-between gap-4 ${
-            isTestHub ? 'border-violet-500/30' : 'border-[#232c3d]'
-          }`}
+          className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4"
         >
           <div className="min-w-0 flex items-center gap-3">
-            {isTestHub && (
-              <span
-                data-testid="desktop-qa-accent-badge"
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-500/18 border border-violet-400/45 text-[11px] font-semibold text-violet-200 shrink-0 whitespace-nowrap"
-              >
-                <FlaskConical className="w-3 h-3 text-violet-300" />
-                测试中心
-              </span>
-            )}
             <h1 className="text-sm font-semibold text-slate-100 truncate">
               {desktopHeaderTitle}
             </h1>
@@ -1300,69 +1645,25 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {/* Product-only quick Submit Issue CTA */}
-            {!isTestHub && activeProject && productNav !== 'users' && productNav !== 'tokens' && (
-              <button
-                type="button"
-                data-testid="header-submit-issue-btn"
-                onClick={() => {
-                  setEditingSubmission(null);
-                  setShowSubmitIssue(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161c28] hover:bg-[#1e2738] border border-[#232c3d] text-xs font-medium text-slate-200 cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5 text-sky-400" />
-                提交问题
-              </button>
-            )}
-
-            {/* Desktop Top-Corner Segmented Workbench Switcher (Instant duration-0 Single-Active) */}
-            <div
-              role="group"
-              aria-label="工作台切换"
-              data-testid="desktop-workbench-switcher"
-              className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#0b0e14] border border-[#232c3d]"
+          <div ref={desktopUserMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              data-testid="desktop-user-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              onClick={() => setUserMenuOpen((prev) => !prev)}
+              className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-[#11161f] hover:bg-[#161c28] border border-[#232c3d] text-xs text-slate-200 cursor-pointer whitespace-nowrap"
             >
-              <button
-                type="button"
-                data-testid="workbench-switcher-product"
-                aria-pressed={!isTestHub}
-                onClick={() => switchWorkbench('product')}
-                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold duration-0 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap ${
-                  !isTestHub
-                    ? 'bg-sky-500/20 border-sky-400/60 text-sky-100'
-                    : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Terminal className="w-3.5 h-3.5 shrink-0" />
-                <span>产品研发台</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="workbench-switcher-testhub"
-                aria-pressed={isTestHub}
-                onClick={() => switchWorkbench('test_hub')}
-                className={`px-3 py-1.5 rounded-lg border text-xs font-semibold duration-0 cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap ${
-                  isTestHub
-                    ? 'bg-violet-500/22 border-violet-400/65 text-violet-100'
-                    : 'bg-transparent border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <FlaskConical className="w-3.5 h-3.5 shrink-0" />
-                <span>测试中心</span>
-                {waitingHumanCount > 0 && (
-                  <span
-                    data-testid="workbench-switcher-human-badge"
-                    title={`当前项目有 ${waitingHumanCount} 项待人工配合的测试步骤`}
-                    className="font-mono text-[10px] font-bold px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 tabular-nums leading-tight"
-                  >
-                    {waitingHumanCount}
-                  </span>
-                )}
-              </button>
-            </div>
+              <UserCircle2 className="w-4 h-4 text-sky-400 shrink-0" />
+              <span className="font-medium max-w-[120px] truncate">
+                {userName || '管理员'}
+              </span>
+              <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[#0b0e14] border border-[#232c3d] text-slate-400">
+                {roleLabel}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            </button>
+            {renderCompactUserMenuPopover('desktop-user-menu-popover')}
           </div>
         </header>
 
@@ -1398,15 +1699,15 @@ export default function App() {
                   </h2>
                   <p className="text-xs text-slate-400 mt-1.5 max-w-sm leading-relaxed">
                     {isAdmin
-                      ? '请先切回产品研发台创建首个项目，再进入测试中心配置发版测试套件。'
+                      ? '请先创建首个项目，再进入测试中心配置发版测试套件。'
                       : '当前账号尚未分配可访问的项目，请联系管理员在成员管理中配置可见项目范围。'}
                   </p>
                   <button
                     type="button"
-                    onClick={() => switchWorkbench('product')}
+                    onClick={() => navigateProductNav('cockpit')}
                     className="mt-5 inline-flex items-center gap-1.5 px-4 py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs cursor-pointer"
                   >
-                    返回产品研发台
+                    返回总览看板
                   </button>
                 </div>
               ) : (
@@ -1529,10 +1830,20 @@ export default function App() {
                 activeTab={queueTab}
                 onTabChange={(tab) => {
                   setQueueTab(tab);
-                  if (tab === 'awaiting_device_test' && productNav === 'cockpit') {
-                    // keep nav synced smoothly
+                  if (tab === 'awaiting_device_test' && productNav !== 'device_test') {
+                    setProductNav('device_test');
+                    lastProductSubLeafRef.current = 'device_test';
+                    pushPath(buildProductSectionHref('device_test'), {
+                      workbench: 'product',
+                      nav: 'device_test',
+                    });
                   } else if (tab !== 'awaiting_device_test' && productNav === 'device_test') {
                     setProductNav('cockpit');
+                    lastProductSubLeafRef.current = 'cockpit';
+                    pushPath(buildProductSectionHref('cockpit'), {
+                      workbench: 'product',
+                      nav: 'cockpit',
+                    });
                   }
                 }}
                 onSelectTask={navigateToTask}
@@ -1555,182 +1866,141 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Bottom Navigation Bar (< md) — Dynamically Matches ONLY the Active Workbench */}
+        {/* Mobile Unified Bottom Navigation Bar (< md) — 4 Top-Level Modules in Strict Order */}
         <nav
           data-testid="mobile-bottom-nav"
-          aria-label={isTestHub ? '测试中心移动端导航' : '产品研发台移动端导航'}
-          className={`md:hidden shrink-0 z-20 bg-[#0e131b]/95 backdrop-blur-md border-t pb-[env(safe-area-inset-bottom)] ${
-            isTestHub ? 'border-violet-500/30' : 'border-[#232c3d]'
-          }`}
+          aria-label="移动端主导航"
+          className="md:hidden shrink-0 z-20 bg-[#0e131b]/95 backdrop-blur-md border-t border-[#232c3d] pb-[env(safe-area-inset-bottom)]"
         >
-          {isTestHub ? (
-            <div data-testid="mobile-bottom-nav-testhub" className="grid grid-cols-3 px-1.5 py-1 gap-1">
-              <button
-                type="button"
-                data-testid="mobile-nav-testhub-runs"
-                aria-current={testHubSection === 'runs' ? 'page' : undefined}
-                onClick={() => navigateTestHubSection('runs')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  testHubSection === 'runs'
-                    ? 'text-violet-200 bg-violet-500/18'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <FlaskConical className="w-5 h-5" />
-                  {blockedTestRunsCount > 0 ? (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white font-mono text-[9px] font-bold flex items-center justify-center">
-                      {blockedTestRunsCount}
-                    </span>
-                  ) : activeTestRunsCount > 0 ? (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-sky-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
-                      {activeTestRunsCount}
-                    </span>
-                  ) : null}
-                </span>
-                <span>发版大盘</span>
-              </button>
+          <div
+            data-testid="mobile-bottom-nav-unified"
+            className="grid grid-cols-4 px-1.5 py-1 gap-1"
+          >
+            {/* 1. 项目知识库 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-knowledge"
+              aria-current={activeNavLeaf === 'knowledge' ? 'page' : undefined}
+              onClick={() => navigateProductNav('context')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeNavLeaf === 'knowledge'
+                  ? 'text-indigo-200 bg-indigo-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <BookOpen className="w-5 h-5" />
+                {pendingKnowledgeProposalsCount > 0 && (
+                  <span
+                    data-testid="mobile-nav-knowledge-badge"
+                    className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-indigo-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                  >
+                    {pendingKnowledgeProposalsCount}
+                  </span>
+                )}
+              </span>
+              <span>知识库</span>
+            </button>
 
-              <button
-                type="button"
-                data-testid="mobile-nav-testhub-human-queue"
-                aria-current={testHubSection === 'human_queue' ? 'page' : undefined}
-                onClick={() => navigateTestHubSection('human_queue')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  testHubSection === 'human_queue'
-                    ? 'text-amber-200 bg-amber-500/18'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <Hand className="w-5 h-5" />
-                  {waitingHumanCount > 0 && (
-                    <span
-                      data-testid="mobile-nav-testhub-human-queue-badge"
-                      className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
-                    >
-                      {waitingHumanCount}
-                    </span>
-                  )}
-                </span>
-                <span>人工配合</span>
-              </button>
+            {/* 2. 流程记忆池 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-pipelines"
+              aria-current={activeNavLeaf === 'pipelines' ? 'page' : undefined}
+              onClick={() => navigateProductNav('pipelines')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeNavLeaf === 'pipelines'
+                  ? 'text-cyan-200 bg-cyan-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <Workflow className="w-5 h-5" />
+                {actionablePipelinesCount > 0 ? (
+                  <span
+                    data-testid="mobile-nav-pipelines-badge"
+                    className={`absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full font-mono text-[9px] font-bold flex items-center justify-center ${
+                      stalledPipelinesCount > 0
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-red-500 text-white'
+                    }`}
+                  >
+                    {actionablePipelinesCount}
+                  </span>
+                ) : activePipelinesCount > 0 ? (
+                  <span
+                    data-testid="mobile-nav-pipelines-active-badge"
+                    className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-cyan-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                  >
+                    {activePipelinesCount}
+                  </span>
+                ) : null}
+              </span>
+              <span>记忆池</span>
+            </button>
 
-              <button
-                type="button"
-                data-testid="mobile-nav-testhub-suites"
-                aria-current={testHubSection === 'suites' ? 'page' : undefined}
-                onClick={() => navigateTestHubSection('suites')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  testHubSection === 'suites'
-                    ? 'text-teal-200 bg-teal-500/18'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <Layers className="w-5 h-5" />
-                <span>用例变体</span>
-              </button>
-            </div>
-          ) : (
-            <div data-testid="mobile-bottom-nav-product" className="grid grid-cols-4 px-1.5 py-1 gap-1">
-              <button
-                type="button"
-                data-testid="mobile-nav-cockpit"
-                aria-current={!routeTaskKey && productNav === 'cockpit' ? 'page' : undefined}
-                onClick={() => navigateProductNav('cockpit')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  !routeTaskKey && productNav === 'cockpit'
-                    ? 'text-sky-200 bg-sky-500/15'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <LayoutDashboard className="w-5 h-5" />
-                  {activeAgentCount > 0 && (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-emerald-500 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
-                      {activeAgentCount}
-                    </span>
-                  )}
-                </span>
-                <span>总览</span>
-              </button>
+            {/* 3. 产品研发台 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-product"
+              aria-current={activeParentGroup === 'product' ? 'page' : undefined}
+              onClick={() => {
+                const target =
+                  activeParentGroup === 'product'
+                    ? 'cockpit'
+                    : lastProductSubLeafRef.current;
+                navigateProductNav(target);
+              }}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeParentGroup === 'product'
+                  ? 'text-sky-200 bg-sky-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <Terminal className="w-5 h-5" />
+                {pendingSubmissionsCount > 0 && activeParentGroup !== 'product' && (
+                  <span
+                    data-testid="mobile-nav-product-badge"
+                    className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                  >
+                    {pendingSubmissionsCount}
+                  </span>
+                )}
+              </span>
+              <span>研发台</span>
+            </button>
 
-              <button
-                type="button"
-                data-testid="mobile-nav-submissions"
-                aria-current={!routeTaskKey && productNav === 'submissions' ? 'page' : undefined}
-                onClick={() => navigateProductNav('submissions')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  !routeTaskKey && productNav === 'submissions'
-                    ? 'text-amber-200 bg-amber-500/15'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <Inbox className="w-5 h-5" />
-                  {pendingSubmissionsCount > 0 && (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
-                      {pendingSubmissionsCount}
-                    </span>
-                  )}
-                </span>
-                <span>问题</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="mobile-nav-device-test"
-                aria-current={!routeTaskKey && productNav === 'device_test' ? 'page' : undefined}
-                onClick={() => navigateProductNav('device_test')}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  !routeTaskKey && productNav === 'device_test'
-                    ? 'text-amber-200 bg-amber-500/15'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <CheckSquare className="w-5 h-5" />
-                  {awaitingDeviceTestCount > 0 && (
-                    <span className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center">
-                      {awaitingDeviceTestCount}
-                    </span>
-                  )}
-                </span>
-                <span>试测</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="mobile-nav-more"
-                onClick={() => setMobileMenuOpen(true)}
-                className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
-                  mobileMenuOpen ||
-                  productNav === 'context' ||
-                  productNav === 'users' ||
-                  productNav === 'tokens'
-                    ? 'text-sky-200 bg-sky-500/15'
-                    : 'text-slate-400 active:bg-[#161c28]'
-                }`}
-              >
-                <span className="relative">
-                  <MoreHorizontal className="w-5 h-5" />
-                  {pendingKnowledgeProposalsCount > 0 && (
-                    <span
-                      data-testid="mobile-nav-more-proposals-badge"
-                      className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-indigo-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
-                    >
-                      {pendingKnowledgeProposalsCount}
-                    </span>
-                  )}
-                </span>
-                <span>{isAdmin ? '更多' : '我的'}</span>
-              </button>
-            </div>
-          )}
+            {/* 4. 测试中心 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-testhub"
+              aria-current={activeParentGroup === 'test_hub' ? 'page' : undefined}
+              onClick={() => navigateTestHubSection(testHubSection)}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeParentGroup === 'test_hub'
+                  ? 'text-violet-200 bg-violet-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <span className="relative">
+                <FlaskConical className="w-5 h-5" />
+                {mobileBottomTestHubBadge > 0 && (
+                  <span
+                    data-testid="mobile-nav-testhub-human-badge"
+                    className="absolute -top-1 -right-2 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-bold flex items-center justify-center"
+                  >
+                    {mobileBottomTestHubBadge}
+                  </span>
+                )}
+              </span>
+              <span>测试中心</span>
+            </button>
+          </div>
         </nav>
       </main>
 
-      {/* Modals & Drawer */}
+      {/* Modals */}
       {isAdmin && (
         <CreateProjectModal
           open={showCreateProject}
