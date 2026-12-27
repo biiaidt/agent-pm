@@ -170,6 +170,7 @@ cp -R skills/agent-pm-ticket ~/.hermes/skills/productivity/
 - **配置优先级与脱敏保存**：项目级 DB 覆盖（`PUT /api/projects/:id/webhook-config`）> 全局 DB 覆盖（`PUT /api/webhooks/human-execution/config`）> 环境变量；Web 控制台提供「Webhook 设置」页面（`/webhooks`），编辑其他字段留空 URL 时保留已保存密文，查询/保存接口仅返回脱敏地址与状态（`url_masked` / `has_url` / `has_token` / `token_preview` / `header_names`），严禁明文回显凭据。
 - **一键测试推送（APM-39）**：支持受控探测接口 `POST /api/projects/:id/webhook-config/test` 与 `POST /api/webhooks/human-execution/test`，仅基于已落库/环境变量生效配置发起短超时（`<= 5000ms`）`webhook.test_ping` 探测，返回真实 `status` / `http_status` / `duration_ms` / `delivery_id` 并同步落库审计。
 - **投递审计与兜底**：所有投递记录持久化于 `webhook_deliveries`（`GET /api/webhooks/human-execution/deliveries`），且推送状态/错误摘要实时暴露于 `get_human_test_queue` 与 `get_project_snapshot.waiting_human_executions`，单次推送超时或失败绝不影响核心状态机落库。
+- **待人工配合安全清理（APM-42）**：Web《待人工配合》页面与 REST/MCP 接口（`POST /api/test-hub/human-queue/cleanup`、`POST|DELETE /api/test-hub/human-queue/:executionId`、MCP `cleanup_human_test_queue`）支持单条与批量幂等清理：活跃挂起项原子吊销并按需终止所属 Test Run（`cancel_run`，默认）或仅跳过该人工项（`skip_execution`），同步清理 `WP-*` 流程记忆池 `waiting_external` 状态；已吊销历史残留项支持软删隐藏并保留审计记录。
 
 ## 公网部署（Docker Compose + Nginx HTTPS）
 

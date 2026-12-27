@@ -13,8 +13,10 @@ import {
   Play,
   RefreshCw,
   Square,
+  Trash2,
 } from 'lucide-react';
 import type {
+  CleanupHumanQueueResponse,
   HumanQueueCounts,
   ProjectDTO,
   TestArtifactDTO,
@@ -35,6 +37,10 @@ import {
   type PinnedLightboxState,
 } from '../lightboxState';
 import { ImageLightbox, type LightboxImageItem } from './ImageLightbox';
+import {
+  HumanQueueCleanupModal,
+  type HumanQueueCleanupTrigger,
+} from './HumanQueueCleanupModal';
 import { HumanTaskCard } from './WaitingHumanBanner';
 
 type StageFilter = 'active' | 'awaiting_start' | 'starting' | 'awaiting_action' | 'revoked';
@@ -83,6 +89,12 @@ export function TestHubHumanQueueView({
   >({});
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [cleanupSummary, setCleanupSummary] = useState<CleanupHumanQueueResponse | null>(null);
+  const [cleanupModalState, setCleanupModalState] = useState<{
+    sessionKey: string;
+    triggerSource: HumanQueueCleanupTrigger;
+    items: WaitingHumanExecutionDTO[];
+  } | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [lightboxState, setLightboxState] =
     useState<PinnedLightboxState<LightboxImageItem> | null>(null);
@@ -261,6 +273,8 @@ export function TestHubHumanQueueView({
     setRunStatusByTaskId({});
     setError(null);
     setToast(null);
+    setCleanupSummary(null);
+    setCleanupModalState(null);
     setLightboxState(null);
     setLoadingQueue(true);
   }, [project.id]);
@@ -311,6 +325,11 @@ export function TestHubHumanQueueView({
     return queueItems.filter((i) => i.human_stage === stageFilter);
   }, [queueItems, stageFilter]);
 
+  const visibleItemIds = useMemo(
+    () => visibleItems.map((i) => i.execution_id),
+    [visibleItems],
+  );
+
   const awaitingStartVisibleIds = useMemo(
     () =>
       visibleItems
@@ -319,9 +338,19 @@ export function TestHubHumanQueueView({
     [visibleItems],
   );
 
-  // Prune selections when items leave awaiting_start
+  const selectedAwaitingStartIds = useMemo(() => {
+    const awaitingSet = new Set(awaitingStartVisibleIds);
+    return selectedIds.filter((id) => awaitingSet.has(id));
+  }, [selectedIds, awaitingStartVisibleIds]);
+
+  const selectedVisibleItems = useMemo(() => {
+    const selectedSet = new Set(selectedIds);
+    return visibleItems.filter((item) => selectedSet.has(item.execution_id));
+  }, [visibleItems, selectedIds]);
+
+  // Prune selections when items leave the current visible list
   useEffect(() => {
-    const allowed = new Set(awaitingStartVisibleIds);
+    const allowed = new Set(visibleItemIds);
     setSelectionState((prev) => {
       if (prev.projectId !== project.id) {
         return { projectId: project.id, ids: [] };
@@ -329,7 +358,7 @@ export function TestHubHumanQueueView({
       const next = prev.ids.filter((id) => allowed.has(id));
       return next.length === prev.ids.length ? prev : { projectId: project.id, ids: next };
     });
-  }, [awaitingStartVisibleIds, project.id]);
+  }, [visibleItemIds, project.id]);
 
   const { executionsById, artifactsById } = useMemo(() => {
     const execMap = new Map<string, TestExecutionDTO>();
@@ -359,17 +388,69 @@ export function TestHubHumanQueueView({
   }
 
   function toggleSelectAll() {
-    if (selectedIds.length === awaitingStartVisibleIds.length) {
+    if (selectedIds.length === visibleItemIds.length && visibleItemIds.length > 0) {
       setSelectionState({ projectId: project.id, ids: [] });
     } else {
-      setSelectionState({ projectId: project.id, ids: [...awaitingStartVisibleIds] });
+      setSelectionState({ projectId: project.id, ids: [...visibleItemIds] });
     }
   }
 
-  async function handleBatchStart() {
-    if (selectedIds.length === 0) return;
+  function openCleanupModal(
+    itemsToClean: WaitingHumanExecutionDTO[],
+    triggerSource: HumanQueueCleanupTrigger,
+  ) {
+    if (itemsToClean.length === 0) return;
+    setCleanupModalState({
+      sessionKey: `${project.id}:${triggerSource}:${Date.now()}:${itemsToClean
+        .map((i) => i.execution_id)
+        .join(',')}`,
+      triggerSource,
+      items: itemsToClean.map((i) => ({ ...i })),
+    });
+  }
+
+  async function handleCleanupCompleted(res: CleanupHumanQueueResponse) {
     const targetProjectId = project.id;
-    const targetIds = [...selectedIds];
+    setCleanupModalState(null);
+    if (activeProjectIdRef.current !== targetProjectId) return;
+
+    const cleanedIds = new Set<string>();
+    for (const item of res.results) {
+      if (item.status === 'succeeded' || item.status === 'skipped') {
+        cleanedIds.add(item.execution_id);
+        for (const coId of item.co_revoked_execution_ids) {
+          cleanedIds.add(coId);
+        }
+      }
+    }
+    for (const id of cleanedIds) {
+      userCompletedIdsRef.current.add(id);
+      dismissedRevokedIdsRef.current.add(id);
+    }
+    setLingeringRevokedState((prev) => ({
+      projectId: targetProjectId,
+      items:
+        prev.projectId === targetProjectId
+          ? prev.items.filter((i) => !cleanedIds.has(i.execution_id))
+          : [],
+    }));
+    setSelectionState({ projectId: targetProjectId, ids: [] });
+    setCleanupSummary(res);
+    setError(null);
+
+    if (res.counts) {
+      setCountsState({ projectId: targetProjectId, counts: res.counts });
+      onCountsSyncedRef.current?.(targetProjectId, res.counts);
+    }
+
+    await fetchQueue(true);
+    await onResumed();
+  }
+
+  async function handleBatchStart() {
+    if (selectedAwaitingStartIds.length === 0) return;
+    const targetProjectId = project.id;
+    const targetIds = [...selectedAwaitingStartIds];
     setBatchStarting(true);
     setError(null);
     try {
@@ -558,28 +639,31 @@ export function TestHubHumanQueueView({
         </div>
       </section>
 
-      {/* Batch Start Action Bar (Step 3) */}
-      {isAdmin && stageFilter !== 'revoked' && awaitingStartVisibleIds.length > 0 && (
+      {/* Batch Operations Bar (Batch Start + Batch Cleanup Selected / Filter) */}
+      {isAdmin && visibleItems.length > 0 && (
         <section
           data-testid="human-queue-batch-bar"
-          className="px-4 py-3 rounded-xl bg-gradient-to-r from-amber-500/15 via-sky-500/10 to-violet-500/12 border border-amber-400/50 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5"
+          className={`px-4 py-3 rounded-xl border flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 min-w-0 ${
+            stageFilter === 'revoked'
+              ? 'bg-rose-950/20 border-rose-500/40'
+              : 'bg-gradient-to-r from-amber-500/15 via-sky-500/10 to-violet-500/12 border-amber-400/50'
+          }`}
         >
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
             <button
               type="button"
               data-testid="human-queue-select-all-btn"
               onClick={toggleSelectAll}
-              className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0b0e14]/75 border border-[#232c3d] text-xs font-semibold text-slate-100 hover:border-sky-400/50 cursor-pointer"
+              className="min-h-[44px] md:min-h-[34px] inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#0b0e14]/80 border border-[#232c3d] text-xs font-semibold text-slate-100 hover:border-sky-400/50 cursor-pointer whitespace-nowrap"
             >
-              {selectedIds.length === awaitingStartVisibleIds.length &&
-              awaitingStartVisibleIds.length > 0 ? (
-                <CheckSquare className="w-4 h-4 text-sky-400" />
+              {selectedIds.length === visibleItemIds.length && visibleItemIds.length > 0 ? (
+                <CheckSquare className="w-4 h-4 text-sky-400 shrink-0" />
               ) : (
-                <Square className="w-4 h-4 text-slate-400" />
+                <Square className="w-4 h-4 text-slate-400 shrink-0" />
               )}
-              <span>全选待开始 ({awaitingStartVisibleIds.length})</span>
+              <span>全选当前列表 ({visibleItems.length})</span>
             </button>
-            <span className="text-xs text-amber-100/90">
+            <span className="text-xs text-slate-200 leading-relaxed">
               已勾选{' '}
               <strong
                 data-testid="human-queue-selected-count"
@@ -587,30 +671,123 @@ export function TestHubHumanQueueView({
               >
                 {selectedIds.length}
               </strong>{' '}
-              项待开始任务，可一次性同时发起
+              项
+              {stageFilter !== 'revoked' && awaitingStartVisibleIds.length > 0 && (
+                <span className="text-slate-400 ml-1">
+                  （其中待开始 {selectedAwaitingStartIds.length} 项）
+                </span>
+              )}
             </span>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {stageFilter !== 'revoked' && awaitingStartVisibleIds.length > 0 && (
+              <button
+                type="button"
+                data-testid="human-queue-batch-start-btn"
+                disabled={selectedAwaitingStartIds.length === 0 || batchStarting}
+                onClick={() => void handleBatchStart()}
+                className="min-h-[44px] md:min-h-[36px] px-4 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer shadow-md shadow-amber-500/20 whitespace-nowrap"
+              >
+                {batchStarting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>批量发起中...</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>开始选中任务（{selectedAwaitingStartIds.length} 项）</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="human-queue-batch-cleanup-selected-btn"
+              disabled={selectedVisibleItems.length === 0}
+              onClick={() => openCleanupModal(selectedVisibleItems, 'batch_selected')}
+              className="min-h-[44px] md:min-h-[36px] px-3.5 py-1.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 disabled:opacity-40 text-white font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>批量清理选中（{selectedVisibleItems.length} 项）</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="human-queue-batch-cleanup-all-btn"
+              onClick={() => openCleanupModal(visibleItems, 'batch_filter')}
+              className="min-h-[44px] md:min-h-[36px] px-3.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/45 text-rose-200 hover:text-rose-100 font-semibold text-xs inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {stageFilter === 'revoked'
+                  ? `一键清理已吊销（${visibleItems.length} 项）`
+                  : `一键清理当前筛选（${visibleItems.length} 项）`}
+              </span>
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Structured Cleanup Result Feedback Banner (AC-3) */}
+      {cleanupSummary && (
+        <div
+          data-testid="human-queue-cleanup-result"
+          className={`px-4 py-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
+            cleanupSummary.failed_count > 0
+              ? 'bg-amber-500/12 border-amber-400/45 text-amber-100'
+              : 'bg-emerald-500/12 border-emerald-500/40 text-emerald-100'
+          }`}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <CheckCircle2
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                cleanupSummary.failed_count > 0 ? 'text-amber-300' : 'text-emerald-400'
+              }`}
+            />
+            <div className="min-w-0 space-y-1">
+              <div className="font-semibold break-words">
+                清理完成：成功{' '}
+                <span data-testid="cleanup-result-succeeded" className="font-mono tabular-nums">
+                  {cleanupSummary.succeeded_count}
+                </span>{' '}
+                项 · 跳过（已清理幂等）{' '}
+                <span data-testid="cleanup-result-skipped" className="font-mono tabular-nums">
+                  {cleanupSummary.skipped_count}
+                </span>{' '}
+                项 · 失败{' '}
+                <span data-testid="cleanup-result-failed" className="font-mono tabular-nums">
+                  {cleanupSummary.failed_count}
+                </span>{' '}
+                项
+              </div>
+              {cleanupSummary.canceled_test_task_ids.length > 0 && (
+                <div className="text-[11px] opacity-90 font-mono break-words">
+                  已同步终止测试单：{cleanupSummary.canceled_test_task_ids.join(', ')}
+                </div>
+              )}
+              {cleanupSummary.failed_count > 0 && (
+                <div className="text-[11px] text-rose-200 break-words">
+                  失败明细：
+                  {cleanupSummary.results
+                    .filter((r) => r.status === 'failed')
+                    .map((r) => `${r.case_key ?? r.execution_id} (${r.error_message ?? r.error_code})`)
+                    .join('；')}
+                </div>
+              )}
+            </div>
+          </div>
           <button
             type="button"
-            data-testid="human-queue-batch-start-btn"
-            disabled={selectedIds.length === 0 || batchStarting}
-            onClick={() => void handleBatchStart()}
-            className="min-h-[48px] md:min-h-[40px] px-5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-45 text-slate-950 font-bold text-sm inline-flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-amber-500/20 whitespace-nowrap"
+            data-testid="human-queue-cleanup-result-close"
+            onClick={() => setCleanupSummary(null)}
+            className="text-[11px] px-2 py-1 rounded-md bg-black/25 hover:bg-black/40 cursor-pointer shrink-0 self-end sm:self-center"
           >
-            {batchStarting ? (
-              <>
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>正在批量发起...</span>
-              </>
-            ) : (
-              <>
-                <Play className="w-4 h-4 fill-current" />
-                <span>开始选中任务（{selectedIds.length} 项）</span>
-              </>
-            )}
+            关闭
           </button>
-        </section>
+        </div>
       )}
 
       {toast && (
@@ -742,9 +919,10 @@ export function TestHubHumanQueueView({
               artifactsById={artifactsById}
               isAdmin={isAdmin}
               showRunContext
-              selectable={stageFilter !== 'revoked'}
+              selectable={isAdmin}
               selected={selectedIds.includes(item.execution_id)}
               onToggleSelect={toggleSelect}
+              onRequestCleanup={(targetItem) => openCleanupModal([targetItem], 'single')}
               onOpenImageGallery={(galleryItems, activeIndex) => {
                 if (galleryItems.length === 0) return;
                 const safeIdx =
@@ -770,6 +948,18 @@ export function TestHubHumanQueueView({
             />
           ))}
         </div>
+      )}
+
+      {cleanupModalState && (
+        <HumanQueueCleanupModal
+          open
+          sessionKey={cleanupModalState.sessionKey}
+          project={project}
+          triggerSource={cleanupModalState.triggerSource}
+          items={cleanupModalState.items}
+          onClose={() => setCleanupModalState(null)}
+          onCompleted={handleCleanupCompleted}
+        />
       )}
 
       {lightboxState && lightboxState.items.length > 0 && (() => {

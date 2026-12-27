@@ -7,6 +7,10 @@ import type {
   ArtifactContentResponse,
   CancelTestRunInput,
   ChangePasswordInput,
+  CleanupHumanQueueBatchInput,
+  CleanupHumanQueueItemInput,
+  CleanupHumanQueueItemResultDTO,
+  CleanupHumanQueueResponse,
   ClearAndonInput,
   CompensateSubmissionInput,
   CompensateSubmissionResponseDTO,
@@ -28,6 +32,8 @@ import type {
   DerivedSuitePreviewDTO,
   FailureHandoffDTO,
   GlobalWebhookConfigResponse,
+  HumanQueueCleanupMode,
+  HumanQueueCounts,
   HumanQueueResponse,
   HumanStage,
   HumanWebhookConfigDTO,
@@ -989,6 +995,23 @@ export const api = {
         })}`,
         { signal: requestOptions?.signal },
       ),
+
+    cleanupHumanQueue: (input: CleanupHumanQueueBatchInput) =>
+      request<CleanupHumanQueueResponse>('/api/test-hub/human-queue/cleanup', {
+        method: 'POST',
+        body: input,
+      }),
+
+    cleanupHumanQueueItem: (executionId: string, input?: CleanupHumanQueueItemInput) =>
+      request<
+        CleanupHumanQueueItemResultDTO & {
+          mode: HumanQueueCleanupMode;
+          counts?: HumanQueueCounts;
+        }
+      >(`/api/test-hub/human-queue/${encodeURIComponent(executionId)}/cleanup`, {
+        method: 'POST',
+        body: input ?? {},
+      }),
 
     executions: {
       linkTask: (executionId: string, input: LinkTestExecutionTaskInput) =>

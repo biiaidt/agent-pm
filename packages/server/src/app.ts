@@ -1513,6 +1513,57 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     );
   });
 
+  // APM-42: Safe & idempotent single/batch cleanup for《待人工配合》queue
+  // (static `/cleanup` route registered before `/:executionId`)
+  app.post('/api/test-hub/human-queue/cleanup', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(testHub.cleanupHumanQueue(body, c.get('actor')));
+  });
+
+  app.post('/api/test-hub/human-queue/:executionId/cleanup', requireAuth, async (c) => {
+    let body: unknown = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      body = await readJsonBody(c);
+    }
+    return c.json(
+      testHub.cleanupHumanQueueItem(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
+  app.delete('/api/test-hub/human-queue/:executionId', requireAuth, async (c) => {
+    let body: Record<string, unknown> = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const parsed = await readJsonBody(c);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = { ...(parsed as Record<string, unknown>) };
+      }
+    }
+    const qProjectId = c.req.query('project_id');
+    const qMode = c.req.query('mode');
+    const qReason = c.req.query('reason');
+    const qDismiss = c.req.query('dismiss_from_queue');
+    if (qProjectId && body.project_id === undefined) body.project_id = qProjectId;
+    if (qMode && body.mode === undefined) body.mode = qMode;
+    if (qReason && body.reason === undefined) body.reason = qReason;
+    if (qDismiss !== undefined && qDismiss !== '' && body.dismiss_from_queue === undefined) {
+      const norm = qDismiss.trim().toLowerCase();
+      if (norm === 'true' || norm === '1') body.dismiss_from_queue = true;
+      else if (norm === 'false' || norm === '0') body.dismiss_from_queue = false;
+      else {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          '"dismiss_from_queue" must be "true", "false", "1", or "0"',
+        );
+      }
+    }
+    return c.json(
+      testHub.cleanupHumanQueueItem(requireParam(c, 'executionId'), body, c.get('actor')),
+    );
+  });
+
   // APM-32: Human execution webhook configuration & delivery logs
   app.get('/api/webhooks/human-execution/config', requireAuth, (c) => {
     return c.json(webhookDispatcher.getGlobalConfig(c.get('actor')));

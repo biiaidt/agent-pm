@@ -46,6 +46,7 @@ import {
   VerifyExistingFixResultSchema,
   CancelTestRunSchema,
   ClaimTestCaseSchema,
+  CleanupHumanQueueBatchSchema,
   CreateTestRunSchema,
   HeartbeatTestExecutionSchema,
   HumanQueueQuerySchema,
@@ -1121,6 +1122,18 @@ function registerTestHubTools(server: McpServer, testHub: TestHubService, actor:
       },
     },
     async (input) => runTool(() => testHub.getHumanQueue(input, actor)),
+  );
+
+  server.registerTool(
+    'cleanup_human_test_queue',
+    {
+      description:
+        'Safely and idempotently clean up / remove one or more hanging or revoked items from the human test queue (POST /api/test-hub/human-queue/cleanup). Active items are atomically revoked (human_stage="revoked") with either mode="cancel_run" (default: cancel owning Test Run & sync WP-* pipeline) or mode="skip_execution" (skip this execution, auto-finalize run if no remaining tasks, sync WP-*). Already-revoked historical items are soft-dismissed from the queue while preserving audit logs. Admin/orchestrator only.',
+      inputSchema: {
+        ...CleanupHumanQueueBatchSchema.shape,
+      },
+    },
+    async (input) => runTool(() => testHub.cleanupHumanQueue(input, actor)),
   );
 
   server.registerTool(
