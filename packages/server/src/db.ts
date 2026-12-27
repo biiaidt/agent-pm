@@ -810,6 +810,52 @@ CREATE INDEX IF NOT EXISTS idx_workflow_pipeline_events_pipeline
   ON workflow_pipeline_events(pipeline_id, id DESC);
 `;
 
+/**
+ * APM-41: 0-Token Skill Distillation Candidates table.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ */
+const SKILL_DISTILLATION_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS skill_distillation_candidates (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  pattern_key TEXT NOT NULL,
+  global_pattern_key TEXT NOT NULL,
+  signal_type TEXT NOT NULL,
+  pattern_summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  recommended_scope TEXT NOT NULL DEFAULT 'project',
+  target_skill_hint TEXT NOT NULL DEFAULT '',
+  source_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  repeated_paths_json TEXT NOT NULL DEFAULT '[]',
+  repeated_commands_json TEXT NOT NULL DEFAULT '[]',
+  evidence_snippets_json TEXT NOT NULL DEFAULT '[]',
+  proposal_ids_json TEXT NOT NULL DEFAULT '[]',
+  matched_project_ids_json TEXT NOT NULL DEFAULT '[]',
+  hit_count INTEGER NOT NULL DEFAULT 1,
+  last_detected_at TEXT NOT NULL,
+  cooldown_until TEXT,
+  cooldown_task_count INTEGER NOT NULL DEFAULT 0,
+  linked_task_key TEXT,
+  linked_task_id TEXT,
+  reviewed_by_role TEXT,
+  reviewed_by_name TEXT,
+  reviewed_by_user_id TEXT,
+  reviewed_at TEXT,
+  review_note TEXT,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, pattern_key),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_skill_distill_project_status
+  ON skill_distillation_candidates(project_id, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_skill_distill_global_pattern
+  ON skill_distillation_candidates(global_pattern_key, project_id);
+`;
+
 function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some((c) => c.name === column);
@@ -1323,6 +1369,9 @@ function runAdditiveMigrations(db: Db): void {
 
   // APM-39: Allow nullable project_id on webhook_deliveries for global webhook test pings
   migrateWebhookDeliveriesNullableProject(db);
+
+  // APM-41: 0-Token Skill Distillation Candidates table (strictly additive)
+  db.exec(SKILL_DISTILLATION_SCHEMA_SQL);
 }
 
 function migrateWebhookDeliveriesNullableProject(db: Db): void {

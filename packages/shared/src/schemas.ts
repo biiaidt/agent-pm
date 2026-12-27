@@ -40,6 +40,7 @@ import type {
   WorkflowPipelineCountsDTO,
   WorkflowPipelineSnapshotDTO,
 } from './workflow-pipeline.js';
+import type { SkillDistillationSnapshotDTO } from './skill-distillation.js';
 import {
   KNOWLEDGE_ONE_LINER_MAX_CHARS,
   KnowledgeAppliesToSchema,
@@ -1013,6 +1014,8 @@ export interface ProjectSnapshot {
   };
   pending_submissions_count: number;
   pending_knowledge_proposals_count: number;
+  pending_skill_distillation_count: number;
+  skill_distillation_candidates: SkillDistillationSnapshotDTO[];
   context_index: ContextIndexItemDTO[];
   active_test_runs: ActiveTestRunSnapshotDTO[];
   blocked_test_runs: BlockedTestRunSnapshotDTO[];

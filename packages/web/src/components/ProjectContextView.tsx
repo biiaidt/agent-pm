@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -15,6 +16,8 @@ import type {
   ContextCardDTO,
   KnowledgeProposalDTO,
   ProjectDTO,
+  SkillDistillationCandidateCountsDTO,
+  SkillDistillationCandidateDTO,
 } from '@agent-pm/shared';
 import { api, ApiError } from '../api';
 import {
@@ -24,23 +27,27 @@ import {
 import { formatRelativeTime, PRIORITY_META } from '../utils';
 import { KnowledgeEntryDetail } from './KnowledgeEntryDetail';
 import { KnowledgeProposalPanel } from './KnowledgeProposalPanel';
+import { SkillDistillationPanel } from './SkillDistillationPanel';
 
 interface ProjectContextViewProps {
   project: ProjectDTO;
   isAdmin: boolean;
   /** Primitive pending proposals counter from App snapshot (prevents APM-17 5s polling resets) */
   pendingKnowledgeProposalsCount: number;
+  /** Primitive pending skill distillation counter from App snapshot */
+  pendingSkillDistillationCount?: number;
   onSelectTask: (taskKey: string) => void;
   onKnowledgeMutated?: () => void;
 }
 
-type RightMode = 'entry' | 'proposals';
+type RightMode = 'entry' | 'proposals' | 'skill_distillation';
 type MobilePane = 'list' | 'detail';
 
 export function ProjectContextView({
   project,
   isAdmin,
   pendingKnowledgeProposalsCount,
+  pendingSkillDistillationCount = 0,
   onSelectTask,
   onKnowledgeMutated,
 }: ProjectContextViewProps) {
@@ -76,6 +83,17 @@ export function ProjectContextView({
   const [localPendingCount, setLocalPendingCount] = useState<number>(
     pendingKnowledgeProposalsCount,
   );
+
+  // --- Skill Distillation Candidates State (APM-41) ---
+  const [skillCandidates, setSkillCandidates] = useState<SkillDistillationCandidateDTO[]>([]);
+  const [skillCounts, setSkillCounts] = useState<SkillDistillationCandidateCountsDTO>({
+    pending: pendingSkillDistillationCount,
+    approved: 0,
+    rejected: 0,
+    ignored: 0,
+  });
+  const [skillStatusFilter, setSkillStatusFilter] = useState<string>('pending');
+  const [loadingSkillCandidates, setLoadingSkillCandidates] = useState(false);
 
   // Soft new-proposal notification banner (AC-4: never auto-wipes active edits/diffs)
   const syncedPendingCountRef = useRef<number>(pendingKnowledgeProposalsCount);
@@ -114,7 +132,15 @@ export function ProjectContextView({
     syncedPendingCountRef.current = pendingKnowledgeProposalsCount;
     setLocalPendingCount(pendingKnowledgeProposalsCount);
     setHasNewProposalNotice(false);
-  }, [project.id, pendingKnowledgeProposalsCount]);
+    setSkillCandidates([]);
+    setSkillCounts({
+      pending: pendingSkillDistillationCount,
+      approved: 0,
+      rejected: 0,
+      ignored: 0,
+    });
+    setSkillStatusFilter('pending');
+  }, [project.id, pendingKnowledgeProposalsCount, pendingSkillDistillationCount]);
 
   // Detect newly arrived proposals via primitive counter without resetting any form/state
   useEffect(() => {
@@ -211,6 +237,26 @@ export function ProjectContextView({
     [isAdmin, project.id, proposalStatusFilter],
   );
 
+  const loadSkillCandidates = useCallback(
+    async (statusOverride?: string) => {
+      const effectiveStatus = statusOverride ?? skillStatusFilter;
+      setLoadingSkillCandidates(true);
+      try {
+        const res = await api.knowledge.skillDistillation.list(project.id, {
+          status: effectiveStatus,
+          limit: 100,
+        });
+        setSkillCandidates(res.candidates);
+        setSkillCounts(res.counts);
+      } catch (err) {
+        setListError(err instanceof ApiError ? err.message : '加载 Skill 提炼候选失败');
+      } finally {
+        setLoadingSkillCandidates(false);
+      }
+    },
+    [project.id, skillStatusFilter],
+  );
+
   // Load cards on mount or when filters change
   useEffect(() => {
     void loadCards();
@@ -222,6 +268,18 @@ export function ProjectContextView({
       void loadProposals();
     }
   }, [isAdmin, rightMode, loadProposals]);
+
+  // Load skill distillation candidates when opening skill distillation tab or changing filter
+  useEffect(() => {
+    if (rightMode === 'skill_distillation') {
+      void loadSkillCandidates();
+    }
+  }, [rightMode, loadSkillCandidates]);
+
+  // Keep skill pending count synced with snapshot when panel is not open
+  useEffect(() => {
+    setSkillCounts((prev) => ({ ...prev, pending: pendingSkillDistillationCount }));
+  }, [pendingSkillDistillationCount]);
 
   // Also fetch initial pending count once per project mount to align baseline cleanly (admin only)
   useEffect(() => {
@@ -307,6 +365,13 @@ export function ProjectContextView({
     void loadProposals();
   }
 
+  function handleOpenSkillDistillation() {
+    setRightMode('skill_distillation');
+    setIsCreating(false);
+    setMobilePane('detail');
+    void loadSkillCandidates();
+  }
+
   function handleSoftRefresh() {
     setHasNewProposalNotice(false);
     syncedPendingCountRef.current = pendingKnowledgeProposalsCount;
@@ -348,6 +413,17 @@ export function ProjectContextView({
             <span className="font-mono text-[10px] font-semibold px-1.5 py-0.2 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums">
               {displayedPendingCount}
             </span>
+          )}
+          {skillCounts.pending > 0 && (
+            <button
+              type="button"
+              data-testid="kb-header-skill-pill"
+              onClick={handleOpenSkillDistillation}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/45 text-[10px] font-semibold text-emerald-200 cursor-pointer tabular-nums"
+            >
+              <Wand2 className="w-3 h-3 shrink-0" />
+              Skill 候选 {skillCounts.pending}
+            </button>
           )}
         </div>
 
@@ -443,6 +519,34 @@ export function ProjectContextView({
                   </button>
                 </div>
               )}
+
+              {/* Skill Distillation Candidates Entry (APM-41: visible to all, actions admin-only) */}
+              <button
+                type="button"
+                data-testid="kb-skill-distillation-btn"
+                aria-pressed={rightMode === 'skill_distillation'}
+                onClick={handleOpenSkillDistillation}
+                className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+                  rightMode === 'skill_distillation'
+                    ? 'bg-emerald-500/18 border-emerald-400/55 text-emerald-100'
+                    : 'bg-[#0b0e14] border-[#232c3d] text-slate-200 hover:bg-[#161c28]'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  <Wand2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate">Skill 提炼候选</span>
+                </span>
+                <span
+                  data-testid="kb-skill-distillation-badge"
+                  className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded-full tabular-nums shrink-0 ${
+                    skillCounts.pending > 0
+                      ? 'bg-emerald-400 text-slate-950'
+                      : 'bg-[#161c28] text-slate-400 border border-[#232c3d]'
+                  }`}
+                >
+                  {skillCounts.pending}
+                </span>
+              </button>
 
               {/* Debounced FTS5 Search Input */}
               <div className="relative">
@@ -705,7 +809,26 @@ export function ProjectContextView({
               mobilePane === 'list' ? 'hidden lg:flex' : 'flex'
             } lg:col-span-8 min-w-0 max-w-full bg-[#11161f] border border-[#232c3d] rounded-xl p-4 md:p-5 flex-col overflow-hidden`}
           >
-            {isAdmin && rightMode === 'proposals' ? (
+            {rightMode === 'skill_distillation' ? (
+              <SkillDistillationPanel
+                project={project}
+                isAdmin={isAdmin}
+                candidates={skillCandidates}
+                counts={skillCounts}
+                statusFilter={skillStatusFilter}
+                onStatusFilterChange={(nextStatus) => {
+                  setSkillStatusFilter(nextStatus);
+                  void loadSkillCandidates(nextStatus);
+                }}
+                loading={loadingSkillCandidates}
+                onRefresh={() => {
+                  void loadSkillCandidates();
+                }}
+                onSelectTask={onSelectTask}
+                onMutated={onKnowledgeMutated}
+                onBackToKnowledgeList={() => setMobilePane('list')}
+              />
+            ) : isAdmin && rightMode === 'proposals' ? (
               <KnowledgeProposalPanel
                 project={project}
                 isAdmin={isAdmin}

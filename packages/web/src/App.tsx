@@ -793,6 +793,10 @@ export default function App() {
   const pendingKnowledgeProposalsCount = isAdmin
     ? (activeSnapshot?.pending_knowledge_proposals_count ?? 0)
     : 0;
+  const pendingSkillDistillationCount =
+    activeSnapshot?.pending_skill_distillation_count ?? 0;
+  const knowledgeNavBadgeCount =
+    pendingKnowledgeProposalsCount + (isAdmin ? pendingSkillDistillationCount : 0);
   const activePipelinesCount =
     activeSnapshot?.pipeline_counts?.active ?? activeSnapshot?.active_pipelines?.length ?? 0;
   const actionablePipelinesCount =
@@ -1043,12 +1047,12 @@ export default function App() {
               <BookOpen className="w-4 h-4 text-indigo-400 shrink-0" />
               项目知识库
             </span>
-            {pendingKnowledgeProposalsCount > 0 && (
+            {knowledgeNavBadgeCount > 0 && (
               <span
                 data-testid="nav-context-proposals-badge"
                 className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-indigo-500/25 text-indigo-200 border border-indigo-400/45 tabular-nums"
               >
-                {pendingKnowledgeProposalsCount}
+                {knowledgeNavBadgeCount}
               </span>
             )}
           </button>
@@ -1880,6 +1884,7 @@ export default function App() {
                 project={activeProject}
                 isAdmin={isAdmin}
                 pendingKnowledgeProposalsCount={pendingKnowledgeProposalsCount}
+                pendingSkillDistillationCount={pendingSkillDistillationCount}
                 onSelectTask={navigateToTask}
                 onKnowledgeMutated={handleKnowledgeMutated}
               />

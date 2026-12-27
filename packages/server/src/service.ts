@@ -111,7 +111,12 @@ import {
   type RunDetailBundle,
   type RunReportDTO,
   type RunStatus,
+  type SkillDistillationCandidateDTO,
+  type SkillDistillationCandidateListResponse,
+  type SkillDistillationScanResponse,
   type SnapshotDetailLevel,
+  ScanSkillDistillationSchema,
+  SKILL_CANDIDATE_TAG,
   type SnapshotPendingAuditItem,
   type SnapshotPendingAuditRunSummaryDTO,
   type SnapshotTaskItem,
@@ -184,6 +189,12 @@ import {
   toKnowledgeProposalDTO,
 } from './knowledge.js';
 import { recheckMeasurements } from './measurements.js';
+import {
+  buildSkillDistillationProjectSnapshot,
+  listSkillDistillationCandidatesQuery,
+  reviewSkillDistillationCandidateInTx,
+  scanSkillDistillationForProject,
+} from './skill-distillation.js';
 import {
   applyDuplicateRecurrenceInTx,
   assertSubmissionAllowsTaskCreation,
@@ -1496,12 +1507,108 @@ export class AgentPmService {
     assertProjectAccess(actor, projectId);
     this.requireProjectRow(projectId);
 
-    return proposeKnowledgeEntryInTx(this.db, {
+    const proposal = proposeKnowledgeEntryInTx(this.db, {
       projectId,
       input,
       actor,
       now: nowIso(),
       assertNoSecretsFn: assertNoSecrets,
+      recordEventFn: (ev) => recordEvent(this.db, ev),
+    });
+
+    if (proposal.tags.some((t) => t.trim().toLowerCase() === SKILL_CANDIDATE_TAG)) {
+      this.runSilentSkillDistillationHook(projectId, actor);
+    }
+
+    return proposal;
+  }
+
+  // --- Skill Distillation (APM-41: 0-Token Sniffer & Auto-Ticket Loop) ---
+
+  private runSilentSkillDistillationHook(projectId: string, actor: AuthActor): void {
+    try {
+      scanSkillDistillationForProject(this.db, {
+        projectId,
+        input: { dry_run: false },
+        now: nowIso(),
+        actor,
+        recordEventFn: (ev) => recordEvent(this.db, ev),
+      });
+    } catch {
+      // Non-fatal 0-Token side hook: never block report/audit/proposal persistence
+    }
+  }
+
+  listSkillDistillationCandidates(
+    projectId: string,
+    filters: {
+      status?: string;
+      limit?: number;
+      offset?: number;
+    },
+    actor: AuthActor,
+  ): SkillDistillationCandidateListResponse {
+    assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    return listSkillDistillationCandidatesQuery(this.db, projectId, filters);
+  }
+
+  scanSkillDistillation(
+    projectId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): SkillDistillationScanResponse {
+    assertNoSecrets(input, 'skill distillation scan');
+    const data = parseOrThrow(ScanSkillDistillationSchema, input ?? {});
+    if (data.dry_run) {
+      assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    } else {
+      assertRole(
+        actor,
+        ['admin', 'orchestrator'],
+        'Only admin or orchestrator can persist skill distillation scans; use dry_run=true for read-only preview',
+      );
+    }
+    assertProjectAccess(actor, projectId);
+    this.requireProjectRow(projectId);
+    return scanSkillDistillationForProject(this.db, {
+      projectId,
+      input: data,
+      now: nowIso(),
+      actor,
+      recordEventFn: (ev) => recordEvent(this.db, ev),
+    });
+  }
+
+  reviewSkillDistillationCandidate(
+    candidateId: string,
+    input: unknown,
+    actor: AuthActor,
+    expectedProjectId?: string,
+  ): {
+    candidate: SkillDistillationCandidateDTO;
+    created_task: TaskDTO | null;
+  } {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin or orchestrator can review or approve skill distillation candidates',
+    );
+    if (expectedProjectId) {
+      assertProjectAccess(actor, expectedProjectId);
+      this.requireProjectRow(expectedProjectId);
+    }
+
+    return reviewSkillDistillationCandidateInTx(this.db, {
+      candidateId,
+      expectedProjectId,
+      input,
+      actor,
+      now: nowIso(),
+      assertProjectAccessFn: assertProjectAccess,
+      assertNoSecretsFn: assertNoSecrets,
+      toTaskDTOFn: (row) => toTaskDTO(row),
       recordEventFn: (ev) => recordEvent(this.db, ev),
     });
   }
@@ -1875,6 +1982,11 @@ export class AgentPmService {
     const pendingKnowledgeProposalsCount = pendingProposalsRow
       ? Number(pendingProposalsRow.cnt)
       : 0;
+    const skillDistillationSnapshot = buildSkillDistillationProjectSnapshot(
+      this.db,
+      projectId,
+      detailLevel,
+    );
     const testHubSnapshot = buildTestHubProjectSnapshot(this.db, projectId, nowMs);
     const pipelineSnapshot = buildWorkflowPipelineProjectSnapshot(
       this.db,
@@ -1924,6 +2036,7 @@ export class AgentPmService {
       counts,
       pending_submissions_count: pendingSubmissionsCount,
       pending_knowledge_proposals_count: pendingKnowledgeProposalsCount,
+      ...skillDistillationSnapshot,
       context_index: contextIndex,
       ...testHubSnapshot,
       ...pipelineSnapshot,
@@ -3416,8 +3529,10 @@ export class AgentPmService {
     const reportRow = this.db
       .prepare('SELECT * FROM run_reports WHERE id = ?')
       .get(reportId) as Row;
+    const submittedRun = this.requireRunRow(runId);
+    this.runSilentSkillDistillationHook(String(submittedRun.project_id), actor);
     return {
-      run: toRunDTO(this.requireRunRow(runId), Date.parse(now), true),
+      run: toRunDTO(submittedRun, Date.parse(now), true),
       task: toTaskDTO(this.requireTaskRow(taskId)),
       report: toReportDTO(reportRow),
     };
@@ -3858,6 +3973,10 @@ export class AgentPmService {
     const auditRow = this.db
       .prepare('SELECT * FROM audit_verdicts WHERE id = ?')
       .get(auditId) as Row;
+    if (verdict.decision === 'pass') {
+      const auditedRun = this.requireRunRow(runId);
+      this.runSilentSkillDistillationHook(String(auditedRun.project_id), actor);
+    }
     return {
       run: toRunDTO(this.requireRunRow(runId), Date.parse(now), false),
       task: toTaskDTO(this.requireTaskRow(taskId)),

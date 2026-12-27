@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 61 tools (53 prior + 8 APM-33 workflow pipeline tools)
+    // tools/list -> verify all 64 tools (61 prior + 3 APM-41 skill distillation tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1140,6 +1140,7 @@ describe('agent-pm server API & MCP', () => {
       'import_test_suites',
       'link_test_execution_task',
       'list_projects',
+      'list_skill_distillation_candidates',
       'list_submissions',
       'list_test_runs',
       'list_test_suites',
@@ -1158,7 +1159,9 @@ describe('agent-pm server API & MCP', () => {
       'rerun_test_run',
       'resume_test_execution_from_human',
       'review_knowledge_candidate',
+      'review_skill_distillation_candidate',
       'review_submission',
+      'scan_skill_distillation',
       'start_human_test_executions',
       'submit_audit_verdict',
       'submit_run_report',

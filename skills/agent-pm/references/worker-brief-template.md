@@ -34,7 +34,7 @@
 ## 4. 执行铁律（必须严格遵守）
 1. **开工两跳速查与知识提案（0-Token 协议）**：
    - 动手前先调 1 次 `get_task_knowledge_pack(task_key="{TASK_KEY}")`（默认 8000 字符 L0-L3 预算包），若 `omitted_slugs` 或 `l3_index` 含强相关条目再二跳调 `get_project_context(project_id="{PROJECT_ID}", slugs=[...], include_content=true)` 按需展开；
-   - 排查出高价值跨仓踩坑/决策时，可通过 `propose_knowledge_entry`（携带 `source_run_id="{RUN_ID}"` 与 `source_task_keys=["{TASK_KEY}"]`）提交隔离提案（严禁调用 `upsert_project_context` 或 `review_knowledge_candidate`）。
+   - 排查出高价值跨仓踩坑/决策，或交卷前自查命中连续重复写脚本/重复命令/踩坑重试模式时，主动调用 `propose_knowledge_entry`（携带 `source_run_id="{RUN_ID}"`、`source_task_keys=["{TASK_KEY}"]`；Skill 提炼候选务必加 `tags: ["skill-candidate"]` 并列出重复脚本路径与拟抽离积木说明）提交隔离提案（严禁调用 `upsert_project_context`、`review_knowledge_candidate` 或 `review_skill_distillation_candidate`）。
 2. **严格 MCP 角色隔离（最高红线）**：
    - **只能调用 `ServerName: "agent-pm-worker"`**；
    - **严禁调用 `ServerName: "agent-pm-orchestrator"`**（主控审计时会核查你的 `transcript.jsonl`，一旦发现任何调用 `agent-pm-orchestrator` 的记录，直接按越权/造假一票否决并熔断）。

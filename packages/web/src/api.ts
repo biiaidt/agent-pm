@@ -56,7 +56,12 @@ import type {
   ResetUserPasswordInput,
   ResumeTestExecutionFromHumanInput,
   ReviewKnowledgeCandidateInput,
+  ReviewSkillDistillationCandidateInput,
   ReviewSubmissionInput,
+  ScanSkillDistillationInput,
+  SkillDistillationCandidateDTO,
+  SkillDistillationCandidateListResponse,
+  SkillDistillationScanResponse,
   SnapshotDetailLevel,
   StartHumanTestExecutionsInput,
   SubmissionAttachmentDTO,
@@ -210,7 +215,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       details =
         obj.details ??
         obj.issues ??
-        (obj.existing_run !== undefined ? { existing_run: obj.existing_run } : undefined);
+        (obj.existing_run !== undefined
+          ? { existing_run: obj.existing_run }
+          : obj.linked_task_key !== undefined
+            ? { linked_task_key: obj.linked_task_key }
+            : undefined);
       if (typeof obj.retry_after_seconds === 'number') {
         retryAfterSeconds = obj.retry_after_seconds;
       }
@@ -467,6 +476,63 @@ export const api = {
           `/api/projects/${encodeURIComponent(projectId)}/knowledge/proposals/${encodeURIComponent(proposalId)}/withdraw`,
           {
             method: 'POST',
+          },
+        ),
+    },
+    skillDistillation: {
+      list: (
+        projectId: string,
+        filters?: {
+          status?: string;
+          limit?: number;
+          offset?: number;
+        },
+      ) =>
+        request<SkillDistillationCandidateListResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/skill-distillation/candidates${buildQuery({
+            status: filters?.status,
+            limit: filters?.limit !== undefined ? String(filters.limit) : undefined,
+            offset: filters?.offset !== undefined ? String(filters.offset) : undefined,
+          })}`,
+        ),
+      previewScan: (
+        projectId: string,
+        params?: {
+          window_tasks?: number;
+          window_days?: number;
+        },
+      ) =>
+        request<SkillDistillationScanResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/skill-distillation/scan${buildQuery({
+            window_tasks:
+              params?.window_tasks !== undefined ? String(params.window_tasks) : undefined,
+            window_days:
+              params?.window_days !== undefined ? String(params.window_days) : undefined,
+          })}`,
+        ),
+      scan: (projectId: string, input?: Partial<ScanSkillDistillationInput>) =>
+        request<SkillDistillationScanResponse>(
+          `/api/projects/${encodeURIComponent(projectId)}/skill-distillation/scan`,
+          {
+            method: 'POST',
+            body: input ?? {},
+          },
+        ),
+      review: (
+        projectId: string,
+        candidateId: string,
+        input: Partial<ReviewSkillDistillationCandidateInput> & {
+          decision: 'approve' | 'reject' | 'ignore';
+        },
+      ) =>
+        request<{
+          candidate: SkillDistillationCandidateDTO;
+          created_task: TaskDTO | null;
+        }>(
+          `/api/projects/${encodeURIComponent(projectId)}/skill-distillation/candidates/${encodeURIComponent(candidateId)}/review`,
+          {
+            method: 'POST',
+            body: input,
           },
         ),
     },

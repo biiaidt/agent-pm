@@ -12,4 +12,5 @@ export * from './failure-handoff.js';
 export * from './submission-triage.js';
 export * from './continual-learning.js';
 export * from './knowledge.js';
+export * from './skill-distillation.js';
 export * from './workflow-pipeline.js';

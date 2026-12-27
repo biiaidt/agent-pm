@@ -30,6 +30,9 @@ import {
   ReproGateStateSchema,
   RequirementMatrixItemSchema,
   ReviewableSubmissionStatusSchema,
+  ReviewSkillDistillationCandidateSchema,
+  ScanSkillDistillationSchema,
+  SkillDistillationStatusFilterSchema,
   SnapshotDetailLevelSchema,
   SourceCoordinatesSchema,
   SubmissionCategorySchema,
@@ -96,6 +99,10 @@ function errorResult(err: unknown) {
       if ('existing_pipeline' in detailsObj) {
         extra.code = err.code;
         extra.existing_pipeline = detailsObj.existing_pipeline;
+      }
+      if ('linked_task_key' in detailsObj) {
+        extra.code = err.code;
+        extra.linked_task_key = detailsObj.linked_task_key;
       }
     }
     payload = {
@@ -284,6 +291,55 @@ export function createMcpServer(
     },
     async ({ proposal_id, ...reviewInput }) =>
       runTool(() => service.reviewKnowledgeCandidate(proposal_id, reviewInput, actor)),
+  );
+
+  // 3e. list_skill_distillation_candidates (APM-41 #1)
+  server.registerTool(
+    'list_skill_distillation_candidates',
+    {
+      description:
+        'List 0-Token auto-sniffed and worker-proposed skill distillation candidates for a project (filtered by status: pending | approved | rejected | ignored | all), including source_task_keys, repeated_paths, repeated_commands, recommended_scope ("project" or "global_candidate"), target_skill_hint, cooldown_until, and linked_task_key.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        status: SkillDistillationStatusFilterSchema.optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async ({ project_id, status, limit, offset }) =>
+      runTool(() =>
+        service.listSkillDistillationCandidates(project_id, { status, limit, offset }, actor),
+      ),
+  );
+
+  // 3f. scan_skill_distillation (APM-41 #2)
+  server.registerTool(
+    'scan_skill_distillation',
+    {
+      description:
+        'Run the deterministic 0-Token skill distillation sniffer over recent project reports, failure handoffs, and skill-candidate knowledge proposals. Pass dry_run=true for read-only preview (allowed for workers); dry_run=false persists/updates deduplicated candidates (admin/orchestrator only).',
+      inputSchema: {
+        project_id: z.string().min(1),
+        ...ScanSkillDistillationSchema.shape,
+      },
+    },
+    async ({ project_id, ...scanInput }) =>
+      runTool(() => service.scanSkillDistillation(project_id, scanInput, actor)),
+  );
+
+  // 3g. review_skill_distillation_candidate (APM-41 #3)
+  server.registerTool(
+    'review_skill_distillation_candidate',
+    {
+      description:
+        'Approve, reject, or ignore a skill distillation candidate (admin/orchestrator ONLY; workers & members 403). On approve, atomically creates a structured project-level thin Skill (<=200 lines) + parameterized CLI improvement Ticket with anti-bloat guardrails, writes back linked_task_key, and rejects duplicate approvals with 409 SKILL_CANDIDATE_ALREADY_APPROVED. On reject/ignore, sets a cooldown window.',
+      inputSchema: {
+        candidate_id: z.string().min(1),
+        ...ReviewSkillDistillationCandidateSchema.shape,
+      },
+    },
+    async ({ candidate_id, ...reviewInput }) =>
+      runTool(() => service.reviewSkillDistillationCandidate(candidate_id, reviewInput, actor)),
   );
 
   // 4. upsert_project_context

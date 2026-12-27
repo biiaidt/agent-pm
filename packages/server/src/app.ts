@@ -178,6 +178,10 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
           extra.code = err.code;
           extra.existing_pipeline = detailsObj.existing_pipeline;
         }
+        if ('linked_task_key' in detailsObj) {
+          extra.code = err.code;
+          extra.linked_task_key = detailsObj.linked_task_key;
+        }
       }
       return c.json(
         {
@@ -712,6 +716,78 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       service.listContextRevisions(
         requireParam(c, 'id'),
         requireParam(c, 'slug'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  // --- Skill Distillation (APM-41) ---
+  app.get('/api/projects/:id/skill-distillation/candidates', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    return c.json(
+      service.listSkillDistillationCandidates(
+        requireParam(c, 'id'),
+        {
+          status: c.req.query('status') || undefined,
+          limit: limitRaw ? Number.parseInt(limitRaw, 10) || undefined : undefined,
+          offset: offsetRaw ? Number.parseInt(offsetRaw, 10) || 0 : undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/skill-distillation/scan', requireAuth, (c) => {
+    const windowTasksRaw = c.req.query('window_tasks');
+    const windowDaysRaw = c.req.query('window_days');
+    const input: Record<string, unknown> = { dry_run: true };
+    if (windowTasksRaw !== undefined && windowTasksRaw !== '') {
+      const parsed = Number.parseInt(windowTasksRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"window_tasks" must be an integer');
+      }
+      input.window_tasks = parsed;
+    }
+    if (windowDaysRaw !== undefined && windowDaysRaw !== '') {
+      const parsed = Number.parseInt(windowDaysRaw, 10);
+      if (!Number.isFinite(parsed)) {
+        throw new HttpError(400, 'VALIDATION_ERROR', '"window_days" must be an integer');
+      }
+      input.window_days = parsed;
+    }
+    return c.json(service.scanSkillDistillation(requireParam(c, 'id'), input, c.get('actor')));
+  });
+
+  app.post('/api/projects/:id/skill-distillation/scan', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      service.scanSkillDistillation(requireParam(c, 'id'), body ?? {}, c.get('actor')),
+    );
+  });
+
+  app.post(
+    '/api/projects/:id/skill-distillation/candidates/:candidateId/review',
+    requireAuth,
+    async (c) => {
+      const body = await readJsonBody(c);
+      return c.json(
+        service.reviewSkillDistillationCandidate(
+          requireParam(c, 'candidateId'),
+          body,
+          c.get('actor'),
+          requireParam(c, 'id'),
+        ),
+      );
+    },
+  );
+
+  app.post('/api/skill-distillation/candidates/:candidateId/review', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      service.reviewSkillDistillationCandidate(
+        requireParam(c, 'candidateId'),
+        body,
         c.get('actor'),
       ),
     );
