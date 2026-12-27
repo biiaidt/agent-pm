@@ -35,7 +35,7 @@ export type ProductSubNavLeafId =
   | 'device_test'
   | 'submissions';
 
-export const FOOTER_ADMIN_NAV_ITEMS = ['users', 'tokens'] as const;
+export const FOOTER_ADMIN_NAV_ITEMS = ['users', 'tokens', 'webhooks'] as const;
 export type FooterAdminNavLeafId = (typeof FOOTER_ADMIN_NAV_ITEMS)[number];
 
 export interface NavExpandedState {
@@ -272,8 +272,8 @@ export function computeMobileBottomTestHubBadge(
 
 /**
  * Returns visible secondary navigation items under "产品研发台".
- * System admin items (`users`, `tokens`) are placed in the bottom-left footer
- * adjacent to the user profile section (APM-37), never inside "产品研发台".
+ * System admin items (`users`, `tokens`, `webhooks`) are placed in the bottom-left footer
+ * adjacent to the user profile section (APM-37 & APM-43), never inside "产品研发台".
  */
 export function getVisibleProductSubItems(
   _isAdmin?: boolean,
@@ -282,7 +282,7 @@ export function getVisibleProductSubItems(
 }
 
 /**
- * Returns visible bottom-left footer admin navigation items adjacent to user info (APM-37).
+ * Returns visible bottom-left footer admin navigation items adjacent to user info (APM-37 & APM-43).
  * Strictly visible to `admin` role and hidden for `member`.
  */
 export function getVisibleFooterAdminNavItems(

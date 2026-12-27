@@ -39,9 +39,9 @@ describe('APM-40: Standalone top-level Project Config navigation & pure Knowledg
     assert.equal(configIdx, testHubIdx + 1);
   });
 
-  it('AC-2: Project Config coexists cleanly with APM-37 footer admin entries, APM-39 webhooks, and Product Workbench sub-items', () => {
-    assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens']);
-    assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens']);
+  it('AC-2: Project Config coexists cleanly with APM-37/APM-43 footer admin entries (users, tokens, webhooks) and Product Workbench sub-items', () => {
+    assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens', 'webhooks']);
+    assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens', 'webhooks']);
     assert.deepEqual([...getVisibleFooterAdminNavItems(false)], []);
     assert.deepEqual([...getVisibleProductSubItems(true)], [
       'cockpit',

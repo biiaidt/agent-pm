@@ -28,9 +28,9 @@ describe('APM-37: Relocate Users & Tokens out of Product Workbench into bottom-l
     }
   });
 
-  it('AC-2: Footer admin nav exposes users & tokens exclusively to admin and strictly hides them for member', () => {
-    assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens']);
-    assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens']);
+  it('AC-2: Footer admin nav exposes users, tokens & webhooks exclusively to admin and strictly hides them for member', () => {
+    assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens', 'webhooks']);
+    assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens', 'webhooks']);
     assert.deepEqual([...getVisibleFooterAdminNavItems(false)], []);
   });
 

@@ -1373,50 +1373,73 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Bottom-Left Fixed Footer: System Admin Entries (admin-only) + User Info (APM-37) */}
+        {/* Bottom-Left Fixed Footer: System Admin Entries (admin-only) + User Info (APM-37 & APM-43) */}
         <div
           data-testid="sidebar-footer"
           className="shrink-0 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] bg-[#0f141d] space-y-2"
         >
-          {isAdmin && (
+          {(isAdmin || canManageWebhooks) && (
             <div
               data-testid="sidebar-admin-nav"
               aria-label="系统管理"
               className="space-y-1 pb-2 border-b border-[#232c3d]/70"
             >
-              <button
-                type="button"
-                data-testid="nav-users-btn"
-                data-nav-leaf="users"
-                data-nav-region="sidebar-footer"
-                aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
-                onClick={() => navigateProductNav('users')}
-                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                  activeNavLeaf === 'users'
-                    ? 'bg-emerald-500/18 text-emerald-100 border border-emerald-400/50'
-                    : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
-                }`}
-              >
-                <Users className="w-4 h-4 md:w-3.5 md:h-3.5 text-emerald-400 shrink-0" />
-                <span className="whitespace-nowrap">成员管理</span>
-              </button>
+              {isAdmin && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="nav-users-btn"
+                    data-nav-leaf="users"
+                    data-nav-region="sidebar-footer"
+                    aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
+                    onClick={() => navigateProductNav('users')}
+                    className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                      activeNavLeaf === 'users'
+                        ? 'bg-emerald-500/18 text-emerald-100 border border-emerald-400/50'
+                        : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                    }`}
+                  >
+                    <Users className="w-4 h-4 md:w-3.5 md:h-3.5 text-emerald-400 shrink-0" />
+                    <span className="whitespace-nowrap">成员管理</span>
+                  </button>
 
-              <button
-                type="button"
-                data-testid="nav-tokens-btn"
-                data-nav-leaf="tokens"
-                data-nav-region="sidebar-footer"
-                aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
-                onClick={() => navigateProductNav('tokens')}
-                className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                  activeNavLeaf === 'tokens'
-                    ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
-                    : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
-                }`}
-              >
-                <KeyRound className="w-4 h-4 md:w-3.5 md:h-3.5 text-cyan-400 shrink-0" />
-                <span className="whitespace-nowrap">接入与 Token</span>
-              </button>
+                  <button
+                    type="button"
+                    data-testid="nav-tokens-btn"
+                    data-nav-leaf="tokens"
+                    data-nav-region="sidebar-footer"
+                    aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
+                    onClick={() => navigateProductNav('tokens')}
+                    className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                      activeNavLeaf === 'tokens'
+                        ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
+                        : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                    }`}
+                  >
+                    <KeyRound className="w-4 h-4 md:w-3.5 md:h-3.5 text-cyan-400 shrink-0" />
+                    <span className="whitespace-nowrap">接入与 Token</span>
+                  </button>
+                </>
+              )}
+
+              {canManageWebhooks && (
+                <button
+                  type="button"
+                  data-testid="nav-webhooks-btn"
+                  data-nav-leaf="webhooks"
+                  data-nav-region="sidebar-footer"
+                  aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('webhooks')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'webhooks'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                  }`}
+                >
+                  <Webhook className="w-4 h-4 md:w-3.5 md:h-3.5 text-sky-400 shrink-0" />
+                  <span className="whitespace-nowrap">Webhook 设置</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1513,30 +1536,15 @@ export default function App() {
                       ? '成员管理'
                       : !isTestHub && productNav === 'tokens'
                         ? '接入与 Token'
-                        : 'Agent PM'}
+                        : !isTestHub && productNav === 'webhooks'
+                          ? 'Webhook 设置'
+                          : 'Agent PM'}
                   </span>
                 </div>
               )}
             </div>
 
             <div ref={mobileUserMenuRef} className="relative flex items-center gap-1.5 shrink-0">
-              {canManageWebhooks && (
-                <button
-                  type="button"
-                  data-testid="mobile-webhook-settings-btn"
-                  aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
-                  onClick={() => navigateProductNav('webhooks')}
-                  className={`inline-flex items-center justify-center min-h-[44px] min-w-[44px] rounded-xl border active:bg-[#161c28] cursor-pointer ${
-                    activeNavLeaf === 'webhooks'
-                      ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
-                      : 'text-slate-200 bg-[#11161f] border-[#232c3d]'
-                  }`}
-                  aria-label="Webhook 设置"
-                  title="Webhook 设置"
-                >
-                  <Webhook className="w-4 h-4 text-sky-400" />
-                </button>
-              )}
               <button
                 type="button"
                 data-testid="mobile-user-menu-btn"
@@ -1691,7 +1699,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Desktop Slim Top Bar (>= md) */}
+        {/* Desktop Slim Top Bar (>= md) — ZERO top-right system settings buttons (APM-43) */}
         <header
           data-testid="desktop-top-bar"
           className="hidden md:flex h-14 shrink-0 px-6 bg-[#0e131b] border-b border-[#232c3d] items-center justify-between gap-4"
@@ -1710,24 +1718,6 @@ export default function App() {
                 </span>
               )}
           </div>
-          {canManageWebhooks && (
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                data-testid="topbar-webhook-settings-btn"
-                aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
-                onClick={() => navigateProductNav('webhooks')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer ${
-                  activeNavLeaf === 'webhooks'
-                    ? 'bg-sky-500/20 text-sky-100 border-sky-400/60'
-                    : 'bg-[#11161f] text-slate-200 border-[#232c3d] hover:border-sky-500/50 hover:text-sky-100 hover:bg-[#161c28]'
-                }`}
-              >
-                <Webhook className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                <span>Webhook 设置</span>
-              </button>
-            </div>
-          )}
         </header>
 
         {/* Scrollable Workspace */}
