@@ -2724,6 +2724,7 @@ export interface SyncPipelineWithTestRunParams {
     | 'human_paused'
     | 'human_updated'
     | 'human_resumed'
+    | 'human_cleaned'
     | 'result_reported'
     | 'blocked'
     | 'completed'
@@ -2871,7 +2872,7 @@ export function syncWorkflowPipelineWithTestRunInTx(
 
     db.prepare(
       `UPDATE workflow_steps
-       SET status = 'canceled', updated_at = ?
+       SET status = 'canceled', recovery_hint = NULL, updated_at = ?
        WHERE pipeline_id = ? AND status NOT IN ('completed', 'canceled')`,
     ).run(now, pipelineId);
 
@@ -2882,6 +2883,7 @@ export function syncWorkflowPipelineWithTestRunInTx(
            linked_task_keys_json = ?,
            needs_human_attention = 0,
            recovery_action = 'none',
+           recovery_hint = NULL,
            canceled_at = ?,
            canceled_reason = ?,
            redaction_reasons_json = ?,
@@ -3527,14 +3529,16 @@ export function syncWorkflowPipelineWithTestRunInTx(
     return null;
   }
 
-  // Human resumed and no longer waiting on human -> move human_signoff back to running
+  // Human resumed or cleaned and no longer waiting on human -> move waiting_external step back to running
+  const waitingExternalStep =
+    (humanStep && String(humanStep.status) === 'waiting_external' ? humanStep : null) ??
+    (autoStep && String(autoStep.status) === 'waiting_external' ? autoStep : null);
   if (
-    params.trigger === 'human_resumed' &&
-    humanStep &&
-    String(humanStep.status) === 'waiting_external'
+    (params.trigger === 'human_resumed' || params.trigger === 'human_cleaned') &&
+    waitingExternalStep
   ) {
-    const humanRefs = mergeExternalRefs(
-      parseJson<WorkflowExternalRefs>(humanStep.external_refs_json, {}),
+    const stepRefs = mergeExternalRefs(
+      parseJson<WorkflowExternalRefs>(waitingExternalStep.external_refs_json, {}),
       refsPatch,
       mergedLinkedKeys,
     );
@@ -3546,7 +3550,7 @@ export function syncWorkflowPipelineWithTestRunInTx(
            recovery_hint = NULL,
            updated_at = ?
        WHERE id = ?`,
-    ).run(JSON.stringify(humanRefs), now, now, String(humanStep.id));
+    ).run(JSON.stringify(stepRefs), now, now, String(waitingExternalStep.id));
 
     db.prepare(
       `UPDATE workflow_pipelines
@@ -3560,7 +3564,7 @@ export function syncWorkflowPipelineWithTestRunInTx(
            updated_at = ?
        WHERE id = ?`,
     ).run(
-      String(humanStep.step_key),
+      String(waitingExternalStep.step_key),
       JSON.stringify(mergedPipelineRefs),
       JSON.stringify(mergedLinkedKeys),
       now,
@@ -3572,12 +3576,12 @@ export function syncWorkflowPipelineWithTestRunInTx(
       db,
       pipelineId,
       projectId,
-      String(humanStep.step_key),
+      String(waitingExternalStep.step_key),
       'step_started',
       actorInfo,
       {
         source: 'test_hub_auto_sync',
-        reason: 'human_resumed',
+        reason: params.trigger,
         test_task_id: testTaskId,
       },
       now,

@@ -516,6 +516,9 @@ CREATE TABLE IF NOT EXISTS test_executions (
   human_outcome TEXT,
   human_revoked_at TEXT,
   human_revoked_reason TEXT,
+  human_queue_dismissed_at TEXT,
+  human_queue_dismissed_reason TEXT,
+  human_queue_dismissed_by TEXT,
   human_response_note TEXT,
   human_resumed INTEGER NOT NULL DEFAULT 0,
   manual_checkpoint_results_json TEXT NOT NULL DEFAULT '[]',
@@ -1296,6 +1299,25 @@ function runAdditiveMigrations(db: Db): void {
   ensureColumn(db, 'test_executions', 'human_outcome', 'human_outcome TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_at', 'human_revoked_at TEXT');
   ensureColumn(db, 'test_executions', 'human_revoked_reason', 'human_revoked_reason TEXT');
+  // APM-42: Human queue soft-dismissal / cleanup audit trail columns (strictly additive)
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_queue_dismissed_at',
+    'human_queue_dismissed_at TEXT',
+  );
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_queue_dismissed_reason',
+    'human_queue_dismissed_reason TEXT',
+  );
+  ensureColumn(
+    db,
+    'test_executions',
+    'human_queue_dismissed_by',
+    'human_queue_dismissed_by TEXT',
+  );
   // APM-32: Human execution webhook observability columns (strictly additive)
   ensureColumn(db, 'test_executions', 'webhook_status', 'webhook_status TEXT');
   ensureColumn(db, 'test_executions', 'webhook_event_type', 'webhook_event_type TEXT');

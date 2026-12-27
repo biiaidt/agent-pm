@@ -14,6 +14,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Square,
+  Trash2,
   UserCheck,
   XCircle,
   Zap,
@@ -60,6 +61,7 @@ export interface HumanTaskCardProps {
   onInspectExecution: (testTaskId: string, executionId: string) => void;
   onOpenRun?: (testTaskId: string) => void;
   onActionCompleted: (message: string, resumedExecutionId?: string) => Promise<void> | void;
+  onRequestCleanup?: (item: WaitingHumanExecutionDTO) => void;
   onDismissRevoked?: (executionId: string) => void;
   nowTick: number;
 }
@@ -77,6 +79,7 @@ export function HumanTaskCard({
   onInspectExecution,
   onOpenRun,
   onActionCompleted,
+  onRequestCleanup,
   onDismissRevoked,
   nowTick,
 }: HumanTaskCardProps) {
@@ -217,7 +220,7 @@ export function HumanTaskCard({
   }
 
   const runHref = buildTestRunHref(item.test_task_id);
-  const canSelect = selectable && isAdmin && stage === 'awaiting_start';
+  const canSelect = selectable && isAdmin;
   const checkpointKey = item.waiting_checkpoint_key ?? item.checkpoint_key;
 
   return (
@@ -245,7 +248,7 @@ export function HumanTaskCard({
               type="button"
               role="checkbox"
               aria-checked={selected}
-              aria-label={`勾选开始任务 ${item.case_key}`}
+              aria-label={`勾选任务 ${item.case_key}`}
               data-testid={`human-select-checkbox-${item.case_key}`}
               onClick={() => onToggleSelect?.(item.execution_id)}
               className={`min-h-[44px] min-w-[44px] md:min-h-[32px] md:min-w-[32px] -mt-1 -ml-1 rounded-lg flex items-center justify-center cursor-pointer shrink-0 ${
@@ -377,6 +380,19 @@ export function HumanTaskCard({
               <RefreshCw className="w-3 h-3" />
               已刷新 {item.human_refresh_count} 次
             </span>
+          )}
+          {isAdmin && onRequestCleanup && (
+            <button
+              type="button"
+              data-testid={`human-cleanup-single-btn-${item.case_key}`}
+              disabled={busyAction !== null}
+              onClick={() => onRequestCleanup(item)}
+              className="min-h-[44px] md:min-h-[30px] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/10 hover:bg-rose-500/22 border border-rose-400/35 hover:border-rose-400/60 text-xs font-sans font-medium text-rose-200 hover:text-rose-100 disabled:opacity-45 cursor-pointer whitespace-nowrap transition"
+              title={isRevoked ? '从列表清理该已吊销历史记录' : '安全清理/删除该挂起人工任务'}
+            >
+              <Trash2 className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span>{isRevoked ? '清理记录' : '删除 / 清理'}</span>
+            </button>
           )}
         </div>
       </div>
@@ -981,7 +997,9 @@ export function WaitingHumanBanner({
             exec={executionsById.get(item.execution_id) ?? null}
             artifactsById={artifactsById}
             isAdmin={isAdmin}
-            selectable={awaitingStartIds.length > 0}
+            selectable={
+              awaitingStartIds.length > 0 && item.human_stage === 'awaiting_start'
+            }
             selected={selectedIds.includes(item.execution_id)}
             onToggleSelect={(execId) =>
               setSelectedIds((prev) =>

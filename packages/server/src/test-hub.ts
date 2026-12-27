@@ -5,6 +5,8 @@ import readline from 'node:readline';
 import {
   CancelTestRunSchema,
   ClaimTestCaseSchema,
+  CleanupHumanQueueBatchSchema,
+  CleanupHumanQueueItemSchema,
   CreateTestCaseSchema,
   CreateTestRunSchema,
   CreateTestStageSchema,
@@ -34,6 +36,8 @@ import {
   type ArtifactContentResponse,
   type BlockedTestRunSnapshotDTO,
   type ClaimTestCaseResponse,
+  type CleanupHumanQueueItemResultDTO,
+  type CleanupHumanQueueResponse,
   type DeleteTestRunResponse,
   type DerivedSuitePreviewDTO,
   type FrozenTestCheckpoint,
@@ -42,6 +46,8 @@ import {
   type HumanExecutionWebhookEventType,
   type HumanExecutionWebhookPayload,
   type HumanOutcome,
+  type HumanQueueCleanupAction,
+  type HumanQueueCleanupMode,
   type HumanQueueCounts,
   type HumanQueueResponse,
   type HumanStage,
@@ -563,6 +569,18 @@ function toExecutionDTO(
       row.human_revoked_reason === null || row.human_revoked_reason === undefined
         ? null
         : String(row.human_revoked_reason),
+    human_queue_dismissed_at:
+      row.human_queue_dismissed_at === null || row.human_queue_dismissed_at === undefined
+        ? null
+        : String(row.human_queue_dismissed_at),
+    human_queue_dismissed_reason:
+      row.human_queue_dismissed_reason === null || row.human_queue_dismissed_reason === undefined
+        ? null
+        : String(row.human_queue_dismissed_reason),
+    human_queue_dismissed_by:
+      row.human_queue_dismissed_by === null || row.human_queue_dismissed_by === undefined
+        ? null
+        : String(row.human_queue_dismissed_by),
     human_response_note:
       row.human_response_note === null || row.human_response_note === undefined
         ? null
@@ -3602,6 +3620,110 @@ export class TestHubService {
     if (wh && pendingWebhooks) pendingWebhooks.push(wh);
   }
 
+  private cancelTestRunInTx(
+    run: Row,
+    reason: string,
+    now: string,
+    actor: AuthActor,
+    revokePrefix = 'test_run_terminated:canceled:',
+  ): { revoked_human_execution_ids: string[]; skipped_execution_count: number } {
+    const runId = String(run.id);
+    const revokeReason = `${revokePrefix}${reason}`.slice(0, 1000);
+    const revoked = this.revokeHumanTasksForRun(run, revokeReason, now, actor);
+
+    const skipRes = this.db
+      .prepare(
+        `UPDATE test_executions
+         SET status = 'skipped',
+             skip_reason = 'run_canceled',
+             lease_expires_at = NULL,
+             remaining_lease_seconds = NULL,
+             finished_at = COALESCE(finished_at, ?),
+             updated_at = ?
+         WHERE run_id = ? AND status IN ('pending', 'running')`,
+      )
+      .run(now, now, runId);
+
+    const skippedTotal = Number(skipRes.changes) + revoked.skipped_from_waiting;
+    this.db
+      .prepare(
+        `UPDATE test_runs
+         SET status = 'canceled',
+             release_qualified = 0,
+             blocked_reason = ?,
+             completed_at = ?,
+             started_at = COALESCE(started_at, ?),
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(reason.slice(0, 2000), now, now, now, runId);
+
+    recordEvent(this.db, {
+      project_id: String(run.project_id),
+      ...this.actorEvent(actor),
+      event_type: 'test_run_canceled',
+      payload: {
+        test_task_id: String(run.test_task_id),
+        reason,
+        revoked_human_execution_ids: revoked.revoked_ids,
+        skipped_execution_count: skippedTotal,
+      },
+      created_at: now,
+    });
+
+    this.syncRunPipelineInTx(runId, 'canceled', actor, now, { cancelReason: reason });
+
+    return {
+      revoked_human_execution_ids: revoked.revoked_ids,
+      skipped_execution_count: skippedTotal,
+    };
+  }
+
+  /**
+   * Cascade-skip any pending executions in a run whose depends_on references a failed/skipped case.
+   * Must be called inside an IMMEDIATE transaction.
+   */
+  private skipDependencyCascadesInTx(runId: string, now: string): number {
+    const bundles = this.loadStageBundles(runId);
+    const statusByKey = new Map<string, string>();
+    for (const b of bundles) {
+      for (const e of b.execs) {
+        statusByKey.set(String(e.case_key), String(e.status));
+      }
+    }
+    let skipped = 0;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const b of bundles) {
+        for (const e of b.execs) {
+          if (String(e.status) !== 'pending') continue;
+          const snap = parseJson<TestCaseSnapshot>(e.snapshot_json, {} as TestCaseSnapshot);
+          const bad = (snap.depends_on ?? []).find((d) => {
+            const st = statusByKey.get(d);
+            return st === 'failed' || st === 'skipped';
+          });
+          if (bad) {
+            const reason = `dependency_skipped:${bad}`;
+            this.db
+              .prepare(
+                `UPDATE test_executions
+                 SET status = 'skipped', skip_reason = ?, finished_at = ?, updated_at = ?
+                 WHERE id = ? AND status = 'pending'`,
+              )
+              .run(reason, now, now, String(e.id));
+            e.status = 'skipped';
+            e.skip_reason = reason;
+            statusByKey.set(String(e.case_key), 'skipped');
+            skipped += 1;
+            changed = true;
+          }
+        }
+      }
+    }
+    return skipped;
+  }
+
   /**
    * APM-29 AC-6: Explicitly terminate/cancel an active test run and atomically
    * revoke all waiting human tasks belonging to it.
@@ -3635,55 +3757,7 @@ export class TestHubService {
         );
       }
 
-      const revokeReason = `test_run_terminated:canceled:${data.reason}`.slice(0, 1000);
-      const revoked = this.revokeHumanTasksForRun(run, revokeReason, now, actor);
-
-      const skipRes = this.db
-        .prepare(
-          `UPDATE test_executions
-           SET status = 'skipped',
-               skip_reason = 'run_canceled',
-               lease_expires_at = NULL,
-               remaining_lease_seconds = NULL,
-               finished_at = COALESCE(finished_at, ?),
-               updated_at = ?
-           WHERE run_id = ? AND status IN ('pending', 'running')`,
-        )
-        .run(now, now, runId);
-
-      const skippedTotal = Number(skipRes.changes) + revoked.skipped_from_waiting;
-      this.db
-        .prepare(
-          `UPDATE test_runs
-           SET status = 'canceled',
-               release_qualified = 0,
-               blocked_reason = ?,
-               completed_at = ?,
-               started_at = COALESCE(started_at, ?),
-               updated_at = ?
-           WHERE id = ?`,
-        )
-        .run(data.reason.slice(0, 2000), now, now, now, runId);
-
-      recordEvent(this.db, {
-        project_id: String(run.project_id),
-        ...this.actorEvent(actor),
-        event_type: 'test_run_canceled',
-        payload: {
-          test_task_id: String(run.test_task_id),
-          reason: data.reason,
-          revoked_human_execution_ids: revoked.revoked_ids,
-          skipped_execution_count: skippedTotal,
-        },
-        created_at: now,
-      });
-
-      this.syncRunPipelineInTx(runId, 'canceled', actor, now, { cancelReason: data.reason });
-
-      return {
-        revoked_human_execution_ids: revoked.revoked_ids,
-        skipped_execution_count: skippedTotal,
-      };
+      return this.cancelTestRunInTx(run, data.reason, now, actor);
     });
 
     const freshRun = this.requireRunRow(runId);
@@ -4289,6 +4363,9 @@ export class TestHubService {
                  human_outcome = NULL,
                  human_revoked_at = NULL,
                  human_revoked_reason = NULL,
+                 human_queue_dismissed_at = NULL,
+                 human_queue_dismissed_reason = NULL,
+                 human_queue_dismissed_by = NULL,
                  human_resumed = 0,
                  webhook_status = NULL,
                  webhook_event_type = NULL,
@@ -5066,6 +5143,7 @@ export class TestHubService {
 
     const where: string[] = [
       "(e.status = 'waiting_for_human' OR e.human_stage = 'revoked')",
+      'e.human_queue_dismissed_at IS NULL',
     ];
     const params: string[] = [];
     if (parsed.project_id) {
@@ -5284,6 +5362,572 @@ export class TestHubService {
       generated_at: nowIso(),
       counts,
       items: filtered,
+    };
+  }
+
+  /**
+   * APM-42 AC-1: Safe & idempotent single-item cleanup/delete for《待人工配合》queue.
+   * Rejects missing execution with 404, unauthorized/cross-project with 403, and
+   * non-human-queue execution with 400. Repeat cleanup on an already-cleaned item is idempotent (200).
+   */
+  cleanupHumanQueueItem(
+    executionId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): CleanupHumanQueueItemResultDTO & {
+    mode: HumanQueueCleanupMode;
+    counts?: HumanQueueCounts;
+  } {
+    assertRole(
+      actor,
+      RECOVER_ROLES,
+      'Only admin or orchestrator can clean up human test queue items',
+    );
+    const data = parseOrThrow(CleanupHumanQueueItemSchema, input ?? {});
+    assertNoSecrets(data, 'cleanup human queue item');
+    if (data.project_id) {
+      assertProjectAccess(actor, data.project_id);
+      this.requireProjectRow(data.project_id);
+    }
+
+    const row = this.requireExecutionRow(executionId);
+    const execProjectId = String(row.project_id);
+    assertProjectAccess(actor, execProjectId);
+    if (data.project_id && execProjectId !== data.project_id) {
+      throw new HttpError(
+        403,
+        'PROJECT_SCOPE_MISMATCH',
+        `Execution "${executionId}" belongs to project "${execProjectId}", not "${data.project_id}"`,
+        { execution_id: executionId, project_id: data.project_id, actual_project_id: execProjectId },
+      );
+    }
+
+    const initialStage = resolveEffectiveHumanStage(row);
+    const isHumanItem =
+      String(row.status) === 'waiting_for_human' ||
+      initialStage !== null ||
+      row.paused_at !== null ||
+      row.human_revoked_at !== null ||
+      row.human_queue_dismissed_at !== null;
+    if (!isHumanItem) {
+      throw new HttpError(
+        400,
+        'NOT_A_HUMAN_QUEUE_ITEM',
+        `Execution "${executionId}" (${String(row.case_key)}) is not a human queue task (status="${String(row.status)}")`,
+        { execution_id: executionId, case_key: String(row.case_key), status: String(row.status) },
+      );
+    }
+
+    const batch = this.cleanupHumanQueue(
+      {
+        project_id: data.project_id ?? execProjectId,
+        execution_ids: [executionId],
+        mode: data.mode,
+        reason: data.reason,
+        dismiss_from_queue: data.dismiss_from_queue,
+      },
+      actor,
+    );
+    const item = batch.results[0];
+    if (!item) {
+      throw new HttpError(404, 'TEST_EXECUTION_NOT_FOUND', `Test execution "${executionId}" not found`);
+    }
+    return {
+      ...item,
+      mode: batch.mode,
+      ...(batch.counts ? { counts: batch.counts } : {}),
+    };
+  }
+
+  /**
+   * APM-42 AC-1: Safe & idempotent single/batch cleanup for《待人工配合》queue.
+   * - Active hanging items (`awaiting_start` / `starting` / `awaiting_action` / `refresh_requested`):
+   *   atomically revokes `human_stage -> 'revoked'`, records reason & timestamp, handles owning
+   *   Test Run per `mode` (`cancel_run` default or `skip_execution`), and syncs linked `WP-*`
+   *   workflow pipeline so no stale `waiting_external` remains.
+   * - Already-`revoked` historical residue items: dismisses from queue view (`human_queue_dismissed_at`)
+   *   while retaining DB & event audit trail.
+   * - Already-cleaned items: idempotent no-op (`status: 'skipped'`, `action: 'already_cleaned'`).
+   */
+  cleanupHumanQueue(input: unknown, actor: AuthActor): CleanupHumanQueueResponse {
+    assertRole(
+      actor,
+      RECOVER_ROLES,
+      'Only admin or orchestrator can clean up human test queue items',
+    );
+    const data = parseOrThrow(CleanupHumanQueueBatchSchema, input ?? {});
+    assertNoSecrets(data, 'cleanup human queue');
+
+    const uniqueIds = Array.from(new Set(data.execution_ids));
+    if (data.project_id) {
+      assertProjectAccess(actor, data.project_id);
+      this.requireProjectRow(data.project_id);
+    }
+
+    const effectiveReason = (
+      data.reason?.trim() || 'Web 控制台清理挂起/已吊销人工任务'
+    ).slice(0, 1000);
+    const actorLabel = `${actor.role}:${actor.display_name ?? actor.name}`.slice(0, 200);
+    const pendingWebhooks: WorkflowPipelineWebhookPayload[] = [];
+
+    const txResult = withImmediateTransaction(this.db, () => {
+      const now = nowIso();
+
+      // Phase 1: Upfront RBAC & project-isolation check + pre-mutation state snapshot
+      interface InitialSnap {
+        row: Row;
+        run: Row;
+        status: TestExecutionStatus;
+        stage: HumanStage | null;
+        isActiveHuman: boolean;
+        isHumanItem: boolean;
+        dismissedAt: string | null;
+      }
+      const initialById = new Map<string, InitialSnap | null>();
+
+      for (const execId of uniqueIds) {
+        const e = this.db
+          .prepare('SELECT * FROM test_executions WHERE id = ?')
+          .get(execId) as Row | undefined;
+        if (!e) {
+          initialById.set(execId, null);
+          continue;
+        }
+        const execProjectId = String(e.project_id);
+        assertProjectAccess(actor, execProjectId);
+        if (data.project_id && execProjectId !== data.project_id) {
+          throw new HttpError(
+            403,
+            'PROJECT_SCOPE_MISMATCH',
+            `Execution "${execId}" belongs to project "${execProjectId}", not "${data.project_id}"`,
+            { execution_id: execId, project_id: data.project_id, actual_project_id: execProjectId },
+          );
+        }
+        const run = this.requireRunRow(String(e.run_id));
+        const st = String(e.status) as TestExecutionStatus;
+        const stage = resolveEffectiveHumanStage(e);
+        const runStatus = String(run.status) as TestRunStatus;
+        const isActiveHuman =
+          st === 'waiting_for_human' &&
+          stage !== null &&
+          ACTIVE_HUMAN_STAGES.has(stage) &&
+          !TERMINAL_RUN_STATUSES.has(runStatus);
+        const isHumanItem =
+          st === 'waiting_for_human' ||
+          stage !== null ||
+          e.paused_at !== null ||
+          e.human_revoked_at !== null ||
+          e.human_queue_dismissed_at !== null;
+        initialById.set(execId, {
+          row: e,
+          run,
+          status: st,
+          stage,
+          isActiveHuman,
+          isHumanItem,
+          dismissedAt:
+            e.human_queue_dismissed_at === null || e.human_queue_dismissed_at === undefined
+              ? null
+              : String(e.human_queue_dismissed_at),
+        });
+      }
+
+      const results: CleanupHumanQueueItemResultDTO[] = [];
+      const canceledTestTaskIds = new Set<string>();
+      const affectedRunIds = new Set<string>();
+      const runsCanceledInBatch = new Set<string>();
+      let succeededCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      let revokedCount = 0;
+      let dismissedCount = 0;
+
+      const loadPipelineStatus = (pipelineId: unknown): string | null => {
+        if (pipelineId === null || pipelineId === undefined || String(pipelineId).trim() === '') {
+          return null;
+        }
+        const p = this.db
+          .prepare('SELECT status FROM workflow_pipelines WHERE id = ?')
+          .get(String(pipelineId)) as { status: string } | undefined;
+        return p ? String(p.status) : null;
+      };
+
+      const markDismissedInTx = (execId: string) => {
+        this.db
+          .prepare(
+            `UPDATE test_executions
+             SET human_queue_dismissed_at = COALESCE(human_queue_dismissed_at, ?),
+                 human_queue_dismissed_reason = ?,
+                 human_queue_dismissed_by = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+          )
+          .run(now, effectiveReason, actorLabel, now, execId);
+      };
+
+      for (const execId of uniqueIds) {
+        const snap = initialById.get(execId);
+        if (!snap) {
+          failedCount += 1;
+          results.push({
+            execution_id: execId,
+            test_task_id: null,
+            test_run_id: null,
+            project_id: data.project_id ?? null,
+            case_key: null,
+            status: 'failed',
+            action: 'failed',
+            idempotent: false,
+            previous_human_stage: null,
+            current_human_stage: null,
+            run_status: null,
+            run_canceled: false,
+            co_revoked_execution_ids: [],
+            pipeline_id: null,
+            pipeline_status: null,
+            reason: null,
+            cleaned_at: null,
+            error_code: 'TEST_EXECUTION_NOT_FOUND',
+            error_message: `Test execution "${execId}" not found`,
+          });
+          continue;
+        }
+
+        const runId = String(snap.run.id);
+        const testTaskId = String(snap.run.test_task_id);
+        const execProjectId = String(snap.row.project_id);
+        const caseKey = String(snap.row.case_key);
+        const pipelineId =
+          snap.run.pipeline_id === null || snap.run.pipeline_id === undefined
+            ? null
+            : String(snap.run.pipeline_id);
+
+        if (!snap.isHumanItem) {
+          failedCount += 1;
+          results.push({
+            execution_id: execId,
+            test_task_id: testTaskId,
+            test_run_id: runId,
+            project_id: execProjectId,
+            case_key: caseKey,
+            status: 'failed',
+            action: 'failed',
+            idempotent: false,
+            previous_human_stage: snap.stage,
+            current_human_stage: snap.stage,
+            run_status: String(snap.run.status) as TestRunStatus,
+            run_canceled: false,
+            co_revoked_execution_ids: [],
+            pipeline_id: pipelineId,
+            pipeline_status: loadPipelineStatus(pipelineId),
+            reason: null,
+            cleaned_at: null,
+            error_code: 'NOT_A_HUMAN_QUEUE_ITEM',
+            error_message: `Execution "${execId}" (${caseKey}) is not a human queue task`,
+          });
+          continue;
+        }
+
+        // Non-active human item (already revoked, or already resumed/completed)
+        if (!snap.isActiveHuman) {
+          const alreadyDismissed = snap.dismissedAt !== null;
+          const isRevokedOrTerminal =
+            snap.stage === 'revoked' ||
+            snap.status !== 'waiting_for_human' ||
+            TERMINAL_RUN_STATUSES.has(String(snap.run.status) as TestRunStatus);
+
+          if (!isRevokedOrTerminal || alreadyDismissed || !data.dismiss_from_queue) {
+            skippedCount += 1;
+            const existingReason =
+              snap.row.human_queue_dismissed_reason !== null &&
+              snap.row.human_queue_dismissed_reason !== undefined
+                ? String(snap.row.human_queue_dismissed_reason)
+                : snap.row.human_revoked_reason !== null &&
+                    snap.row.human_revoked_reason !== undefined
+                  ? String(snap.row.human_revoked_reason)
+                  : null;
+            const existingCleanedAt =
+              snap.dismissedAt ??
+              (snap.row.human_revoked_at !== null && snap.row.human_revoked_at !== undefined
+                ? String(snap.row.human_revoked_at)
+                : null);
+            results.push({
+              execution_id: execId,
+              test_task_id: testTaskId,
+              test_run_id: runId,
+              project_id: execProjectId,
+              case_key: caseKey,
+              status: 'skipped',
+              action: 'already_cleaned',
+              idempotent: true,
+              previous_human_stage: snap.stage,
+              current_human_stage: snap.stage,
+              run_status: String(snap.run.status) as TestRunStatus,
+              run_canceled: false,
+              co_revoked_execution_ids: [],
+              pipeline_id: pipelineId,
+              pipeline_status: loadPipelineStatus(pipelineId),
+              reason: existingReason,
+              cleaned_at: existingCleanedAt,
+            });
+            continue;
+          }
+
+          // Historical revoked residue -> dismiss from queue view while preserving DB audit record
+          markDismissedInTx(execId);
+          recordEvent(this.db, {
+            project_id: execProjectId,
+            ...this.actorEvent(actor),
+            event_type: 'test_execution_human_queue_dismissed',
+            payload: {
+              test_task_id: testTaskId,
+              execution_id: execId,
+              case_key: caseKey,
+              previous_human_stage: snap.stage,
+              reason: effectiveReason,
+            },
+            created_at: now,
+          });
+          succeededCount += 1;
+          dismissedCount += 1;
+          affectedRunIds.add(runId);
+          results.push({
+            execution_id: execId,
+            test_task_id: testTaskId,
+            test_run_id: runId,
+            project_id: execProjectId,
+            case_key: caseKey,
+            status: 'succeeded',
+            action: 'dismissed_revoked',
+            idempotent: false,
+            previous_human_stage: snap.stage,
+            current_human_stage: snap.stage ?? 'revoked',
+            run_status: String(snap.run.status) as TestRunStatus,
+            run_canceled: false,
+            co_revoked_execution_ids: [],
+            pipeline_id: pipelineId,
+            pipeline_status: loadPipelineStatus(pipelineId),
+            reason: effectiveReason,
+            cleaned_at: now,
+          });
+          continue;
+        }
+
+        // Active hanging item (`awaiting_start` | `starting` | `awaiting_action` | `refresh_requested`)
+        const curRun = this.requireRunRow(runId);
+        const curRunStatus = String(curRun.status) as TestRunStatus;
+        let actionTaken: HumanQueueCleanupAction;
+        let runCanceled = false;
+        let coRevokedIds: string[] = [];
+
+        if (data.mode === 'cancel_run') {
+          actionTaken = 'revoked_and_run_canceled';
+          if (!TERMINAL_RUN_STATUSES.has(curRunStatus)) {
+            const canceled = this.cancelTestRunInTx(
+              curRun,
+              effectiveReason,
+              now,
+              actor,
+              'human_queue_cleanup:cancel_run:',
+            );
+            coRevokedIds = canceled.revoked_human_execution_ids.filter((id) => id !== execId);
+            runsCanceledInBatch.add(runId);
+            canceledTestTaskIds.add(testTaskId);
+            runCanceled = true;
+          } else if (runsCanceledInBatch.has(runId)) {
+            // Same run was just canceled by an earlier execution in this same batch
+            runCanceled = true;
+          }
+
+          if (data.dismiss_from_queue) {
+            markDismissedInTx(execId);
+            dismissedCount += 1;
+          }
+          revokedCount += 1;
+          affectedRunIds.add(runId);
+        } else {
+          // mode === 'skip_execution': revoke & skip ONLY this execution, advance run & sync WP-*
+          actionTaken = 'revoked_and_execution_skipped';
+          const curExec = this.requireExecutionRow(execId);
+          if (String(curExec.status) === 'waiting_for_human') {
+            const skipReason = `human_task_cleaned:${effectiveReason}`.slice(0, 1000);
+            const revokeReason = `human_queue_cleanup:skip_execution:${effectiveReason}`.slice(0, 1000);
+            this.db
+              .prepare(
+                `UPDATE test_executions
+                 SET status = 'skipped',
+                     skip_reason = ?,
+                     finished_at = COALESCE(finished_at, ?),
+                     lease_expires_at = NULL,
+                     remaining_lease_seconds = NULL,
+                     human_stage = 'revoked',
+                     human_revoked_at = ?,
+                     human_revoked_reason = ?,
+                     human_resumed = 0,
+                     updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(skipReason, now, now, revokeReason, now, execId);
+
+            if (data.dismiss_from_queue) {
+              markDismissedInTx(execId);
+              dismissedCount += 1;
+            }
+            revokedCount += 1;
+
+            recordEvent(this.db, {
+              project_id: execProjectId,
+              ...this.actorEvent(actor),
+              event_type: 'test_execution_human_revoked',
+              payload: {
+                test_task_id: testTaskId,
+                execution_id: execId,
+                stage_key: String(snap.row.stage_key),
+                case_key: caseKey,
+                previous_status: snap.status,
+                previous_human_stage: snap.stage,
+                human_revoked_reason: revokeReason,
+                cleanup_mode: 'skip_execution',
+              },
+              created_at: now,
+            });
+
+            this.skipDependencyCascadesInTx(runId, now);
+            this.advanceRun(runId, now, actor, pendingWebhooks);
+
+            const afterAdvanceRun = this.requireRunRow(runId);
+            const afterAdvanceStatus = String(afterAdvanceRun.status) as TestRunStatus;
+            if (!TERMINAL_RUN_STATUSES.has(afterAdvanceStatus)) {
+              const remainingRow = this.db
+                .prepare(
+                  `SELECT COUNT(*) AS cnt FROM test_executions
+                   WHERE run_id = ? AND status IN ('pending', 'running', 'waiting_for_human')`,
+                )
+                .get(runId) as { cnt: number };
+              if (Number(remainingRow.cnt) === 0) {
+                // No executable tasks remain after skipping this human task -> finalize run as canceled
+                // so no orphan running test run or false release_qualified=true can ever occur.
+                const finalCancelReason =
+                  `所有剩余待人工配合项已清理跳过：${effectiveReason}`.slice(0, 2000);
+                this.db
+                  .prepare(
+                    `UPDATE test_runs
+                     SET status = 'canceled',
+                         release_qualified = 0,
+                         blocked_reason = ?,
+                         completed_at = ?,
+                         started_at = COALESCE(started_at, ?),
+                         updated_at = ?
+                     WHERE id = ?`,
+                  )
+                  .run(finalCancelReason, now, now, now, runId);
+                recordEvent(this.db, {
+                  project_id: execProjectId,
+                  ...this.actorEvent(actor),
+                  event_type: 'test_run_canceled',
+                  payload: {
+                    test_task_id: testTaskId,
+                    reason: finalCancelReason,
+                    trigger: 'human_queue_skip_exhausted',
+                    revoked_human_execution_ids: [execId],
+                  },
+                  created_at: now,
+                });
+                this.syncRunPipelineInTx(runId, 'canceled', actor, now, {
+                  cancelReason: finalCancelReason,
+                });
+                runsCanceledInBatch.add(runId);
+                canceledTestTaskIds.add(testTaskId);
+                runCanceled = true;
+              } else {
+                const wh = this.syncRunPipelineInTx(runId, 'human_cleaned', actor, now);
+                if (wh) pendingWebhooks.push(wh);
+              }
+            }
+          } else if (data.dismiss_from_queue) {
+            markDismissedInTx(execId);
+            dismissedCount += 1;
+          }
+          affectedRunIds.add(runId);
+        }
+
+        recordEvent(this.db, {
+          project_id: execProjectId,
+          ...this.actorEvent(actor),
+          event_type: 'test_execution_human_queue_cleaned',
+          payload: {
+            test_task_id: testTaskId,
+            execution_id: execId,
+            case_key: caseKey,
+            mode: data.mode,
+            action: actionTaken,
+            previous_human_stage: snap.stage,
+            dismiss_from_queue: data.dismiss_from_queue,
+            run_canceled: runCanceled,
+            co_revoked_execution_ids: coRevokedIds,
+            reason: effectiveReason,
+          },
+          created_at: now,
+        });
+
+        const freshRun = this.requireRunRow(runId);
+        const freshExec = this.requireExecutionRow(execId);
+        succeededCount += 1;
+        results.push({
+          execution_id: execId,
+          test_task_id: testTaskId,
+          test_run_id: runId,
+          project_id: execProjectId,
+          case_key: caseKey,
+          status: 'succeeded',
+          action: actionTaken,
+          idempotent: false,
+          previous_human_stage: snap.stage,
+          current_human_stage: resolveEffectiveHumanStage(freshExec),
+          run_status: String(freshRun.status) as TestRunStatus,
+          run_canceled: runCanceled,
+          co_revoked_execution_ids: coRevokedIds,
+          pipeline_id: pipelineId,
+          pipeline_status: loadPipelineStatus(pipelineId),
+          reason: effectiveReason,
+          cleaned_at: now,
+        });
+      }
+
+      return {
+        cleanedAt: now,
+        succeededCount,
+        skippedCount,
+        failedCount,
+        revokedCount,
+        dismissedCount,
+        canceledTestTaskIds: Array.from(canceledTestTaskIds),
+        affectedRunIds: Array.from(affectedRunIds),
+        results,
+      };
+    });
+
+    this.dispatchPendingPipelineWebhooks(pendingWebhooks);
+
+    const freshQueue = this.getHumanQueue(
+      { ...(data.project_id ? { project_id: data.project_id } : {}) },
+      actor,
+    );
+
+    return {
+      mode: data.mode,
+      reason: effectiveReason,
+      cleaned_at: txResult.cleanedAt,
+      requested_count: uniqueIds.length,
+      succeeded_count: txResult.succeededCount,
+      skipped_count: txResult.skippedCount,
+      failed_count: txResult.failedCount,
+      revoked_count: txResult.revokedCount,
+      dismissed_count: txResult.dismissedCount,
+      canceled_test_task_ids: txResult.canceledTestTaskIds,
+      affected_run_ids: txResult.affectedRunIds,
+      results: txResult.results,
+      counts: freshQueue.counts,
     };
   }
 

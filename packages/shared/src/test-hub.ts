@@ -749,6 +749,28 @@ export const HumanQueueQuerySchema = z.object({
 });
 export type HumanQueueQueryInput = z.infer<typeof HumanQueueQuerySchema>;
 
+// --- APM-42: Safe & Idempotent Human Queue Single/Batch Cleanup ---
+
+export const HumanQueueCleanupModeSchema = z.enum(['cancel_run', 'skip_execution']);
+export type HumanQueueCleanupMode = z.infer<typeof HumanQueueCleanupModeSchema>;
+
+export const CleanupHumanQueueItemSchema = z.object({
+  project_id: z.string().trim().min(1).max(120).optional(),
+  mode: HumanQueueCleanupModeSchema.default('cancel_run'),
+  reason: z.string().trim().max(1000).optional(),
+  dismiss_from_queue: z.boolean().default(true),
+});
+export type CleanupHumanQueueItemInput = z.input<typeof CleanupHumanQueueItemSchema>;
+
+export const CleanupHumanQueueBatchSchema = z.object({
+  project_id: z.string().trim().min(1).max(120).optional(),
+  execution_ids: z.array(z.string().trim().min(1).max(120)).min(1).max(100),
+  mode: HumanQueueCleanupModeSchema.default('cancel_run'),
+  reason: z.string().trim().max(1000).optional(),
+  dismiss_from_queue: z.boolean().default(true),
+});
+export type CleanupHumanQueueBatchInput = z.input<typeof CleanupHumanQueueBatchSchema>;
+
 export const RecoverStaleTestExecutionSchema = z.object({
   /** requeue = put back to pending (default); fail = record as failed and apply failure policy. */
   action: z.enum(['requeue', 'fail']).default('requeue'),
@@ -1002,6 +1024,9 @@ export interface WaitingHumanExecutionDTO {
   human_outcome: HumanOutcome | null;
   human_revoked_at: string | null;
   human_revoked_reason: string | null;
+  human_queue_dismissed_at?: string | null;
+  human_queue_dismissed_reason?: string | null;
+  human_queue_dismissed_by?: string | null;
   remaining_lease_seconds: number | null;
   variant_key: string | null;
   spec_ref: string | null;
@@ -1025,6 +1050,51 @@ export interface HumanQueueResponse {
   generated_at: string;
   counts: HumanQueueCounts;
   items: WaitingHumanExecutionDTO[];
+}
+
+export type HumanQueueCleanupAction =
+  | 'revoked_and_run_canceled'
+  | 'revoked_and_execution_skipped'
+  | 'dismissed_revoked'
+  | 'already_cleaned'
+  | 'failed';
+
+export interface CleanupHumanQueueItemResultDTO {
+  execution_id: string;
+  test_task_id: string | null;
+  test_run_id: string | null;
+  project_id: string | null;
+  case_key: string | null;
+  status: 'succeeded' | 'skipped' | 'failed';
+  action: HumanQueueCleanupAction;
+  idempotent: boolean;
+  previous_human_stage: HumanStage | null;
+  current_human_stage: HumanStage | null;
+  run_status: TestRunStatus | null;
+  run_canceled: boolean;
+  co_revoked_execution_ids: string[];
+  pipeline_id: string | null;
+  pipeline_status: string | null;
+  reason: string | null;
+  cleaned_at: string | null;
+  error_code?: string;
+  error_message?: string;
+}
+
+export interface CleanupHumanQueueResponse {
+  mode: HumanQueueCleanupMode;
+  reason: string;
+  cleaned_at: string;
+  requested_count: number;
+  succeeded_count: number;
+  skipped_count: number;
+  failed_count: number;
+  revoked_count: number;
+  dismissed_count: number;
+  canceled_test_task_ids: string[];
+  affected_run_ids: string[];
+  results: CleanupHumanQueueItemResultDTO[];
+  counts?: HumanQueueCounts;
 }
 
 export interface TestWarningSummaryItem {
@@ -1247,6 +1317,9 @@ export interface TestExecutionDTO {
   human_outcome: HumanOutcome | null;
   human_revoked_at: string | null;
   human_revoked_reason: string | null;
+  human_queue_dismissed_at?: string | null;
+  human_queue_dismissed_reason?: string | null;
+  human_queue_dismissed_by?: string | null;
   human_response_note: string | null;
   human_resumed: boolean;
   manual_checkpoint_results: TestCheckpointResultDTO[];

@@ -518,6 +518,9 @@ sequenceDiagram
    - `restored_lease_seconds = Math.max(remaining_lease_seconds ?? 0, 600)`（至少保障 **10 分钟 / 600 秒** 宽裕续跑窗口），更新 `lease_expires_at = now + restored_lease_seconds`、`resumed_at = now`、`last_heartbeat_at = now`、`human_resumed = true`。
 5. **`waiting_human_executions[]` 推送字段说明**（同时出现在 `get_project_snapshot` 与 `get_test_run_status`）：
    - `test_task_id`、`test_run_id`、`execution_id`、`stage_key`、`stage_name`、`case_key`、`case_title`、`checkpoint_key`、`instruction_for_human`、`artifact_ids`、`artifact_urls`、`paused_at`、`remaining_lease_seconds`、`variant_key`、`spec_ref`。
+6. **待人工配合单条与批量清理（APM-42）**：
+   - REST：`POST /api/test-hub/human-queue/cleanup`（批量 `{ project_id?, execution_ids, mode?: 'cancel_run'|'skip_execution', reason?, dismiss_from_queue?: true }`）、`POST /api/test-hub/human-queue/:executionId/cleanup`、`DELETE /api/test-hub/human-queue/:executionId`；MCP：`cleanup_human_test_queue`（仅 `admin`/`orchestrator`，严格项目隔离与幂等）。
+   - 对活跃挂起项（`awaiting_start` / `starting` / `awaiting_action` / `refresh_requested`）原子吊销 `human_stage -> revoked` 并按 `mode` 终止整轮 Test Run（默认）或跳过当前人工项（若无剩余可执行项自动收敛 Test Run 为 `canceled`，防孤儿状态），同步更新关联 `WP-*` 流程记忆池；对已吊销（`revoked`）历史项记录 `human_queue_dismissed_at/reason/by` 从队列视图移除，重复清理返回 `200`（`action="already_cleaned"`, `idempotent=true`）。
 
 ### 4.4.5 Test Hub 并发防重互斥、`idempotency_key` 幂等与 `409` 复用协作协议（APM-31）
 
