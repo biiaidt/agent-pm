@@ -20,6 +20,7 @@ export type ActiveNavLeafId =
   | 'knowledge'
   | 'pipelines'
   | 'project_config'
+  | 'global_skills'
   | 'cockpit'
   | 'device_test'
   | 'submissions'
@@ -37,6 +38,14 @@ export type ProductSubNavLeafId =
 
 export const FOOTER_ADMIN_NAV_ITEMS = ['users', 'tokens', 'webhooks'] as const;
 export type FooterAdminNavLeafId = (typeof FOOTER_ADMIN_NAV_ITEMS)[number];
+
+export const FOOTER_SYSTEM_NAV_ITEMS = [
+  'global_skills',
+  'users',
+  'tokens',
+  'webhooks',
+] as const;
+export type FooterSystemNavLeafId = (typeof FOOTER_SYSTEM_NAV_ITEMS)[number];
 
 export interface NavExpandedState {
   product: boolean;
@@ -63,6 +72,8 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
       return 'pipelines';
     case 'project_config':
       return 'project_config';
+    case 'global_skills':
+      return 'global_skills';
     case 'submissions':
       return 'submissions';
     case 'device_test':
@@ -114,6 +125,8 @@ export function resolveActiveNavLeaf(params: {
       return 'pipelines';
     case 'project_config':
       return 'project_config';
+    case 'global_skills':
+      return 'global_skills';
     case 'device_test':
       return 'device_test';
     case 'submissions':
@@ -142,6 +155,7 @@ export function resolveParentGroupForLeaf(
     case 'knowledge':
     case 'pipelines':
     case 'project_config':
+    case 'global_skills':
     case 'users':
     case 'tokens':
     case 'webhooks':
@@ -170,6 +184,7 @@ export function resolveParentGroupForRoute(
     route.view === 'knowledge' ||
     route.view === 'pipelines' ||
     route.view === 'project_config' ||
+    route.view === 'global_skills' ||
     route.view === 'users' ||
     route.view === 'tokens' ||
     route.view === 'webhooks'
@@ -289,4 +304,23 @@ export function getVisibleFooterAdminNavItems(
   isAdmin: boolean,
 ): readonly FooterAdminNavLeafId[] {
   return isAdmin ? FOOTER_ADMIN_NAV_ITEMS : [];
+}
+
+/**
+ * Returns visible bottom-left footer system entries in strict display order (APM-45):
+ * 全局 Skill -> 成员管理 -> 接入与 Token -> Webhook 设置 (immediately above user info).
+ * `global_skills` is visible to both `admin` and `member` (with RBAC inside the view).
+ */
+export function getVisibleFooterSystemNavItems(
+  isAdmin: boolean,
+  canManageWebhooks = isAdmin,
+): readonly FooterSystemNavLeafId[] {
+  const items: FooterSystemNavLeafId[] = ['global_skills'];
+  if (isAdmin) {
+    items.push('users', 'tokens');
+  }
+  if (isAdmin || canManageWebhooks) {
+    items.push('webhooks');
+  }
+  return items;
 }

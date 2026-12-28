@@ -7,6 +7,7 @@ export type ProductNavView =
   | 'device_test'
   | 'context'
   | 'project_config'
+  | 'global_skills'
   | 'users'
   | 'tokens'
   | 'webhooks';
@@ -21,6 +22,7 @@ export type ParsedAppRoute =
   | { workbench: 'product'; view: 'knowledge' }
   | { workbench: 'product'; view: 'pipelines' }
   | { workbench: 'product'; view: 'project_config' }
+  | { workbench: 'product'; view: 'global_skills'; skillSlug?: string }
   | { workbench: 'product'; view: 'submissions' }
   | { workbench: 'product'; view: 'device_test' }
   | { workbench: 'product'; view: 'users' }
@@ -166,6 +168,23 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'product', view: 'project_config' };
   }
 
+  if (clean === '/global-skills' || clean === '/global-skills/') {
+    return { workbench: 'product', view: 'global_skills' };
+  }
+
+  const globalSkillMatch = /^\/global-skills\/([^/]+)\/?$/.exec(clean);
+  if (globalSkillMatch?.[1]) {
+    const decoded = safeDecodeSegment(globalSkillMatch[1]);
+    if (decoded) {
+      return { workbench: 'product', view: 'global_skills', skillSlug: decoded };
+    }
+    return { workbench: 'product', view: 'global_skills' };
+  }
+
+  if (/^\/global-skills\/.*$/.test(clean)) {
+    return { workbench: 'product', view: 'global_skills' };
+  }
+
   if (/^\/submissions(?:\/.*)?$/.test(clean)) {
     return { workbench: 'product', view: 'submissions' };
   }
@@ -218,6 +237,17 @@ export function buildProjectConfigHref(): string {
 }
 
 /**
+ * Builds canonical Global Skills Center href (`/global-skills` or `/global-skills/:slug`).
+ */
+export function buildGlobalSkillsHref(slug?: string | null): string {
+  const clean = slug?.trim();
+  if (clean) {
+    return `/global-skills/${encodeURIComponent(clean)}`;
+  }
+  return '/global-skills';
+}
+
+/**
  * Builds canonical SPA href for any product/top-level nav view.
  */
 export function buildProductSectionHref(nav: ProductNavView): string {
@@ -228,6 +258,8 @@ export function buildProductSectionHref(nav: ProductNavView): string {
       return '/pipelines';
     case 'project_config':
       return '/project-config';
+    case 'global_skills':
+      return '/global-skills';
     case 'submissions':
       return '/submissions';
     case 'device_test':

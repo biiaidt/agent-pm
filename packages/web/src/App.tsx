@@ -22,6 +22,7 @@ import {
   ChevronDown,
   ChevronRight,
   Settings,
+  Sparkles,
   Webhook,
 } from 'lucide-react';
 import type {
@@ -52,6 +53,7 @@ import {
   type ProductSubNavLeafId,
 } from './navigation';
 import {
+  buildGlobalSkillsHref,
   buildProductHref,
   buildProductSectionHref,
   buildTaskHref,
@@ -80,8 +82,19 @@ import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { AndonBanner } from './components/AndonBanner';
 import { WorkflowPipelinesView } from './components/WorkflowPipelinesView';
 import { WebhookSettingsView } from './components/WebhookSettingsView';
+import { GlobalSkillsView } from './components/GlobalSkillsView';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
+
+function readSkillSlugFromSearch(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const slug = new URLSearchParams(window.location.search).get('slug')?.trim();
+    return slug && slug.length > 0 ? slug : null;
+  } catch {
+    return null;
+  }
+}
 
 function readInitialRoute(): ParsedAppRoute {
   if (typeof window === 'undefined') {
@@ -142,6 +155,11 @@ export default function App() {
       ? initialRoute.taskKey
       : null,
   );
+  const [routeSkillSlug, setRouteSkillSlug] = useState<string | null>(
+    initialRoute.workbench === 'product' && initialRoute.view === 'global_skills'
+      ? (initialRoute.skillSlug ?? readSkillSlugFromSearch())
+      : null,
+  );
   const [testHubSection, setTestHubSection] = useState<TestHubSection>(
     initialRoute.workbench === 'test_hub' ? initialRoute.section : 'runs',
   );
@@ -184,6 +202,7 @@ export default function App() {
 
   const isAdmin = userRole === 'admin';
   const canManageWebhooks = userRole === 'admin' || userRole === 'orchestrator';
+  const canManageGlobalSkills = userRole === 'admin' || userRole === 'orchestrator';
   const isTestHub = workbench === 'test_hub';
 
   const activeNavLeaf = resolveActiveNavLeaf({
@@ -216,6 +235,7 @@ export default function App() {
         setFocusTestExecutionId(null);
         if (parsed.view === 'task_detail') {
           setRouteTaskKey(parsed.taskKey);
+          setRouteSkillSlug(null);
           if (parsed.projectId) {
             setActiveProjectId(parsed.projectId);
           }
@@ -228,6 +248,11 @@ export default function App() {
               ? 'cockpit'
               : nextNav;
           setRouteTaskKey(null);
+          setRouteSkillSlug(
+            parsed.view === 'global_skills'
+              ? (parsed.skillSlug ?? readSkillSlugFromSearch())
+              : null,
+          );
           setProductNav(guardedNav);
           if (guardedNav === 'device_test') {
             setQueueTab('awaiting_device_test');
@@ -254,6 +279,7 @@ export default function App() {
         }
       } else {
         setRouteTaskKey(null);
+        setRouteSkillSlug(null);
         setTestHubSection(parsed.section);
         setRouteTestTaskId(parsed.section === 'runs' ? (parsed.testTaskId ?? null) : null);
         setRouteSuiteId(parsed.section === 'suites' ? (parsed.suiteId ?? null) : null);
@@ -335,6 +361,8 @@ export default function App() {
       document.title = 'Agent PM · 流程记忆池';
     } else if (productNav === 'project_config') {
       document.title = 'Agent PM · 项目配置';
+    } else if (productNav === 'global_skills') {
+      document.title = 'Agent PM · 全局 Skill';
     } else if (productNav === 'users') {
       document.title = 'Agent PM · 成员管理';
     } else if (productNav === 'tokens') {
@@ -359,6 +387,7 @@ export default function App() {
           : next;
       setWorkbench('product');
       setRouteTaskKey(null);
+      setRouteSkillSlug(null);
       setRouteTestTaskId(null);
       setRouteSuiteId(null);
       setProductNav(target);
@@ -387,6 +416,21 @@ export default function App() {
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
     [canManageWebhooks, isAdmin, pushPath, queueTab, testHubSection],
+  );
+
+  const handleSelectSkillSlug = useCallback(
+    (slug: string | null, options?: { replace?: boolean }) => {
+      const clean = slug?.trim() || null;
+      setRouteSkillSlug(clean);
+      const nextHref = buildGlobalSkillsHref(clean);
+      const state = { workbench: 'product', nav: 'global_skills', skillSlug: clean };
+      if (options?.replace) {
+        replacePath(nextHref, state);
+      } else {
+        pushPath(nextHref, state);
+      }
+    },
+    [pushPath, replacePath],
   );
 
   const navigateTestHubSection = useCallback(
@@ -729,7 +773,14 @@ export default function App() {
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   useEffect(() => {
-    if (authState !== 'authenticated' || !activeProject || isTestHub) return;
+    if (
+      authState !== 'authenticated' ||
+      !activeProject ||
+      isTestHub ||
+      productNav === 'global_skills'
+    ) {
+      return;
+    }
     function onKeyDown(e: KeyboardEvent) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (isTypingTarget(e.target)) return;
@@ -741,7 +792,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authState, activeProject, isTestHub]);
+  }, [authState, activeProject, isTestHub, productNav]);
 
   async function handleLogout() {
     try {
@@ -763,6 +814,7 @@ export default function App() {
     projectDataAbortRef.current?.abort();
     setWorkbench('product');
     setRouteTaskKey(null);
+    setRouteSkillSlug(null);
     setRouteTestTaskId(null);
     setRouteSuiteId(null);
     setProductNav('cockpit');
@@ -855,7 +907,9 @@ export default function App() {
           : `${activeProject?.name ?? '项目'} · 发版测试大盘`
     : routeTaskKey
       ? `${activeProject?.name ?? 'Agent PM'} · 任务详情 / ${routeTaskKey}`
-      : productNav === 'users'
+      : productNav === 'global_skills'
+        ? '全局 Skill'
+        : productNav === 'users'
         ? '成员管理'
         : productNav === 'tokens'
           ? '接入与 Token'
@@ -1373,75 +1427,98 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Bottom-Left Fixed Footer: System Admin Entries (admin-only) + User Info (APM-37 & APM-43) */}
+        {/* Bottom-Left Fixed Footer: Global Skills + System Admin Entries + User Info (APM-37, APM-43, APM-45) */}
         <div
           data-testid="sidebar-footer"
           className="shrink-0 p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-[#232c3d] bg-[#0f141d] space-y-2"
         >
-          {(isAdmin || canManageWebhooks) && (
-            <div
-              data-testid="sidebar-admin-nav"
-              aria-label="系统管理"
-              className="space-y-1 pb-2 border-b border-[#232c3d]/70"
+          <div
+            data-testid="sidebar-system-nav"
+            aria-label="全局与系统入口"
+            className="space-y-1 pb-2 border-b border-[#232c3d]/70"
+          >
+            <button
+              type="button"
+              data-testid="nav-global-skills-btn"
+              data-nav-leaf="global_skills"
+              data-nav-region="sidebar-footer"
+              aria-current={activeNavLeaf === 'global_skills' ? 'page' : undefined}
+              onClick={() => navigateProductNav('global_skills')}
+              className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                activeNavLeaf === 'global_skills'
+                  ? 'bg-indigo-500/18 text-indigo-100 border border-indigo-400/50'
+                  : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+              }`}
             >
-              {isAdmin && (
-                <>
+              <Sparkles className="w-4 h-4 md:w-3.5 md:h-3.5 text-indigo-400 shrink-0" />
+              <span className="whitespace-nowrap">全局 Skill</span>
+            </button>
+
+            {(isAdmin || canManageWebhooks) && (
+              <div
+                data-testid="sidebar-admin-nav"
+                aria-label="系统管理"
+                className="space-y-1"
+              >
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="nav-users-btn"
+                      data-nav-leaf="users"
+                      data-nav-region="sidebar-footer"
+                      aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('users')}
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                        activeNavLeaf === 'users'
+                          ? 'bg-emerald-500/18 text-emerald-100 border border-emerald-400/50'
+                          : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                      }`}
+                    >
+                      <Users className="w-4 h-4 md:w-3.5 md:h-3.5 text-emerald-400 shrink-0" />
+                      <span className="whitespace-nowrap">成员管理</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="nav-tokens-btn"
+                      data-nav-leaf="tokens"
+                      data-nav-region="sidebar-footer"
+                      aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
+                      onClick={() => navigateProductNav('tokens')}
+                      className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                        activeNavLeaf === 'tokens'
+                          ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
+                          : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
+                      }`}
+                    >
+                      <KeyRound className="w-4 h-4 md:w-3.5 md:h-3.5 text-cyan-400 shrink-0" />
+                      <span className="whitespace-nowrap">接入与 Token</span>
+                    </button>
+                  </>
+                )}
+
+                {canManageWebhooks && (
                   <button
                     type="button"
-                    data-testid="nav-users-btn"
-                    data-nav-leaf="users"
+                    data-testid="nav-webhooks-btn"
+                    data-nav-leaf="webhooks"
                     data-nav-region="sidebar-footer"
-                    aria-current={activeNavLeaf === 'users' ? 'page' : undefined}
-                    onClick={() => navigateProductNav('users')}
+                    aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
+                    onClick={() => navigateProductNav('webhooks')}
                     className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                      activeNavLeaf === 'users'
-                        ? 'bg-emerald-500/18 text-emerald-100 border border-emerald-400/50'
+                      activeNavLeaf === 'webhooks'
+                        ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
                         : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
                     }`}
                   >
-                    <Users className="w-4 h-4 md:w-3.5 md:h-3.5 text-emerald-400 shrink-0" />
-                    <span className="whitespace-nowrap">成员管理</span>
+                    <Webhook className="w-4 h-4 md:w-3.5 md:h-3.5 text-sky-400 shrink-0" />
+                    <span className="whitespace-nowrap">Webhook 设置</span>
                   </button>
-
-                  <button
-                    type="button"
-                    data-testid="nav-tokens-btn"
-                    data-nav-leaf="tokens"
-                    data-nav-region="sidebar-footer"
-                    aria-current={activeNavLeaf === 'tokens' ? 'page' : undefined}
-                    onClick={() => navigateProductNav('tokens')}
-                    className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                      activeNavLeaf === 'tokens'
-                        ? 'bg-cyan-500/18 text-cyan-100 border border-cyan-400/50'
-                        : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
-                    }`}
-                  >
-                    <KeyRound className="w-4 h-4 md:w-3.5 md:h-3.5 text-cyan-400 shrink-0" />
-                    <span className="whitespace-nowrap">接入与 Token</span>
-                  </button>
-                </>
-              )}
-
-              {canManageWebhooks && (
-                <button
-                  type="button"
-                  data-testid="nav-webhooks-btn"
-                  data-nav-leaf="webhooks"
-                  data-nav-region="sidebar-footer"
-                  aria-current={activeNavLeaf === 'webhooks' ? 'page' : undefined}
-                  onClick={() => navigateProductNav('webhooks')}
-                  className={`w-full min-h-[44px] md:min-h-0 flex items-center gap-2 px-2.5 py-2 md:py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
-                    activeNavLeaf === 'webhooks'
-                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
-                      : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/70 border border-transparent'
-                  }`}
-                >
-                  <Webhook className="w-4 h-4 md:w-3.5 md:h-3.5 text-sky-400 shrink-0" />
-                  <span className="whitespace-nowrap">Webhook 设置</span>
-                </button>
-              )}
-            </div>
-          )}
+                )}
+              </div>
+            )}
+          </div>
 
           <div
             data-testid="sidebar-user-section"
@@ -1532,7 +1609,9 @@ export default function App() {
               ) : (
                 <div className="min-h-[44px] flex items-center px-1.5">
                   <span className="text-sm font-semibold text-slate-100 truncate">
-                    {!isTestHub && productNav === 'users'
+                    {!isTestHub && productNav === 'global_skills'
+                      ? '全局 Skill'
+                      : !isTestHub && productNav === 'users'
                       ? '成员管理'
                       : !isTestHub && productNav === 'tokens'
                         ? '接入与 Token'
@@ -1710,7 +1789,8 @@ export default function App() {
             </h1>
             {activeProject &&
               (isTestHub ||
-                (productNav !== 'tokens' &&
+                (productNav !== 'global_skills' &&
+                  productNav !== 'tokens' &&
                   productNav !== 'users' &&
                   productNav !== 'webhooks')) && (
                 <span className="inline-flex font-mono text-[11px] px-2 py-0.5 rounded bg-[#161c28] border border-[#232c3d] text-slate-400 shrink-0">
@@ -1795,6 +1875,12 @@ export default function App() {
                 onSelectTestExecution={navigateToTestRun}
                 onProjectResolved={handleProjectResolved}
                 onTaskChanged={handleTaskChanged}
+              />
+            ) : productNav === 'global_skills' ? (
+              <GlobalSkillsView
+                canWrite={canManageGlobalSkills}
+                routeSkillSlug={routeSkillSlug}
+                onSelectSkillSlug={handleSelectSkillSlug}
               />
             ) : productNav === 'users' && isAdmin ? (
               <UsersView projects={projects} currentUserId={currentUserId} />

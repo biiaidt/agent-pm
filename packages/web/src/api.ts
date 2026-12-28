@@ -18,6 +18,7 @@ import type {
   ContextCardDTO,
   ContextRevisionDTO,
   CreateProjectInput,
+  CreateGlobalSkillInput,
   CreateSubmissionInput,
   CreateTaskInput,
   CreateTestCaseInput,
@@ -31,6 +32,12 @@ import type {
   DeleteTestRunResponse,
   DerivedSuitePreviewDTO,
   FailureHandoffDTO,
+  GlobalSkillDetailDTO,
+  GlobalSkillDiffDTO,
+  GlobalSkillStatusFilter,
+  GlobalSkillSummaryDTO,
+  GlobalSkillVersionDetailDTO,
+  GlobalSkillVersionSummaryDTO,
   GlobalWebhookConfigResponse,
   HumanQueueCleanupMode,
   HumanQueueCounts,
@@ -64,6 +71,7 @@ import type {
   ReviewKnowledgeCandidateInput,
   ReviewSkillDistillationCandidateInput,
   ReviewSubmissionInput,
+  RollbackGlobalSkillInput,
   ScanSkillDistillationInput,
   SkillDistillationCandidateDTO,
   SkillDistillationCandidateListResponse,
@@ -93,6 +101,7 @@ import type {
   UpdateTestSuiteInput,
   UpdateUserInput,
   UpsertContextBlockInput,
+  UpsertGlobalSkillInput,
   UserDTO,
   VerificationGateResult,
   WaitingHumanExecutionDTO,
@@ -1220,5 +1229,163 @@ export const api = {
           limit: params?.limit !== undefined ? String(params.limit) : undefined,
         })}`,
       ),
+  },
+
+  globalSkills: {
+    list: (
+      params?: {
+        q?: string;
+        tag?: string;
+        status?: GlobalSkillStatusFilter;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<{
+        skills: GlobalSkillSummaryDTO[];
+        total: number;
+        limit: number;
+        offset: number;
+      }>(
+        `/api/global-skills${buildQuery({
+          q: params?.q,
+          tag: params?.tag,
+          status: params?.status,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    get: (
+      slug: string,
+      params?: {
+        version?: number;
+        include_files?: boolean;
+        file_paths?: string[];
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<{ skill: GlobalSkillDetailDTO }>(
+        `/api/global-skills/${encodeURIComponent(slug)}${buildQuery({
+          version: params?.version !== undefined ? String(params.version) : undefined,
+          include_files:
+            params?.include_files !== undefined
+              ? String(params.include_files)
+              : undefined,
+          file_paths:
+            params?.file_paths && params.file_paths.length > 0
+              ? params.file_paths.join(',')
+              : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    create: (input: CreateGlobalSkillInput) =>
+      request<{
+        skill: GlobalSkillDetailDTO;
+        created: boolean;
+        changed: boolean;
+        skipped: boolean;
+      }>('/api/global-skills', {
+        method: 'POST',
+        body: input,
+      }),
+
+    upsert: (slug: string, input: UpsertGlobalSkillInput) =>
+      request<{
+        skill: GlobalSkillDetailDTO;
+        created: boolean;
+        changed: boolean;
+        skipped: boolean;
+      }>(`/api/global-skills/${encodeURIComponent(slug)}`, {
+        method: 'PUT',
+        body: input,
+      }),
+
+    listVersions: (slug: string, requestOptions?: { signal?: AbortSignal }) =>
+      request<{ slug: string; versions: GlobalSkillVersionSummaryDTO[] }>(
+        `/api/global-skills/${encodeURIComponent(slug)}/versions`,
+        { signal: requestOptions?.signal },
+      ),
+
+    getVersion: (
+      slug: string,
+      version: number,
+      params?: {
+        include_files?: boolean;
+        file_paths?: string[];
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<{ version: GlobalSkillVersionDetailDTO }>(
+        `/api/global-skills/${encodeURIComponent(slug)}/versions/${version}${buildQuery({
+          include_files:
+            params?.include_files !== undefined
+              ? String(params.include_files)
+              : undefined,
+          file_paths:
+            params?.file_paths && params.file_paths.length > 0
+              ? params.file_paths.join(',')
+              : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    diff: (
+      slug: string,
+      from: number,
+      to: number,
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<{ diff: GlobalSkillDiffDTO }>(
+        `/api/global-skills/${encodeURIComponent(slug)}/diff${buildQuery({
+          from: String(from),
+          to: String(to),
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    rollback: (slug: string, input: RollbackGlobalSkillInput) =>
+      request<{
+        skill: GlobalSkillDetailDTO;
+        rolled_back_from_version: number;
+        restored_from_version: number;
+      }>(`/api/global-skills/${encodeURIComponent(slug)}/rollback`, {
+        method: 'POST',
+        body: input,
+      }),
+
+    archive: (slug: string, changelog?: string) =>
+      request<{ skill: GlobalSkillSummaryDTO }>(
+        `/api/global-skills/${encodeURIComponent(slug)}/archive`,
+        {
+          method: 'POST',
+          body: changelog ? { changelog } : {},
+        },
+      ),
+
+    restore: (slug: string, changelog?: string) =>
+      request<{ skill: GlobalSkillSummaryDTO }>(
+        `/api/global-skills/${encodeURIComponent(slug)}/restore`,
+        {
+          method: 'POST',
+          body: changelog ? { changelog } : {},
+        },
+      ),
+
+    delete: (slug: string) =>
+      request<{ deleted: true; slug: string }>(
+        `/api/global-skills/${encodeURIComponent(slug)}`,
+        {
+          method: 'DELETE',
+        },
+      ),
+
+    downloadUrl: (slug: string, version?: number) =>
+      `/api/global-skills/${encodeURIComponent(slug)}/download${buildQuery({
+        version: version !== undefined ? String(version) : undefined,
+      })}`,
   },
 };
