@@ -402,3 +402,18 @@ node "<SKILL_DIR>/scripts/ticket-cli.mjs" feedback --key SV-12 --action file_bug
 - `404`：目标实体不存在（含 `CONTEXT_NOT_FOUND`、`PROPOSAL_NOT_FOUND`、`RUN_NOT_FOUND`、`VARIANT_NOT_FOUND` 等）。
 - `409`：状态或防重冲突（如 **`ANDON_ACTIVE`** 止损绳已拉响暂停新领单、**`NO_EFFECTIVE_CHANGE`** 提案内容与当前 active 知识无实质差异、**`SLUG_ALREADY_EXISTS`** 新建 slug 与 active 条目冲突、**`DUPLICATE_PENDING_PROPOSAL`** 其他人已对该 slug 提交待审提案、**`PROJECT_PROPOSAL_LIMIT_EXCEEDED`** 项目待审超 50 条、**`RUN_PROPOSAL_LIMIT_EXCEEDED`** 单 Run 提案超 5 条、**`PROPOSAL_NOT_PENDING`** 提案已非待审态、**`CONFIDENT_DUPLICATE_BLOCKED`** 高置信重复阻断新建单、**`REPRO_GATE_NOT_SATISFIED`** 未达成双次独立复现门禁、`DUPLICATE_TEST_FIX_TASK` 失败执行项已有关联修复单、`EXECUTION_WAITING_FOR_HUMAN` 严禁对人工挂起项执行僵死回收、`EXECUTION_NOT_WAITING_FOR_HUMAN`、`EXECUTION_NOT_RUNNING`、`EXECUTION_NOT_FAILED`、`PARENT_NOT_BLOCKED`、`TEST_SUITE_DISABLED`、`SUBMISSION_ALREADY_IN_REVIEW`）。
 - `422`：命中敏感信息扫描（`SECRET_LEAK_DETECTED`）、五级验证/基线对账放行拦截（`VERIFICATION_GATE_BLOCKED`）、不可变来源坐标篡改或非独立复现（`IMMUTABLE_SOURCE_COORDINATES` / `REPRO_ATTEMPT_NOT_INDEPENDENT`）、套件模板/派生错误（`TEST_SUITE_EMPTY` / `TEST_TEMPLATE_INVALID` / `VARIANT_INHERITANCE_CYCLE` / `VARIANT_PARENT_NOT_FOUND` / `UNRESOLVED_TEMPLATE_PARAM` / `INVALID_WHEN_EXPRESSION` / `INVALID_VARIANT_OVERRIDE`）或检查点防漏测门禁（`CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`），按返回 `details` 修正后再重试。
+
+---
+
+## 9. 全局 Skill 同步速查（0-Token CLI）
+
+使用 `skills/agent-pm/scripts/global-skills-sync.mjs` 直接走 HTTP/JSON 增量同步（按 `bundle_sha256` 无变更跳过；`push` 遇远端领先返 `409` 拦截；`pull` 默认保护本地未推送改动；`admin`/`orchestrator` 可写，`member`/`worker` 只读）：
+
+```bash
+node "<AGENT_PM_SKILL_DIR>/scripts/global-skills-sync.mjs" status
+node "<AGENT_PM_SKILL_DIR>/scripts/global-skills-sync.mjs" push [slug...|--all] -m "<changelog>" [--force]
+node "<AGENT_PM_SKILL_DIR>/scripts/global-skills-sync.mjs" pull [slug...|--all] [--tag <TAG>] [--target ./.agents/skills] [--dry-run]
+```
+
+- 新机一键冷启动：`curl -fsSL http://<HOST>:3200/api/global-skills/bootstrap.mjs | node - --url http://<HOST>:3200 --token <TOKEN>`（亦支持 `GET /api/global-skills/:slug/download` 下载 `.zip`）。
+- 仅查看元数据/正文时可用两跳只读 MCP：`list_global_skills`（无正文）→ `get_global_skill(slug, file_paths?)`。

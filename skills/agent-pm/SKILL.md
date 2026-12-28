@@ -132,3 +132,16 @@ description: >-
 - 服务端对所有任务、收件箱、报告、审计、Test Hub 套件/运行备注/结果与文本附件内置递归敏感信息扫描，命中密钥/Token/密码 URI 会直接返回 **`422 SECRET_LEAK_DETECTED`** 拒收。
 - 在 422 密钥硬拒收之外，服务端同时对 Run 总结、失败交接、公开报障与导出内容运行自动脱敏审计引擎（`redactBody`）：自动脱敏敏感键值（`sensitive_kv_redacted`）、宿主机路径（`host_path_redacted`）、反引号外裸 40 位 SHA（`bare_sha_redacted`），并标记日志刷屏（`log_flood_detected`）与超长截断（`body_too_long`），将 `redaction_reasons[]` 持久化展示在 Ticket 详情与问题收件箱中。
 - 严禁向 `agent-pm` 写入：API Token、`apm_*` 真实令牌、私钥、数据库密码 URI、真实姓名/邮箱，或含本机用户名的绝对路径（统一改写为仓库相对路径或 `$HOME` / `~` / `%USERPROFILE%`）。
+
+---
+
+## 6. 全局 Skill 同步（0-Token CLI 主力 + 两跳只读 MCP）
+
+- **多机/新项目同步（严禁经 MCP 传大段文件）**：使用零依赖脚本 `scripts/global-skills-sync.mjs`（自动解析本机 URL 与最小权限 Token，按 `bundle_sha256` 增量跳过、远端冲突 `409` 拦截、本地改动默认保护）：
+  ```bash
+  node "<SKILL_DIR>/scripts/global-skills-sync.mjs" status                                   # 查本地与远端差异
+  node "<SKILL_DIR>/scripts/global-skills-sync.mjs" push --all -m "update skills"           # 增量推送（--force 强覆盖）
+  node "<SKILL_DIR>/scripts/global-skills-sync.mjs" pull --all --target ~/.gemini/skills    # 增量拉取（新项目用 ./.agents/skills --tag <TAG>）
+  ```
+- **新机器冷启动**：`curl -fsSL http://<HOST>:3200/api/global-skills/bootstrap.mjs | node - --url http://<HOST>:3200 --token <TOKEN>`（或下载 `GET /api/global-skills/:slug/download` `.zip`）。
+- **两跳省 Token 只读 MCP**：先 `list_global_skills`（轻量索引无正文），按需再 `get_global_skill(slug, file_paths?)`（默认仅返 `SKILL.md` + 附属文件清单）。

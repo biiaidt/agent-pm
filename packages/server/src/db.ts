@@ -859,6 +859,61 @@ CREATE INDEX IF NOT EXISTS idx_skill_distill_global_pattern
   ON skill_distillation_candidates(global_pattern_key, project_id);
 `;
 
+/**
+ * APM-44: Cross-project Global Skills Center tables.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ */
+const GLOBAL_SKILLS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS global_skills (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  version INTEGER NOT NULL DEFAULT 1,
+  bundle_sha256 TEXT NOT NULL,
+  file_count INTEGER NOT NULL DEFAULT 1,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  files_json TEXT NOT NULL DEFAULT '[]',
+  changelog TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  updated_by_role TEXT NOT NULL,
+  updated_by_user_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS global_skill_versions (
+  id TEXT PRIMARY KEY,
+  skill_id TEXT NOT NULL,
+  slug TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active',
+  bundle_sha256 TEXT NOT NULL,
+  file_count INTEGER NOT NULL DEFAULT 1,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  files_json TEXT NOT NULL DEFAULT '[]',
+  changelog TEXT NOT NULL DEFAULT '',
+  change_type TEXT NOT NULL DEFAULT 'upsert',
+  updated_by TEXT NOT NULL,
+  updated_by_role TEXT NOT NULL,
+  updated_by_user_id TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(skill_id, version),
+  FOREIGN KEY (skill_id) REFERENCES global_skills(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_global_skills_status_updated
+  ON global_skills(status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_global_skill_versions_slug_version
+  ON global_skill_versions(slug, version DESC);
+`;
+
 function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some((c) => c.name === column);
@@ -1394,6 +1449,9 @@ function runAdditiveMigrations(db: Db): void {
 
   // APM-41: 0-Token Skill Distillation Candidates table (strictly additive)
   db.exec(SKILL_DISTILLATION_SCHEMA_SQL);
+
+  // APM-44: Global Skills Center tables (strictly additive)
+  db.exec(GLOBAL_SKILLS_SCHEMA_SQL);
 }
 
 function migrateWebhookDeliveriesNullableProject(db: Db): void {

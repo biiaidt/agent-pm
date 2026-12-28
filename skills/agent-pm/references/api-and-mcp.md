@@ -1354,6 +1354,18 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
 - **Test Hub 自动联动（APM-35）**：`create_test_run` / `rerun_test_run` 在同一写事务内自动幂等创建或复用/挂接 `WP-*`（默认 `auto_stages -> human_signoff -> release_summary`），并随 Test Run 状态（`waiting_for_human` / `blocked` / `passed` / `passed_with_warnings` / `canceled` 及关联修复单 `linked_task_keys`）原子同步推进流程步骤与 `external_refs`（`test_task_id`、`build_number`、`variant_key`、`linked_task_keys`）。
 - **错误码补充**：`400 PIPELINE_PROJECT_MISMATCH`；`404 PIPELINE_NOT_FOUND` / `PIPELINE_STEP_NOT_FOUND`；`409 PIPELINE_IDEMPOTENCY_CONFLICT` / `PIPELINE_CIRCUIT_BROKEN` / `PIPELINE_ALREADY_TERMINAL` / `PIPELINE_STEP_CANCELED`；`422 SECRET_LEAK_DETECTED`。
 
+### 9.1.3 跨项目全局 Skill 中心（Global Skills Center，APM-44）REST、0-Token CLI 与两跳只读 MCP（#66 ~ #67）
+- **两跳省 Token 只读 MCP（全角色可读，严禁塞入 `get_project_snapshot`）**：
+  - `list_global_skills`（`query?`, `tag?`, `status?` [`active|archived|all`], `limit?`, `offset?`）：仅返回轻量索引（`slug`、`name`、`summary <= 140` 字、`tags`、`version`、`bundle_sha256`、`file_count`、`total_bytes`、`status`、`updated_at`），**绝不返回文件内容**。
+  - `get_global_skill`（`slug`, `version?`, `file_paths?`, `include_files?`）：默认仅返回 `skill_md` 与 `files_manifest`（路径/大小/sha256，不含脚本正文）；传 `file_paths` 或 `include_files=true` 按需展开附属文件内容。
+- **REST 端点（`admin`/`orchestrator` 写，`member`/`worker` 只读；越权写 `403`）**：
+  - `GET /api/global-skills`（摘要列表，无文件内容）、`POST /api/global-skills`（创建）、`GET /api/global-skills/:slug`（详情）、`PUT /api/global-skills/:slug`（上传/更新，校验 `base_version` 乐观锁冲突返 `409 VERSION_CONFLICT` 附 `current_version` 与 `current_bundle_sha256`，无变更幂等跳过返 `skipped: true`）；
+  - `GET /api/global-skills/:slug/versions`、`GET /api/global-skills/:slug/versions/:version`、`GET /api/global-skills/:slug/diff?from=<v1>&to=<v2>`（零依赖行级 Unified Diff）、`POST /api/global-skills/:slug/rollback`（生成新递增版本号不毁历史）；
+  - `POST /api/global-skills/:slug/archive`、`POST /api/global-skills/:slug/restore`、`PATCH /api/global-skills/:slug/status`、`DELETE /api/global-skills/:slug`；
+  - `GET /api/global-skills/:slug/download`（标准 `.zip` 归档，零依赖 `node:zlib`）、`GET /api/global-skills/bootstrap.mjs`（新机器冷启动引导脚本，绝不硬编码任何密钥）。
+- **0-Token 同步 CLI**：`skills/agent-pm/scripts/global-skills-sync.mjs`（`push` / `pull` / `status`，支持 `--dir` / `--target` / `--tag` / `-m` / `--dry-run` / `--force` / `--json`）。
+- **安全门禁与错误码**：全量写入/更新/回滚强制过 `assertNoSecrets` + `.env`/硬编码 Bearer Token 检查（`422 SECRET_LEAK_DETECTED`）；过滤/拒绝 `.git`、`node_modules`、`.DS_Store`、符号链接、二进制/NUL 字节（`400 BINARY_FILE_NOT_ALLOWED`）、路径穿越（`400 INVALID_SKILL_FILE_PATH`）与超限文件/包体（`413 SKILL_FILE_TOO_LARGE` / `SKILL_BUNDLE_TOO_LARGE`）。
+
 ### 9.2 HTTP 错误码与业务 `error` 标识对照
 - **`400`**（请求或关联校验错误）：
   - `INVALID_JSON` / `MISSING_PARAM` / `VALIDATION_ERROR`（Zod 参数不合法、`rejected` 缺 `review_note`、`lineage` 未传 `root_run_id` 或 `version`）

@@ -70,6 +70,8 @@ import {
   CancelWorkflowPipelineSchema,
   CreateWorkflowPipelineSchema,
   FailWorkflowStepSchema,
+  GlobalSkillSlugSchema,
+  GlobalSkillStatusFilterSchema,
   HeartbeatWorkflowPipelineSchema,
   ListWorkflowPipelinesQuerySchema,
   RecoverWorkflowPipelineSchema,
@@ -77,6 +79,7 @@ import {
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
 import { HttpError, isHttpError } from './errors.js';
+import type { GlobalSkillsService } from './global-skills.js';
 import { MAX_ARTIFACT_BYTES, type AgentPmService } from './service.js';
 import type { TestHubService } from './test-hub.js';
 import type { WorkflowPipelineService } from './workflow-pipeline.js';
@@ -138,6 +141,7 @@ export function createMcpServer(
   actor: AuthActor,
   testHub?: TestHubService,
   workflowPipelines?: WorkflowPipelineService,
+  globalSkills?: GlobalSkillsService,
 ): McpServer {
   const server = new McpServer({
     name: 'agent-pm',
@@ -802,6 +806,9 @@ export function createMcpServer(
   if (workflowPipelines) {
     registerWorkflowPipelineTools(server, workflowPipelines, actor);
   }
+  if (globalSkills) {
+    registerGlobalSkillTools(server, globalSkills, actor);
+  }
 
   return server;
 }
@@ -1273,12 +1280,56 @@ function registerWorkflowPipelineTools(
   );
 }
 
+/**
+ * APM-44 Global Skills Center read-only two-hop token-saving MCP tools (2).
+ * Never returns file bodies in list_global_skills, and never injects global skills into get_project_snapshot.
+ */
+function registerGlobalSkillTools(
+  server: McpServer,
+  globalSkills: GlobalSkillsService,
+  actor: AuthActor,
+): void {
+  server.registerTool(
+    'list_global_skills',
+    {
+      description:
+        'First-hop read-only index of cross-project global skills. Returns ONLY lightweight metadata (slug, name, summary <=140 chars, tags, version, bundle_sha256, file_count, total_bytes, status, updated_at) and NEVER returns file contents. Allowed for admin/orchestrator/worker/member.',
+      inputSchema: {
+        query: z.string().trim().max(200).optional(),
+        tag: z.string().trim().max(40).optional(),
+        status: GlobalSkillStatusFilterSchema.optional(),
+        limit: z.number().int().min(1).max(500).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async ({ query, tag, status, limit, offset }) =>
+      runTool(() => globalSkills.listSkills({ q: query, tag, status, limit, offset }, actor)),
+  );
+
+  server.registerTool(
+    'get_global_skill',
+    {
+      description:
+        'Second-hop read-only fetch of a global skill by slug. By default returns ONLY SKILL.md (skill_md) and files_manifest (path/sha256/size_bytes, NO ancillary script bodies). Pass file_paths or include_files=true to fetch ancillary files on demand. Allowed for admin/orchestrator/worker/member.',
+      inputSchema: {
+        slug: GlobalSkillSlugSchema,
+        version: z.number().int().min(1).optional(),
+        file_paths: z.array(z.string().min(1).max(240)).max(100).optional(),
+        include_files: z.boolean().optional(),
+      },
+    },
+    async ({ slug, version, file_paths, include_files }) =>
+      runTool(() => globalSkills.getSkill(slug, { version, file_paths, include_files }, actor)),
+  );
+}
+
 export async function handleMcpRequest(
   request: Request,
   service: AgentPmService,
   actor: AuthActor,
   testHub?: TestHubService,
   workflowPipelines?: WorkflowPipelineService,
+  globalSkills?: GlobalSkillsService,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response(
@@ -1300,7 +1351,7 @@ export async function handleMcpRequest(
     );
   }
 
-  const server = createMcpServer(service, actor, testHub, workflowPipelines);
+  const server = createMcpServer(service, actor, testHub, workflowPipelines, globalSkills);
   // Allow up to 25MB binary (base64 ~33.4MB) + JSON-RPC framing so upload_run_artifact
   // and upload_test_artifact honor MAX_ARTIFACT_BYTES (25MB) rather than MCP SDK's 4MB default.
   const transport = new WebStandardStreamableHTTPServerTransport({

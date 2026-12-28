@@ -31,6 +31,7 @@ import {
 import { loadConfig, type ServerConfig } from './config.js';
 import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
 import { HttpError, isHttpError } from './errors.js';
+import { GlobalSkillsService } from './global-skills.js';
 import { HumanWebhookDispatcher } from './human-webhook.js';
 import { handleMcpRequest } from './mcp.js';
 import {
@@ -133,6 +134,7 @@ export interface AppInstance {
   service: AgentPmService;
   testHub: TestHubService;
   workflowPipelines: WorkflowPipelineService;
+  globalSkills: GlobalSkillsService;
   webhookDispatcher: HumanWebhookDispatcher;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
@@ -157,6 +159,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const service = new AgentPmService(db, config.artifactsDir, webhookDispatcher);
   const testHub = new TestHubService(db, config.artifactsDir, webhookDispatcher);
   const workflowPipelines = new WorkflowPipelineService(db, webhookDispatcher);
+  const globalSkills = new GlobalSkillsService(db);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -181,6 +184,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         if ('linked_task_key' in detailsObj) {
           extra.code = err.code;
           extra.linked_task_key = detailsObj.linked_task_key;
+        }
+        if ('current_version' in detailsObj && 'current_bundle_sha256' in detailsObj) {
+          extra.code = err.code;
+          extra.current_version = detailsObj.current_version;
+          extra.current_bundle_sha256 = detailsObj.current_bundle_sha256;
         }
       }
       return c.json(
@@ -1964,6 +1972,195 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     );
   });
 
+  // --- Global Skills Center (APM-44, cross-project) ---
+  // Registered before /:slug so bootstrap.mjs is never captured as a skill slug.
+  // Contains zero secrets or private data; actual API pulls still require Bearer auth.
+  app.get('/api/global-skills/bootstrap.mjs', (c) => {
+    const script = globalSkills.renderBootstrapScript();
+    return new Response(script, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  });
+
+  app.get('/api/global-skills', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    if (limit !== undefined && !Number.isInteger(limit)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'limit must be an integer');
+    }
+    if (offset !== undefined && !Number.isInteger(offset)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'offset must be an integer');
+    }
+    return c.json(
+      globalSkills.listSkills(
+        {
+          q: c.req.query('q') ?? c.req.query('query') ?? undefined,
+          tag: c.req.query('tag') ?? undefined,
+          status: c.req.query('status') ?? undefined,
+          limit,
+          offset,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/global-skills', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = globalSkills.createSkill(body, c.get('actor'));
+    return c.json(result, result.created ? 201 : 200);
+  });
+
+  app.get('/api/global-skills/:slug/versions', requireAuth, (c) => {
+    return c.json(globalSkills.listVersions(requireParam(c, 'slug'), c.get('actor')));
+  });
+
+  app.get('/api/global-skills/:slug/versions/:version', requireAuth, (c) => {
+    const versionNum = Number(requireParam(c, 'version'));
+    const includeRaw = c.req.query('include_files');
+    let includeFiles: boolean | undefined;
+    if (includeRaw !== undefined) {
+      if (includeRaw === 'true' || includeRaw === '1') includeFiles = true;
+      else if (includeRaw === 'false' || includeRaw === '0') includeFiles = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'include_files must be boolean');
+    }
+    const rawPaths = c.req.queries('file_paths') ?? [];
+    const filePaths = rawPaths.flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
+    return c.json(
+      globalSkills.getVersionDetail(
+        requireParam(c, 'slug'),
+        versionNum,
+        {
+          include_files: includeFiles,
+          file_paths: filePaths.length > 0 ? filePaths : undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/global-skills/:slug/diff', requireAuth, (c) => {
+    const fromRaw = c.req.query('from');
+    const toRaw = c.req.query('to');
+    if (!fromRaw || !toRaw) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'Both "from" and "to" version query params are required');
+    }
+    const fromVer = Number(fromRaw);
+    const toVer = Number(toRaw);
+    return c.json(globalSkills.diffVersions(requireParam(c, 'slug'), fromVer, toVer, c.get('actor')));
+  });
+
+  app.post('/api/global-skills/:slug/rollback', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(globalSkills.rollbackSkill(requireParam(c, 'slug'), body, c.get('actor')));
+  });
+
+  app.post('/api/global-skills/:slug/archive', requireAuth, async (c) => {
+    let body: Record<string, unknown> = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const parsed = await readJsonBody(c);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
+    }
+    return c.json(
+      globalSkills.setSkillStatus(
+        requireParam(c, 'slug'),
+        { status: 'archived', changelog: body.changelog },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/global-skills/:slug/restore', requireAuth, async (c) => {
+    let body: Record<string, unknown> = {};
+    const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const parsed = await readJsonBody(c);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>;
+      }
+    }
+    return c.json(
+      globalSkills.setSkillStatus(
+        requireParam(c, 'slug'),
+        { status: 'active', changelog: body.changelog },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.patch('/api/global-skills/:slug/status', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(globalSkills.setSkillStatus(requireParam(c, 'slug'), body, c.get('actor')));
+  });
+
+  app.get('/api/global-skills/:slug/download', requireAuth, (c) => {
+    const verRaw = c.req.query('version');
+    const ver = verRaw !== undefined ? Number(verRaw) : undefined;
+    if (ver !== undefined && !Number.isInteger(ver)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'version must be an integer');
+    }
+    const zip = globalSkills.buildSkillZip(requireParam(c, 'slug'), ver, c.get('actor'));
+    return new Response(new Uint8Array(zip.buffer), {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${zip.filename}"`,
+        'Content-Length': String(zip.buffer.byteLength),
+        'X-Global-Skill-Version': String(zip.version),
+        'X-Global-Skill-Bundle-Sha256': zip.bundle_sha256,
+        'Cache-Control': 'no-store',
+      },
+    });
+  });
+
+  app.get('/api/global-skills/:slug', requireAuth, (c) => {
+    const verRaw = c.req.query('version');
+    const ver = verRaw !== undefined ? Number(verRaw) : undefined;
+    if (ver !== undefined && !Number.isInteger(ver)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'version must be an integer');
+    }
+    const includeRaw = c.req.query('include_files');
+    let includeFiles: boolean | undefined;
+    if (includeRaw !== undefined) {
+      if (includeRaw === 'true' || includeRaw === '1') includeFiles = true;
+      else if (includeRaw === 'false' || includeRaw === '0') includeFiles = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'include_files must be boolean');
+    }
+    const rawPaths = c.req.queries('file_paths') ?? [];
+    const filePaths = rawPaths.flatMap((v) => v.split(',').map((s) => s.trim()).filter(Boolean));
+    return c.json(
+      globalSkills.getSkill(
+        requireParam(c, 'slug'),
+        {
+          version: ver,
+          include_files: includeFiles,
+          file_paths: filePaths.length > 0 ? filePaths : undefined,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.put('/api/global-skills/:slug', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = globalSkills.upsertSkill(requireParam(c, 'slug'), body, c.get('actor'));
+    return c.json(result, result.created ? 201 : 200);
+  });
+
+  app.delete('/api/global-skills/:slug', requireAuth, (c) => {
+    return c.json(globalSkills.deleteSkill(requireParam(c, 'slug'), c.get('actor')));
+  });
+
   // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
     const actor = authenticateBearer(db, c.req.header('authorization'));
@@ -1973,7 +2170,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         401,
       );
     }
-    return handleMcpRequest(c.req.raw, service, actor, testHub, workflowPipelines);
+    return handleMcpRequest(c.req.raw, service, actor, testHub, workflowPipelines, globalSkills);
   });
 
   app.all('/mcp/*', (c) => {
@@ -2057,6 +2254,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     service,
     testHub,
     workflowPipelines,
+    globalSkills,
     webhookDispatcher,
     loginRateLimiter,
     close: () => {
