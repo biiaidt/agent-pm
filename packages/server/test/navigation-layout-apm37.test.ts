@@ -22,7 +22,7 @@ describe('APM-37: Relocate Users & Tokens out of Product Workbench into bottom-l
   it('AC-1: Product Workbench sub-menu strictly contains only core R&D views and excludes users & tokens for all roles', () => {
     for (const isAdmin of [true, false]) {
       const items = [...getVisibleProductSubItems(isAdmin)];
-      assert.deepEqual(items, ['cockpit', 'device_test', 'submissions']);
+      assert.deepEqual(items, ['cockpit', 'device_test', 'submissions', 'analytics']);
       assert.equal(items.includes('users' as never), false);
       assert.equal(items.includes('tokens' as never), false);
     }

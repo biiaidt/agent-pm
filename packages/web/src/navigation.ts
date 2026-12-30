@@ -26,6 +26,7 @@ export type ActiveNavLeafId =
   | 'cockpit'
   | 'device_test'
   | 'submissions'
+  | 'analytics'
   | 'users'
   | 'tokens'
   | 'webhooks'
@@ -36,7 +37,8 @@ export type ActiveNavLeafId =
 export type ProductSubNavLeafId =
   | 'cockpit'
   | 'device_test'
-  | 'submissions';
+  | 'submissions'
+  | 'analytics';
 
 export const FOOTER_ADMIN_NAV_ITEMS = ['users', 'tokens', 'webhooks'] as const;
 export type FooterAdminNavLeafId = (typeof FOOTER_ADMIN_NAV_ITEMS)[number];
@@ -80,6 +82,8 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
       return 'global_skills';
     case 'submissions':
       return 'submissions';
+    case 'analytics':
+      return 'analytics';
     case 'device_test':
       return 'device_test';
     case 'users':
@@ -119,7 +123,9 @@ export function resolveActiveNavLeaf(params: {
   }
 
   if (routeTaskKey) {
-    return productNav === 'device_test' ? 'device_test' : 'cockpit';
+    if (productNav === 'device_test') return 'device_test';
+    if (productNav === 'analytics') return 'analytics';
+    return 'cockpit';
   }
 
   switch (productNav) {
@@ -137,6 +143,8 @@ export function resolveActiveNavLeaf(params: {
       return 'device_test';
     case 'submissions':
       return 'submissions';
+    case 'analytics':
+      return 'analytics';
     case 'users':
       return 'users';
     case 'tokens':
@@ -170,6 +178,7 @@ export function resolveParentGroupForLeaf(
     case 'cockpit':
     case 'device_test':
     case 'submissions':
+    case 'analytics':
       return 'product';
     case 'test_runs':
     case 'test_human_queue':
@@ -301,7 +310,7 @@ export function computeMobileBottomTestHubBadge(
 export function getVisibleProductSubItems(
   _isAdmin?: boolean,
 ): readonly ProductSubNavLeafId[] {
-  return ['cockpit', 'device_test', 'submissions'] as const;
+  return ['cockpit', 'device_test', 'submissions', 'analytics'] as const;
 }
 
 /**

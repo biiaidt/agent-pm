@@ -46,7 +46,7 @@ describe('APM-43: Move Webhook Settings from top-right header into bottom-left s
     assert.equal(TOP_LEVEL_NAV_MODULES.includes('webhooks' as never), false);
     for (const isAdmin of [true, false]) {
       const subItems = [...getVisibleProductSubItems(isAdmin)];
-      assert.deepEqual(subItems, ['cockpit', 'device_test', 'submissions']);
+      assert.deepEqual(subItems, ['cockpit', 'device_test', 'submissions', 'analytics']);
       assert.equal(subItems.includes('webhooks' as never), false);
     }
 

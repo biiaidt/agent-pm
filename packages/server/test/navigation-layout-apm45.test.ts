@@ -74,6 +74,7 @@ describe('APM-45: Global Skills Center Web UI, bottom-left nav placement, SPA fa
         'cockpit',
         'device_test',
         'submissions',
+        'analytics',
       ]);
     }
 

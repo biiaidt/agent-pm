@@ -48,6 +48,7 @@ describe('APM-40: Standalone top-level Project Config navigation & pure Knowledg
       'cockpit',
       'device_test',
       'submissions',
+      'analytics',
     ]);
 
     // Webhook route remains intact and independent of project_config

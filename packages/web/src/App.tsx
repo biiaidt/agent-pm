@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   LayoutDashboard,
+  BarChart3,
   FlaskConical,
   CheckSquare,
   BookOpen,
@@ -73,6 +74,7 @@ import { LoginView } from './components/LoginView';
 import { CreateProjectModal } from './components/CreateProjectModal';
 import { SubmitIssueModal } from './components/SubmitIssueModal';
 import { SubmissionsView } from './components/SubmissionsView';
+import { AnalyticsView } from './components/AnalyticsView';
 import { CockpitView, type QueueTab } from './components/CockpitView';
 import { TestHubView } from './components/TestHubView';
 import { TaskDetailPage } from './components/TaskDetailPage';
@@ -159,9 +161,25 @@ export default function App() {
     getInitialExpandedGroups(initialRoute),
   );
   const lastProductSubLeafRef = useRef<ProductSubNavLeafId>(
-    initialProductNav === 'device_test' || initialProductNav === 'submissions'
+    initialProductNav === 'device_test' ||
+      initialProductNav === 'submissions' ||
+      initialProductNav === 'analytics'
       ? initialProductNav
       : 'cockpit',
+  );
+  const [analyticsSearch, setAnalyticsSearch] = useState<string>(() =>
+    typeof window !== 'undefined' &&
+    initialRoute.workbench === 'product' &&
+    initialRoute.view === 'analytics'
+      ? window.location.search
+      : '',
+  );
+  const lastAnalyticsUrlRef = useRef<string>(
+    typeof window !== 'undefined' &&
+      initialRoute.workbench === 'product' &&
+      initialRoute.view === 'analytics'
+      ? `${window.location.pathname}${window.location.search}`
+      : '/analytics',
   );
 
   const [routeTaskKey, setRouteTaskKey] = useState<string | null>(
@@ -234,13 +252,19 @@ export default function App() {
   const activeParentGroup = resolveParentGroupForLeaf(activeNavLeaf);
 
   const pushPath = useCallback((nextPath: string, state: Record<string, unknown> = {}) => {
-    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+    if (
+      typeof window !== 'undefined' &&
+      `${window.location.pathname}${window.location.search}` !== nextPath
+    ) {
       window.history.pushState(state, '', nextPath);
     }
   }, []);
 
   const replacePath = useCallback((nextPath: string, state: Record<string, unknown> = {}) => {
-    if (typeof window !== 'undefined' && window.location.pathname !== nextPath) {
+    if (
+      typeof window !== 'undefined' &&
+      `${window.location.pathname}${window.location.search}` !== nextPath
+    ) {
       window.history.replaceState(state, '', nextPath);
     }
   }, []);
@@ -288,9 +312,14 @@ export default function App() {
           if (
             guardedNav === 'cockpit' ||
             guardedNav === 'device_test' ||
-            guardedNav === 'submissions'
+            guardedNav === 'submissions' ||
+            guardedNav === 'analytics'
           ) {
             lastProductSubLeafRef.current = guardedNav;
+          }
+          if (guardedNav === 'analytics' && typeof window !== 'undefined') {
+            setAnalyticsSearch(window.location.search);
+            lastAnalyticsUrlRef.current = `${window.location.pathname}${window.location.search}`;
           }
           const nextLeaf = resolveActiveNavLeaf({
             workbench: 'product',
@@ -398,6 +427,8 @@ export default function App() {
       document.title = 'Agent PM · 接入与 Token';
     } else if (productNav === 'webhooks') {
       document.title = 'Agent PM · Webhook 设置';
+    } else if (productNav === 'analytics') {
+      document.title = 'Agent PM · 效能复盘';
     } else {
       document.title = 'Agent PM · 产品研发台';
     }
@@ -431,7 +462,8 @@ export default function App() {
       if (
         target === 'cockpit' ||
         target === 'device_test' ||
-        target === 'submissions'
+        target === 'submissions' ||
+        target === 'analytics'
       ) {
         lastProductSubLeafRef.current = target;
       }
@@ -442,7 +474,14 @@ export default function App() {
         testHubSection,
       });
       setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, nextLeaf));
-      pushPath(buildProductSectionHref(target), { workbench: 'product', nav: target });
+      if (target === 'analytics') {
+        const nextUrl = buildProductSectionHref('analytics');
+        setAnalyticsSearch('');
+        lastAnalyticsUrlRef.current = nextUrl;
+        pushPath(nextUrl, { workbench: 'product', nav: target });
+      } else {
+        pushPath(buildProductSectionHref(target), { workbench: 'product', nav: target });
+      }
       workspaceScrollRef.current?.scrollTo({ top: 0 });
     },
     [canManageWebhooks, isAdmin, pushPath, queueTab, testHubSection],
@@ -563,14 +602,35 @@ export default function App() {
     [pushPath],
   );
 
+  const handleSyncAnalyticsUrl = useCallback(
+    (nextUrl: string) => {
+      lastAnalyticsUrlRef.current = nextUrl;
+      const qIdx = nextUrl.indexOf('?');
+      setAnalyticsSearch(qIdx >= 0 ? nextUrl.slice(qIdx) : '');
+      replacePath(nextUrl, { workbench: 'product', nav: 'analytics' });
+    },
+    [replacePath],
+  );
+
   const handleBackFromTaskDetail = useCallback(() => {
     const targetNav: ProductNavView =
-      productNav === 'device_test' ? 'device_test' : 'cockpit';
+      productNav === 'device_test'
+        ? 'device_test'
+        : productNav === 'analytics'
+          ? 'analytics'
+          : 'cockpit';
     setRouteTaskKey(null);
     setWorkbench('product');
     setProductNav(targetNav);
     setExpandedGroups((prev) => reconcileExpandedGroupsOnLeaf(prev, targetNav));
-    pushPath(buildProductSectionHref(targetNav), { workbench: 'product', nav: targetNav });
+    if (targetNav === 'analytics') {
+      const targetUrl = lastAnalyticsUrlRef.current || '/analytics';
+      const qIdx = targetUrl.indexOf('?');
+      setAnalyticsSearch(qIdx >= 0 ? targetUrl.slice(qIdx) : '');
+      pushPath(targetUrl, { workbench: 'product', nav: 'analytics' });
+    } else {
+      pushPath(buildProductSectionHref(targetNav), { workbench: 'product', nav: targetNav });
+    }
     workspaceScrollRef.current?.scrollTo({ top: 0 });
   }, [productNav, pushPath]);
 
@@ -982,6 +1042,8 @@ export default function App() {
               ? `${activeProject?.name ?? '项目'} · 项目配置`
               : productNav === 'submissions'
               ? `${activeProject?.name ?? '项目'} · 问题收件箱`
+              : productNav === 'analytics'
+                ? `${activeProject?.name ?? '项目'} · 效能复盘`
               : productNav === 'context'
                 ? `${activeProject?.name ?? '项目'} · 项目知识库`
                 : productNav === 'conversations'
@@ -1338,6 +1400,24 @@ export default function App() {
                       {pendingSubmissionsCount}
                     </span>
                   )}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="nav-analytics-btn"
+                  data-nav-leaf="analytics"
+                  aria-current={activeNavLeaf === 'analytics' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('analytics')}
+                  className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+                    activeNavLeaf === 'analytics'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-[#161c28]/50 border border-transparent'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 whitespace-nowrap">
+                    <BarChart3 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    效能复盘
+                  </span>
                 </button>
               </div>
             )}
@@ -1792,6 +1872,21 @@ export default function App() {
                     </span>
                   )}
                 </button>
+
+                <button
+                  type="button"
+                  data-testid="mobile-subnav-analytics"
+                  aria-current={activeNavLeaf === 'analytics' ? 'page' : undefined}
+                  onClick={() => navigateProductNav('analytics')}
+                  className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 duration-0 cursor-pointer ${
+                    activeNavLeaf === 'analytics'
+                      ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                      : 'text-slate-400 bg-[#11161f] border border-[#232c3d]'
+                  }`}
+                >
+                  <BarChart3 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span>效能复盘</span>
+                </button>
               </>
             ) : (
               <>
@@ -1977,6 +2072,15 @@ export default function App() {
                 projects={projects}
                 activeProjectId={activeProjectId}
                 onSelectProject={handleProjectChange}
+              />
+            ) : productNav === 'analytics' ? (
+              <AnalyticsView
+                activeProject={activeProject}
+                projects={projects}
+                locationSearch={analyticsSearch}
+                onSyncUrl={handleSyncAnalyticsUrl}
+                onSelectTask={navigateToTask}
+                onSelectProject={(pid) => setActiveProjectId(pid)}
               />
             ) : loadingProjects && projects.length === 0 ? (
               <div className="py-24 flex items-center justify-center text-slate-400 text-xs gap-2">
