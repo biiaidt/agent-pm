@@ -1,0 +1,113 @@
+{
+  "schema_version": "agent-pm.test-suites/v1",
+  "suites": [
+    {
+      "suite_key": "apm-50-group-chat-pilot",
+      "name": "APM-50 群聊拆条路由薄 Skill 与 AgentPM工作群试点端到端回归套件",
+      "description": "验证参数化群聊拆条路由薄 Skill（<=200行）、AgentPM工作群试点规则与防跨群扩散守卫、5 态端到端路由（单议题/N:M 拆分/续聊复用/关闭摘要重建/Home 零触发）、冷启动重试告警、幂等防重与 Web /conversations 联调。",
+      "enabled": true,
+      "stages": [
+        {
+          "stage_key": "stage-skill-and-e2e-regression",
+          "name": "薄 Skill 约束、自动化 5 态 E2E 与全量回归门禁",
+          "mode": "serial",
+          "failure_policy": "block_immediately",
+          "smoke": true,
+          "cases": [
+            {
+              "case_key": "apm50-skill-and-mock-e2e-gate",
+              "title": "校验 group-chat-router 薄 Skill（<=200行）与 9 项端到端路由回归",
+              "smoke": true,
+              "instructions": "在隔离工作树执行 npm run typecheck && npm run build && npm run test:file -- group-chat-pilot-apm50.test.ts && npm test。",
+              "expected_criteria": {
+                "passed": "SKILL.md <= 200 行、试点文档严守作用域隔离与方案 B、Test Hub JSON 合法导入、scripts/test-group-chat-routing-e2e.mjs 全部 12 项断言通过且全量 npm test 退出码 0。",
+                "failed": "SKILL.md 超 200 行、任一路由/守卫/幂等/重试断言失败、越权改动 uninstaller/scenevoca 或全量测试失败。"
+              },
+              "checkpoints": [
+                {
+                  "checkpoint_key": "cp-thin-skill-line-budget-and-guards",
+                  "title": "薄 Skill <= 200 行且完整覆盖白名单/排除集/阈值/方案B",
+                  "verify_type": "file",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": false,
+                  "expected": "skills/group-chat-router/SKILL.md <= 200 行，包含 bot-group-member-* 白名单、Home Chat/自动化/Worker/gemini-agent-watcher 零触发、N:M 拆条、agentpm-main 归属、总管2号转交与极简回执模板"
+                },
+                {
+                  "checkpoint_key": "cp-e2e-5-scenarios-retry-idempotency",
+                  "title": "5 态路由 + 冷启动重试 1 次告警 + 幂等防重 + Home Chat 422 回归通过",
+                  "verify_type": "command",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": false,
+                  "expected": "scripts/test-group-chat-routing-e2e.mjs --mode mock 输出 ok=true 且 9/9 checks 通过，多议题零串味、同议题复用同 orca_chat_id、关闭重建注入 topic.summary、Home/Manual 返回 422"
+                },
+                {
+                  "checkpoint_key": "cp-scope-isolation-and-full-regression",
+                  "title": "作用域隔离（零改动 uninstaller/scenevoca）与全量测试通过",
+                  "verify_type": "command",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": false,
+                  "expected": "未改动 uninstaller/scenevoca 配置，未改后端 Schema 与 Web 布局，npm run typecheck && npm run build && npm test 退出码 0"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "stage_key": "stage-web-and-live-orca-pilot",
+          "name": "隔离端口 Web /conversations 联调与 Windows 真机 Orca 闭环验真",
+          "mode": "serial",
+          "failure_policy": "block_immediately",
+          "smoke": true,
+          "cases": [
+            {
+              "case_key": "apm50-web-conversations-pilot-ui",
+              "title": "隔离端口 :3297 Playwright 核验 Web /conversations 绑定状态与路由流水",
+              "smoke": true,
+              "instructions": "启动隔离端口 3297（/tmp/apm-50-test-data）并跑完 scripts/test-group-chat-routing-e2e.mjs，使用 Playwright 访问 /conversations 核验多议题绑定卡片、create_new/reuse_active/rebuild_closed 与 failed 告警流水并截图上传。",
+              "expected_criteria": {
+                "passed": "桌面端与详情页清晰展示绑定状态、纯净摘录、路由动作与失败告警，零 console error / pageerror，截图经 upload-artifacts.mjs 上传。",
+                "failed": "页面报错、绑定状态或路由流水未展示、或缺少截图上传证据。"
+              },
+              "checkpoints": [
+                {
+                  "checkpoint_key": "cp-web-conversations-bindings-and-logs",
+                  "title": "Web /conversations 真实呈现多议题绑定卡片与 5 态路由流水",
+                  "verify_type": "ui_state",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": true,
+                  "expected": "展示 active/failed 绑定卡片、create_new_chat/send_existing_chat/rebuild_new_chat 流水及 failed error_message，零页面报错"
+                }
+              ]
+            },
+            {
+              "case_key": "apm50-windows-live-orca-pilot",
+              "title": "Windows 宿主（bot:agentpm-main 本机）真实 Orca --chat new / --chat <id> 闭环实测",
+              "smoke": true,
+              "instructions": "在 agentpm-main 所在 Windows 宿主机对隔离端口执行 node scripts/test-group-chat-routing-e2e.mjs --mode live-orca --url http://127.0.0.1:3297 --token <ORCH_TOKEN> --project agentpm，验证真实 Orca 独立对话创建、续聊命中同一 id、关闭后摘要重建、Home Chat 422 拒绝与测毕自动关闭测试对话。",
+              "expected_criteria": {
+                "passed": "live-orca 模式输出 ok=true，包含两个不同初始 chat_id、续聊命中同一 id、重建产出新 chat_id 且测试对话已关闭。",
+                "warning": "仅在非 Windows 宿主机（受 Orca 跨机安全护栏限制无法 --on 发车）时跳过，需由 Windows 协调器补跑。",
+                "failed": "Windows 本机 live-orca 发车失败、同议题重开新对话、Home Chat 误触发或测毕遗留未关闭测试对话。"
+              },
+              "checkpoints": [
+                {
+                  "checkpoint_key": "cp-windows-live-orca-roundtrip",
+                  "title": "Windows 真机 Orca 双议题新开/续聊/关闭重建/清理全通",
+                  "verify_type": "command",
+                  "execution_mode": "automated",
+                  "required": true,
+                  "evidence_required": true,
+                  "expected": "live-orca 模式输出 ok=true，包含两个不同初始 chat_id、续聊命中同一 id、重建产出新 chat_id 且测试对话已关闭"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
