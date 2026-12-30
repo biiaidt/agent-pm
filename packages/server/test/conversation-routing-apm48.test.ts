@@ -1065,6 +1065,12 @@ import fs from 'node:fs';
 const stateFile = ${JSON.stringify(stateFile)};
 const callsLogFile = ${JSON.stringify(callsLogFile)};
 const args = process.argv.slice(2);
+if (args[0] === 'bot' && args[1] === 'chats') {
+  const botIdx = args.indexOf('--bot');
+  const botName = botIdx >= 0 ? args[botIdx + 1] : '';
+  console.log(JSON.stringify({ id: 'mock-chats', ok: true, result: { bot: botName, chats: [] } }));
+  process.exit(0);
+}
 const stdin = fs.readFileSync(0, 'utf8');
 const state = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : { mode: 'ok', count: 0 };
 state.count = (state.count || 0) + 1;

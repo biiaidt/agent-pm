@@ -215,4 +215,162 @@ describe('APM-50 group-chat-router thin skill, pilot rollout & E2E gate', () => 
     assert.equal(parsed.target_bot, 'agentpm-main');
     assert.equal(parsed.total_checks, 12);
   });
+
+  it('Regression: resolves orca_chat_id via polled `bot chats` when Orca send returns only {ok,result:{messageId,next}} and avoids [[double]] brackets', async () => {
+    const routeCli = path.join(REPO_ROOT, 'skills', 'agent-pm', 'scripts', 'route-group-chat.mjs');
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm50-delayed-orca-'));
+    const stateFile = path.join(mockDir, 'state.json');
+    const mockBin = path.join(mockDir, 'mock-orca-delayed.mjs');
+
+    try {
+      fs.writeFileSync(
+        stateFile,
+        JSON.stringify({
+          postSendPolls: 0,
+          sentSubjects: [],
+          pendingChat: null,
+          chats: [
+            { id: 'home-id', title: 'Home', lastActivityAt: 1000, home: true, closed: false },
+            {
+              id: 'bot-group-member-e67b4b8b-4115-4ed9-b54b-ee166a9d89db',
+              title: 'AgentPM工作群',
+              lastActivityAt: 2000,
+              home: false,
+              closed: false,
+            },
+            {
+              id: 'old-same-title-id',
+              title: '[APM-50 延时测试] 独立对话标题',
+              lastActivityAt: 3000,
+              home: false,
+              closed: false,
+            },
+          ],
+        }),
+        'utf8',
+      );
+
+      fs.writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+import fs from 'node:fs';
+const statePath = process.env.DELAYED_ORCA_STATE;
+const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+const argv = process.argv.slice(2);
+const getFlag = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : ''; };
+
+if (argv[0] === 'bot' && argv[1] === 'chats') {
+  const includeAll = argv.includes('--all');
+  if (!includeAll && state.pendingChat) {
+    state.postSendPolls += 1;
+    // Simulate delayed appearance: only materialize the new chat on the 2nd post-send poll
+    if (state.postSendPolls >= 2) {
+      state.chats.push(state.pendingChat);
+      state.pendingChat = null;
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+  }
+  const chats = state.chats.filter((c) => includeAll || !c.closed);
+  console.log(JSON.stringify({ id: 'poll-req', ok: true, result: { bot: getFlag('--bot'), chats } }));
+  process.exit(0);
+}
+
+const subject = getFlag('--subject');
+state.sentSubjects.push(subject);
+state.pendingChat = {
+  id: 'fresh-real-orca-chat-999',
+  title: subject,
+  lastActivityAt: 999999,
+  home: false,
+  closed: false,
+};
+fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+console.log(JSON.stringify({ ok: true, result: { messageId: 'msg_real_shape_001', next: 'Delivered.' } }));
+`,
+        { mode: 0o755 },
+      );
+
+      const res = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+        execFile(
+          process.execPath,
+          [
+            routeCli,
+            'route',
+            '-p',
+            'agentpm',
+            '--url',
+            baseUrl,
+            '--token',
+            orchestratorToken,
+            '--source',
+            'group',
+            '--group-id',
+            'bot-group-member-e67b4b8b-4115-4ed9-b54b-ee166a9d89db',
+            '--message-id',
+            `delayed-poll-${Date.now()}`,
+            '--orca-bin',
+            mockBin,
+            '--retry-delay-ms',
+            '15',
+            '--json',
+            '--payload',
+            JSON.stringify({
+              sender: '老板',
+              items: [
+                {
+                  title: '[APM-50 延时测试] 独立对话标题',
+                  category: 'discussion',
+                  summary: '验证 Orca 无 chatId 返回时通过 bot chats 轮询解析新 ID',
+                  excerpt: '测试延迟 1 次轮询后才出现的独立对话绑定回写',
+                },
+              ],
+            }),
+          ],
+          { timeout: 20_000, env: { ...process.env, DELAYED_ORCA_STATE: stateFile } },
+          (err, stdout, stderr) => {
+            const code =
+              err && typeof (err as NodeJS.ErrnoException & { code?: number }).code === 'number'
+                ? Number((err as NodeJS.ErrnoException & { code?: number }).code)
+                : err
+                  ? 1
+                  : 0;
+            resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+          },
+        );
+      });
+
+      assert.equal(res.code, 0, `route CLI failed: ${res.stderr}`);
+      const out = JSON.parse(res.stdout);
+      assert.equal(out.ok, true);
+      assert.equal(out.sent_count, 1);
+      assert.equal(
+        out.routes[0].orca_chat_id,
+        'fresh-real-orca-chat-999',
+        'Must resolve fresh chatId (not old-same-title-id, home-id, or group seat)',
+      );
+
+      const finalState = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      assert.equal(finalState.postSendPolls, 2, 'Should have polled twice until new chat appeared');
+      assert.equal(
+        finalState.sentSubjects[0],
+        '[APM-50 延时测试] 独立对话标题',
+        'Must NOT double-wrap bracketed title into [[...]]',
+      );
+
+      // Verify persisted binding in AgentPM DB matches resolved chat_id & clean chat_title
+      const bindRes = await instance.app.request(
+        `http://localhost/api/projects/agentpm/conversations/topics/${encodeURIComponent(out.routes[0].topic_id)}/binding`,
+        {
+          headers: { Authorization: `Bearer ${orchestratorToken}` },
+        },
+      );
+      assert.equal(bindRes.status, 200);
+      const binding = (await bindRes.json()) as any;
+      assert.equal(binding.orca_chat_id, 'fresh-real-orca-chat-999');
+      assert.equal(binding.chat_status, 'active');
+      assert.equal(binding.chat_title, '[APM-50 延时测试] 独立对话标题');
+    } finally {
+      fs.rmSync(mockDir, { recursive: true, force: true });
+    }
+  });
 });

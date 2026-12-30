@@ -116,16 +116,34 @@ function runRouteCli(args, { envExtra = {} } = {}) {
   return { code, stdout, stderr, parsed };
 }
 
-function createMockOrcaScript(tmpDir) {
+function createMockOrcaScript(tmpDir, groupId) {
   const statePath = path.join(tmpDir, 'mock-orca-state.json');
   const scriptPath = path.join(tmpDir, 'mock-orca.mjs');
   fs.writeFileSync(
     statePath,
     JSON.stringify({
       seq: 0,
+      msgSeq: 0,
       calls: [],
+      botChatsCalls: 0,
       coldStartFailedOnce: false,
       closedChats: [],
+      chats: [
+        {
+          id: 'home-chat-seed-000',
+          title: 'Home',
+          lastActivityAt: 1700000000000,
+          home: true,
+          closed: false,
+        },
+        {
+          id: groupId,
+          title: 'AgentPM工作群',
+          lastActivityAt: 1700000001000,
+          home: false,
+          closed: false,
+        },
+      ],
     }),
     'utf8',
   );
@@ -140,6 +158,21 @@ const getFlag = (name) => {
   const idx = argv.indexOf(name);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : '';
 };
+
+// Support real Orca subcommand: orca bot chats --bot <name> [--all] --json
+if (argv[0] === 'bot' && argv[1] === 'chats') {
+  state.botChatsCalls = (state.botChatsCalls || 0) + 1;
+  const botName = getFlag('--bot') || 'agentpm-main';
+  const includeAll = argv.includes('--all');
+  const chats = (state.chats || []).filter((c) => includeAll || !c.closed);
+  fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
+  console.log(JSON.stringify({
+    id: 'mock-chats-req-' + state.botChatsCalls,
+    ok: true,
+    result: { bot: botName, chats },
+  }));
+  process.exit(0);
+}
 
 const to = getFlag('--to');
 const type = getFlag('--type');
@@ -169,13 +202,32 @@ if (chat !== 'new' && state.closedChats.includes(chat)) {
 }
 
 let chatId = chat;
+const nowMs = Date.now() + state.seq;
 if (chat === 'new') {
   state.seq += 1;
   chatId = 'orca-chat-apm50-' + String(state.seq).padStart(3, '0');
+  state.chats.push({
+    id: chatId,
+    title: subject,
+    lastActivityAt: nowMs,
+    home: false,
+    closed: false,
+  });
+} else {
+  const existing = (state.chats || []).find((c) => c.id === chatId);
+  if (existing) existing.lastActivityAt = nowMs;
 }
 
+state.msgSeq = (state.msgSeq || 0) + 1;
 fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
-console.log(JSON.stringify({ ok: true, chat_id: chatId, to, type, subject }));
+// Emit exact real Orca v1.4.324 response shape WITHOUT chatId/orca_chat_id
+console.log(JSON.stringify({
+  ok: true,
+  result: {
+    messageId: 'msg_mock_' + String(state.msgSeq).padStart(4, '0'),
+    next: 'Delivered.',
+  },
+}));
 `;
   fs.writeFileSync(scriptPath, source, { mode: 0o755 });
   return { statePath, scriptPath };
@@ -190,12 +242,16 @@ function markMockChatClosed(statePath, chatId) {
   if (!state.closedChats.includes(chatId)) {
     state.closedChats.push(chatId);
   }
+  const existing = (state.chats || []).find((c) => c.id === chatId);
+  if (existing) {
+    existing.closed = true;
+  }
   fs.writeFileSync(statePath, JSON.stringify(state, null, 2), 'utf8');
 }
 
 async function runMockE2E(opts, baseUrl, targetBot) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apm-50-e2e-'));
-  const { statePath, scriptPath } = createMockOrcaScript(tmpDir);
+  const { statePath, scriptPath } = createMockOrcaScript(tmpDir, opts.groupId);
   const runTag = `apm50-${Date.now()}`;
   const results = [];
 
@@ -307,7 +363,7 @@ async function runMockE2E(opts, baseUrl, targetBot) {
           raw_content: mixedRaw,
           items: [
             {
-              title: '导出接口增加按状态筛选 CSV',
+              title: '[APM-50 试点] 导出接口增加按状态筛选 CSV',
               category: 'requirement',
               summary: '支持按议题状态筛选并导出 CSV 报表',
               excerpt: `请支持 ${topicAToken} 按状态导出 CSV 报表`,
@@ -340,6 +396,12 @@ async function runMockE2E(opts, baseUrl, targetBot) {
     const callB = callsAfterMulti[callsAfterMulti.length - 1];
     assert.equal(callA.chat, 'new');
     assert.equal(callB.chat, 'new');
+    assert.equal(
+      callA.subject,
+      '[APM-50 试点] 导出接口增加按状态筛选 CSV',
+      'Bracket-tagged title must NOT be double-wrapped as [[...]]',
+    );
+    assert.ok(!callA.subject.startsWith('[['), 'Subject must never start with double brackets');
     assert.ok(callA.body.includes(topicAToken), 'Topic A chat must receive Topic A excerpt');
     assert.ok(!callA.body.includes(topicBToken), 'Topic A chat must NOT leak Topic B text');
     assert.ok(callB.body.includes(topicBToken), 'Topic B chat must receive Topic B excerpt');

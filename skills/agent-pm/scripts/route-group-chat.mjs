@@ -642,6 +642,172 @@ function invokeOrcaSend({ orcaBin, orcaType, orcaFrom, targetBot, chatTarget, su
   };
 }
 
+function normalizeChatSubject(rawChatTitle, fallbackTopicTitle) {
+  const candidate = String(rawChatTitle || '').trim();
+  if (candidate) {
+    // Avoid double brackets when server wrapped a bracket-tagged title (e.g. "[[APM-50] Foo]" -> "[APM-50] Foo")
+    if (candidate.startsWith('[[') && candidate.endsWith(']')) {
+      const inner = candidate.slice(1, -1).trim();
+      if (inner.startsWith('[') && inner.includes(']')) {
+        return inner;
+      }
+    }
+    return candidate;
+  }
+  const fallback = String(fallbackTopicTitle || 'group-topic').trim() || 'group-topic';
+  if (fallback.startsWith('[')) {
+    return fallback;
+  }
+  return `[${fallback}]`;
+}
+
+function normalizeTitleForMatch(rawTitle) {
+  let s = String(rawTitle || '').trim().replace(/\s+/g, ' ');
+  if (s.startsWith('[') && s.endsWith(']') && s.length > 2) {
+    const inner = s.slice(1, -1).trim();
+    if (inner) s = inner;
+  }
+  return s.toLowerCase();
+}
+
+function parseBotChatsOutput(stdout) {
+  const raw = String(stdout || '').trim();
+  if (!raw) return { ok: false, chats: [] };
+
+  const candidates = [raw];
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1) {
+    candidates.push(lines[lines.length - 1]);
+  }
+
+  for (const cand of candidates) {
+    try {
+      const obj = JSON.parse(cand);
+      if (!obj || typeof obj !== 'object') continue;
+      if (obj.ok === false) return { ok: false, chats: [] };
+      const list = Array.isArray(obj.result?.chats)
+        ? obj.result.chats
+        : Array.isArray(obj.chats)
+          ? obj.chats
+          : Array.isArray(obj.data?.chats)
+            ? obj.data.chats
+            : null;
+      if (!list) continue;
+      const chats = list
+        .map((c) => ({
+          id: String(c?.id || c?.chat_id || c?.chatId || '').trim(),
+          title: String(c?.title || c?.subject || '').trim(),
+          lastActivityAt: Number(c?.lastActivityAt ?? c?.last_activity_at ?? 0) || 0,
+          home: Boolean(c?.home),
+          closed: Boolean(c?.closed),
+        }))
+        .filter((c) => Boolean(c.id));
+      return { ok: true, chats };
+    } catch {
+      // keep trying
+    }
+  }
+  return { ok: false, chats: [] };
+}
+
+function invokeOrcaBotChats({ orcaBin, targetBot, includeAll = false, timeoutMs }) {
+  const args = ['bot', 'chats', '--bot', targetBot];
+  if (includeAll) args.push('--all');
+  args.push('--json');
+
+  const isJsScript = /\.(mjs|cjs|js)$/i.test(orcaBin);
+  const cmd = isJsScript ? process.execPath : orcaBin;
+  const finalArgs = isJsScript ? [orcaBin, ...args] : args;
+
+  const proc = spawnSync(cmd, finalArgs, {
+    encoding: 'utf8',
+    timeout: Math.min(timeoutMs, 15_000),
+    windowsHide: true,
+  });
+
+  if (proc.error || proc.status !== 0) {
+    return { ok: false, chats: [] };
+  }
+  return parseBotChatsOutput(String(proc.stdout || ''));
+}
+
+function pickCreatedChatId(chats, { subject, preExistingIds, snapshotKnown }) {
+  const eligible = chats
+    .filter((c) => !c.closed && !c.home && !c.id.startsWith('bot-group-member-'))
+    .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+
+  if (eligible.length === 0) return { chatId: null, matchTier: null };
+
+  const trimmedSubject = String(subject || '').trim();
+  const normSubject = normalizeTitleForMatch(trimmedSubject);
+  const fresh = snapshotKnown ? eligible.filter((c) => !preExistingIds.has(c.id)) : [];
+
+  // 1. Exact title match among brand-new chats not present in pre-send snapshot
+  const exactFresh = fresh.find((c) => c.title === trimmedSubject);
+  if (exactFresh) return { chatId: exactFresh.id, matchTier: 'fresh_exact_title' };
+
+  // 2. Normalized title match among brand-new chats
+  const normFresh = fresh.find((c) => normalizeTitleForMatch(c.title) === normSubject);
+  if (normFresh) return { chatId: normFresh.id, matchTier: 'fresh_normalized_title' };
+
+  // 3. Prefix/truncation match among brand-new chats
+  if (normSubject.length >= 8) {
+    const prefixFresh = fresh.find((c) => {
+      const nt = normalizeTitleForMatch(c.title);
+      return nt.length >= 8 && (normSubject.startsWith(nt) || nt.startsWith(normSubject.slice(0, 32)));
+    });
+    if (prefixFresh) return { chatId: prefixFresh.id, matchTier: 'fresh_prefix_title' };
+  }
+
+  // 4. Unambiguous single brand-new chat created since pre-send snapshot
+  if (snapshotKnown && fresh.length === 1) {
+    return { chatId: fresh[0].id, matchTier: 'fresh_single_new' };
+  }
+
+  // 5. Fallback when pre-send snapshot was unavailable: exact or normalized title match sorted by latest activity
+  if (!snapshotKnown) {
+    const exactAny = eligible.find((c) => c.title === trimmedSubject);
+    if (exactAny) return { chatId: exactAny.id, matchTier: 'fallback_exact_title' };
+    const normAny = eligible.find((c) => normalizeTitleForMatch(c.title) === normSubject);
+    if (normAny) return { chatId: normAny.id, matchTier: 'fallback_normalized_title' };
+  }
+
+  return { chatId: null, matchTier: null };
+}
+
+async function resolveCreatedChatIdViaBotChats({
+  orcaBin,
+  targetBot,
+  subject,
+  preExistingIds,
+  snapshotKnown,
+  timeoutMs,
+  lookupDelayMs = 250,
+  maxAttempts = 3,
+}) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (attempt > 1) {
+      await sleep(lookupDelayMs);
+    }
+    const res = invokeOrcaBotChats({
+      orcaBin,
+      targetBot,
+      includeAll: false,
+      timeoutMs,
+    });
+    if (!res.ok) continue;
+    const picked = pickCreatedChatId(res.chats, {
+      subject,
+      preExistingIds,
+      snapshotKnown,
+    });
+    if (picked.chatId) {
+      return { chatId: picked.chatId, matchTier: picked.matchTier, attempts: attempt };
+    }
+  }
+  return { chatId: null, matchTier: null, attempts: maxAttempts };
+}
+
 function isClosedChatError(res) {
   const combined = `${res.stderr || ''}\n${res.stdout || ''}`;
   return CLOSED_CHAT_ERROR_RE.test(combined);
@@ -750,7 +916,7 @@ async function cmdRoute(opts) {
                 '--chat',
                 r.action === 'send_existing_chat' && r.orca_chat_id ? r.orca_chat_id : 'new',
                 '--subject',
-                r.chat_title || `[${r.topic_title || 'topic'}]`,
+                normalizeChatSubject(r.chat_title, r.topic_title || 'topic'),
                 '--body-file',
                 '-',
                 '--json',
@@ -795,9 +961,23 @@ async function cmdRoute(opts) {
       continue;
     }
 
-    const chatTitle = item.chat_title || `[${item.topic_title || 'group-topic'}]`;
+    const chatTitle = normalizeChatSubject(item.chat_title, item.topic_title || 'group-topic');
     const isExisting = item.action === 'send_existing_chat' && Boolean(item.orca_chat_id);
     const initialChatTarget = isExisting ? item.orca_chat_id : 'new';
+    const lookupDelayMs = Math.min(Math.max(opts.retryDelayMs, 20), 250);
+
+    // Snapshot existing chats before `send --chat new` so we can resolve the newly created chatId
+    // when Orca returns only `{ ok: true, result: { messageId, next } }`.
+    const initialPreSnap = !isExisting
+      ? invokeOrcaBotChats({
+          orcaBin,
+          targetBot: item.target_bot,
+          includeAll: true,
+          timeoutMs: opts.timeoutMs,
+        })
+      : { ok: false, chats: [] };
+    const initialPreIds = new Set(initialPreSnap.chats.map((c) => c.id));
+    if (item.orca_chat_id) initialPreIds.add(item.orca_chat_id);
 
     let dispatchResult = await dispatchWithRetry(
       {
@@ -816,6 +996,23 @@ async function cmdRoute(opts) {
     let totalRetries = dispatchResult.retryCount;
     let rebuiltMidFlight = false;
     let boundChatId = isExisting ? item.orca_chat_id : dispatchResult.res.chatId;
+    let chatIdResolvedVia = boundChatId ? (isExisting ? 'existing_binding' : 'send_response') : null;
+
+    if (dispatchResult.ok && !isExisting && !boundChatId) {
+      const resolved = await resolveCreatedChatIdViaBotChats({
+        orcaBin,
+        targetBot: item.target_bot,
+        subject: chatTitle,
+        preExistingIds: initialPreIds,
+        snapshotKnown: initialPreSnap.ok,
+        timeoutMs: opts.timeoutMs,
+        lookupDelayMs,
+      });
+      if (resolved.chatId) {
+        boundChatId = resolved.chatId;
+        chatIdResolvedVia = `bot_chats_lookup:${resolved.matchTier}`;
+      }
+    }
 
     // Self-heal mid-flight: if an active bound chat was closed on Orca's side, mark closed & rebuild with concise topic.summary
     if (!dispatchResult.ok && isExisting && dispatchResult.closedChatDetected) {
@@ -834,6 +1031,15 @@ async function cmdRoute(opts) {
         );
       }
 
+      const rebuildPreSnap = invokeOrcaBotChats({
+        orcaBin,
+        targetBot: item.target_bot,
+        includeAll: true,
+        timeoutMs: opts.timeoutMs,
+      });
+      const rebuildPreIds = new Set(rebuildPreSnap.chats.map((c) => c.id));
+      if (item.orca_chat_id) rebuildPreIds.add(item.orca_chat_id);
+
       const rebuildBody = buildMidFlightRebuildBody(item, item.orca_chat_id);
       const rebuildResult = await dispatchWithRetry(
         {
@@ -851,6 +1057,23 @@ async function cmdRoute(opts) {
       totalRetries += 1 + rebuildResult.retryCount;
       dispatchResult = rebuildResult;
       boundChatId = rebuildResult.res.chatId;
+      chatIdResolvedVia = boundChatId ? 'send_response' : null;
+
+      if (rebuildResult.ok && !boundChatId) {
+        const resolved = await resolveCreatedChatIdViaBotChats({
+          orcaBin,
+          targetBot: item.target_bot,
+          subject: chatTitle,
+          preExistingIds: rebuildPreIds,
+          snapshotKnown: rebuildPreSnap.ok,
+          timeoutMs: opts.timeoutMs,
+          lookupDelayMs,
+        });
+        if (resolved.chatId) {
+          boundChatId = resolved.chatId;
+          chatIdResolvedVia = `bot_chats_lookup:${resolved.matchTier}`;
+        }
+      }
     }
 
     if (dispatchResult.ok) {
@@ -868,6 +1091,7 @@ async function cmdRoute(opts) {
             receipt: {
               dispatched_via: path.basename(orcaBin),
               rebuilt_mid_flight: rebuiltMidFlight,
+              ...(chatIdResolvedVia ? { chat_id_resolved_via: chatIdResolvedVia } : {}),
               ...(rebuiltMidFlight && item.orca_chat_id
                 ? { rebuilt_from_chat_id: item.orca_chat_id }
                 : {}),
