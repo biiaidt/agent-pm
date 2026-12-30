@@ -1097,7 +1097,7 @@ describe('agent-pm server API & MCP', () => {
     });
     assert.equal(init.result.serverInfo.name, 'agent-pm');
 
-    // tools/list -> verify all 70 tools (67 prior + 3 APM-46 conversation archive tools)
+    // tools/list -> verify all 74 tools (70 prior + 4 APM-48 group chat routing tools)
     const toolsList = await mcpCall(env.orchestratorToken, {
       jsonrpc: '2.0',
       id: 2,
@@ -1142,6 +1142,7 @@ describe('agent-pm server API & MCP', () => {
       'heartbeat_workflow_pipeline',
       'import_test_suites',
       'link_test_execution_task',
+      'list_conversation_routes',
       'list_global_skills',
       'list_projects',
       'list_skill_distillation_candidates',
@@ -1149,10 +1150,13 @@ describe('agent-pm server API & MCP', () => {
       'list_test_runs',
       'list_test_suites',
       'list_workflow_pipelines',
+      'manage_conversation_topic_binding',
       'pause_test_execution_for_human',
+      'plan_group_conversation_route',
       'preview_derived_suite',
       'propose_knowledge_entry',
       'raise_andon',
+      'record_conversation_route_result',
       'record_measurement_checks',
       'record_submission_repro_attempt',
       'recover_stale_run',

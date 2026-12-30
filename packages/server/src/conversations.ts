@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   BatchIngestConversationMessagesSchema,
   CONVERSATION_DEFAULT_CONTEXT_WINDOW,
+  CONVERSATION_HANDOFF_SUMMARY_MAX_CHARS,
   CONVERSATION_MAX_CONTEXT_WINDOW,
   CONVERSATION_MESSAGE_SOURCES,
   CONVERSATION_TOPIC_CATEGORIES,
@@ -9,12 +10,17 @@ import {
   ConvertTopicToTicketSchema,
   GetConversationTopicQuerySchema,
   ListConversationMessagesQuerySchema,
+  ListConversationRoutesQuerySchema,
   ListConversationTopicsQuerySchema,
+  ManageTopicChatBindingSchema,
+  PlanGroupConversationRouteSchema,
   PromoteTopicToKnowledgeSchema,
+  RecordConversationRouteResultSchema,
   SearchProjectConversationsQuerySchema,
   UpdateConversationTopicStatusSchema,
   UpsertConversationTopicSchema,
   buildKnowledgeSnippet,
+  defaultProjectMainBot,
   deriveConversationSummaryPreview,
   deriveOneLiner,
   escapeFts5TrigramPhrase,
@@ -27,11 +33,17 @@ import {
   redactBody,
   type BatchIngestConversationMessagesResponse,
   type ConversationArchiveStatusDTO,
+  type ConversationChatStatus,
   type ConversationMessageContextWindowDTO,
   type ConversationMessageDTO,
   type ConversationMessageSnippetDTO,
   type ConversationMessageSource,
+  type ConversationRouteAction,
+  type ConversationRouteLogDTO,
+  type ConversationRouteScenario,
+  type ConversationRouteStatus,
   type ConversationTopicCategory,
+  type ConversationTopicChatBindingDTO,
   type ConversationTopicDetailDTO,
   type ConversationTopicLinkedMessageDTO,
   type ConversationTopicRevisionAction,
@@ -40,7 +52,10 @@ import {
   type ConversationTopicSummaryDTO,
   type KnowledgeKind,
   type KnowledgeProposalDTO,
+  type ListConversationRoutesResponse,
   type ListConversationTopicsResponse,
+  type PlanGroupConversationRouteResponse,
+  type PlannedConversationRouteItemDTO,
   type RedactionReason,
   type SearchProjectConversationsResponse,
   type TaskDTO,
@@ -55,9 +70,56 @@ type Row = Record<string, unknown>;
 
 const STANDALONE_BEARER_PATTERN = /\b(Bearer)\s+(?!\[redacted\])([A-Za-z0-9._~+/=-]{8,})/gi;
 const MAX_CONVERSATION_TEXT_REDACT_LEN = 100_000;
+const LIGHT_SKIP_DEDUPE_KEY = '__light_skip__';
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function nullableString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const s = String(value);
+  return s.length > 0 ? s : null;
+}
+
+function formatDefaultChatTitle(topicTitle: string): string {
+  const clean = topicTitle.trim();
+  if (clean.startsWith('[') && clean.endsWith(']')) {
+    return clean.slice(0, 240);
+  }
+  return `[${clean}]`.slice(0, 240);
+}
+
+function buildConciseHandoffSummary(summary: string, fallbackTitle: string): string {
+  const text = summary.trim() || fallbackTitle.trim();
+  if (text.length <= CONVERSATION_HANDOFF_SUMMARY_MAX_CHARS) {
+    return text;
+  }
+  return `${text.slice(0, CONVERSATION_HANDOFF_SUMMARY_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+function formatPureExcerptDispatchBody(params: {
+  excerpt: string;
+  sender?: string;
+}): string {
+  return params.sender ? `[群聊拆条｜${params.sender}] ${params.excerpt}` : params.excerpt;
+}
+
+function formatRebuildDispatchBody(params: {
+  topicTitle: string;
+  handoffSummary: string;
+  excerpt: string;
+  sender?: string;
+  previousChatId?: string | null;
+}): string {
+  const header = params.previousChatId
+    ? `[议题续聊摘要重建｜原会话 ${params.previousChatId} 已关闭/失效]`
+    : `[议题上下文摘要｜${params.topicTitle}]`;
+  const currentLine = formatPureExcerptDispatchBody({
+    excerpt: params.excerpt,
+    sender: params.sender,
+  });
+  return `${header}\n历史摘要：${params.handoffSummary}\n\n最新进展：\n${currentLine}`;
 }
 
 function dedupeTags(tags: readonly string[]): string[] {
@@ -344,6 +406,14 @@ export class ConversationsService {
           : String(row.linked_knowledge_proposal_id),
       message_count: agg?.message_count ?? 0,
       sources: agg?.sources ?? [],
+      target_bot: nullableString(row.target_bot),
+      orca_chat_id: nullableString(row.orca_chat_id),
+      chat_title: nullableString(row.chat_title),
+      chat_status: nullableString(row.chat_status) as ConversationChatStatus | null,
+      source_group_id: nullableString(row.source_group_id),
+      chat_bound_at: nullableString(row.chat_bound_at),
+      chat_closed_at: nullableString(row.chat_closed_at),
+      last_routed_at: nullableString(row.last_routed_at),
       ...(snippet !== undefined ? { snippet } : {}),
       ...(searchMeta?.matchedFields && searchMeta.matchedFields.length > 0
         ? { matched_fields: searchMeta.matchedFields }
@@ -1058,6 +1128,7 @@ export class ConversationsService {
       const r = item.row;
       if (q.category && String(r.category) !== q.category) return false;
       if (q.status && String(r.status) !== q.status) return false;
+      if (q.chat_status && String(r.chat_status ?? '') !== q.chat_status) return false;
       if (q.since && String(r.updated_at) < q.since) return false;
       if (q.until && String(r.updated_at) > q.until) return false;
       if (q.source) {
@@ -1176,6 +1247,7 @@ export class ConversationsService {
           query: q.query,
           category: q.category,
           status: q.status,
+          chat_status: q.chat_status,
           source: q.source,
           limit,
           offset,
@@ -1200,6 +1272,10 @@ export class ConversationsService {
     if (q.status) {
       whereParts.push('t.status = ?');
       params.push(q.status);
+    }
+    if (q.chat_status) {
+      whereParts.push('t.chat_status = ?');
+      params.push(q.chat_status);
     }
     if (q.source) {
       whereParts.push(
@@ -1326,6 +1402,19 @@ export class ConversationsService {
       );
     }
 
+    let routes: ConversationRouteLogDTO[] | undefined;
+    if (q.include_routes) {
+      const routeRows = this.db
+        .prepare(
+          `SELECT * FROM conversation_route_logs
+           WHERE topic_id = ? AND project_id = ?
+           ORDER BY created_at DESC, id DESC
+           LIMIT 50`,
+        )
+        .all(topicId, projectId) as Row[];
+      routes = routeRows.map((r) => this.toRouteLogDTO(r));
+    }
+
     return {
       ...summaryDto,
       summary: String(topicRow.summary),
@@ -1335,6 +1424,7 @@ export class ConversationsService {
       messages,
       revisions,
       ...(contextWindow !== undefined ? { context_window: contextWindow } : {}),
+      ...(routes !== undefined ? { routes } : {}),
     };
   }
 
@@ -1402,6 +1492,26 @@ export class ConversationsService {
         const linkedTaskKeys = normalizeSourceTaskKeys(data.linked_task_keys);
         const status: ConversationTopicStatus =
           data.status ?? (linkedTaskKeys.length > 0 ? 'ticketed' : 'open');
+
+        let cleanChatTitle: string | null = null;
+        if (data.chat_title) {
+          const sanitized = sanitizeConversationText(data.chat_title, { maxLength: 240 });
+          for (const r of sanitized.reasons) reasonsSet.add(r);
+          cleanChatTitle = sanitized.text;
+        }
+        const initialOrcaChatId = data.orca_chat_id ?? null;
+        const initialChatStatus: ConversationChatStatus | null =
+          data.chat_status ?? (initialOrcaChatId ? 'active' : null);
+        const initialTargetBot =
+          data.target_bot ??
+          (initialOrcaChatId || initialChatStatus ? defaultProjectMainBot(projectId) : null);
+        const initialSourceGroupId = data.source_group_id ?? null;
+        const initialChatBoundAt =
+          initialOrcaChatId && initialChatStatus === 'active' ? now : null;
+        const initialChatClosedAt = initialChatStatus === 'closed' ? now : null;
+        const resolvedChatTitle =
+          cleanChatTitle ?? (initialOrcaChatId ? formatDefaultChatTitle(cleanTitle.text) : null);
+
         const redactionReasons = Array.from(reasonsSet);
 
         this.db
@@ -1409,9 +1519,11 @@ export class ConversationsService {
             `INSERT INTO conversation_topics
               (id, project_id, category, title, summary, status, version, tags_json,
                linked_task_keys_json, linked_knowledge_proposal_id, redaction_reasons_json,
+               target_bot, orca_chat_id, chat_title, chat_status, source_group_id,
+               chat_bound_at, chat_closed_at, last_routed_at,
                created_by_role, created_by_name, updated_by_role, updated_by_name,
                created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             targetTopicId,
@@ -1423,6 +1535,13 @@ export class ConversationsService {
             JSON.stringify(tags),
             JSON.stringify(linkedTaskKeys),
             JSON.stringify(redactionReasons),
+            initialTargetBot,
+            initialOrcaChatId,
+            resolvedChatTitle,
+            initialChatStatus,
+            initialSourceGroupId,
+            initialChatBoundAt,
+            initialChatClosedAt,
             actor.role,
             actor.name,
             actor.role,
@@ -1519,6 +1638,54 @@ export class ConversationsService {
         const nextStatus = (data.status ?? String(existing.status)) as ConversationTopicStatus;
         const nextVersion = Number(existing.version) + 1;
 
+        let nextTargetBot = nullableString(existing.target_bot);
+        if (data.target_bot !== undefined) {
+          nextTargetBot = data.target_bot;
+        }
+        let nextOrcaChatId = nullableString(existing.orca_chat_id);
+        const prevOrcaChatId = nextOrcaChatId;
+        if (data.orca_chat_id !== undefined) {
+          nextOrcaChatId = data.orca_chat_id;
+        }
+        let nextChatTitle = nullableString(existing.chat_title);
+        if (data.chat_title !== undefined) {
+          if (data.chat_title === null) {
+            nextChatTitle = null;
+          } else {
+            const sanitized = sanitizeConversationText(data.chat_title, { maxLength: 240 });
+            for (const r of sanitized.reasons) reasonsSet.add(r);
+            nextChatTitle = sanitized.text;
+          }
+        }
+        let nextChatStatus = nullableString(existing.chat_status) as ConversationChatStatus | null;
+        if (data.chat_status !== undefined) {
+          nextChatStatus = data.chat_status;
+        } else if (data.orca_chat_id && data.orca_chat_id !== prevOrcaChatId) {
+          nextChatStatus = 'active';
+        }
+        let nextSourceGroupId = nullableString(existing.source_group_id);
+        if (data.source_group_id !== undefined) {
+          nextSourceGroupId = data.source_group_id;
+        }
+        let nextChatBoundAt = nullableString(existing.chat_bound_at);
+        let nextChatClosedAt = nullableString(existing.chat_closed_at);
+
+        if (nextChatStatus === 'active' && nextOrcaChatId) {
+          if (!nextTargetBot) nextTargetBot = defaultProjectMainBot(projectId);
+          if (!nextChatTitle) nextChatTitle = formatDefaultChatTitle(nextTitle);
+          if (nextOrcaChatId !== prevOrcaChatId || !nextChatBoundAt) {
+            nextChatBoundAt = now;
+          }
+          nextChatClosedAt = null;
+        } else if (nextChatStatus === 'closed') {
+          nextChatClosedAt = nextChatClosedAt ?? now;
+        } else if (nextChatStatus === 'unbound') {
+          if (data.orca_chat_id === undefined) {
+            nextOrcaChatId = null;
+          }
+          nextChatClosedAt = null;
+        }
+
         this.db
           .prepare(
             `UPDATE conversation_topics SET
@@ -1530,6 +1697,13 @@ export class ConversationsService {
                tags_json = ?,
                linked_task_keys_json = ?,
                redaction_reasons_json = ?,
+               target_bot = ?,
+               orca_chat_id = ?,
+               chat_title = ?,
+               chat_status = ?,
+               source_group_id = ?,
+               chat_bound_at = ?,
+               chat_closed_at = ?,
                updated_by_role = ?,
                updated_by_name = ?,
                updated_at = ?
@@ -1544,6 +1718,13 @@ export class ConversationsService {
             JSON.stringify(nextTags),
             JSON.stringify(nextTaskKeys),
             JSON.stringify(Array.from(reasonsSet)),
+            nextTargetBot,
+            nextOrcaChatId,
+            nextChatTitle,
+            nextChatStatus,
+            nextSourceGroupId,
+            nextChatBoundAt,
+            nextChatClosedAt,
             actor.role,
             actor.name,
             now,
@@ -1904,6 +2085,1238 @@ export class ConversationsService {
     return {
       topic: this.getTopicDetail(projectId, topicId, {}, actor),
       proposal,
+    };
+  }
+
+  // --- APM-48: Group Chat Split, Independent Chat Binding & Idempotent Routing ---
+
+  private requireRouteLogRowInProject(projectId: string, routeLogId: string): Row {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM conversation_route_logs
+         WHERE id = ? AND project_id = ?`,
+      )
+      .get(routeLogId, projectId) as Row | undefined;
+    if (!row) {
+      throw new HttpError(
+        404,
+        'CONVERSATION_ROUTE_LOG_NOT_FOUND',
+        `Conversation route log "${routeLogId}" not found in project "${projectId}"`,
+      );
+    }
+    return row;
+  }
+
+  private toTopicChatBindingDTO(row: Row): ConversationTopicChatBindingDTO {
+    return {
+      topic_id: String(row.id),
+      project_id: String(row.project_id),
+      title: String(row.title),
+      topic_status: String(row.status) as ConversationTopicStatus,
+      target_bot: nullableString(row.target_bot),
+      orca_chat_id: nullableString(row.orca_chat_id),
+      chat_title: nullableString(row.chat_title),
+      chat_status: nullableString(row.chat_status) as ConversationChatStatus | null,
+      source_group_id: nullableString(row.source_group_id),
+      chat_bound_at: nullableString(row.chat_bound_at),
+      chat_closed_at: nullableString(row.chat_closed_at),
+      last_routed_at: nullableString(row.last_routed_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private toRouteLogDTO(row: Row): ConversationRouteLogDTO {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      source: String(row.source) as ConversationMessageSource,
+      source_group_id: String(row.source_group_id),
+      source_message_id: String(row.source_message_id),
+      topic_id: nullableString(row.topic_id),
+      scenario: String(row.scenario) as ConversationRouteScenario,
+      action: String(row.action) as ConversationRouteAction,
+      target_bot: String(row.target_bot),
+      orca_chat_id: nullableString(row.orca_chat_id),
+      previous_orca_chat_id: nullableString(row.previous_orca_chat_id),
+      chat_title: nullableString(row.chat_title),
+      excerpt: String(row.excerpt),
+      handoff_summary: nullableString(row.handoff_summary),
+      status: String(row.status) as ConversationRouteStatus,
+      retry_count: Number(row.retry_count ?? 0),
+      error_message: nullableString(row.error_message),
+      receipt: parseJson<Record<string, unknown>>(row.receipt_json, {}),
+      redaction_reasons: mergeRedactionReasons(
+        parseJson<string[]>(row.redaction_reasons_json, []),
+      ),
+      actor_role: String(row.actor_role),
+      actor_name: String(row.actor_name),
+      dispatched_at: nullableString(row.dispatched_at),
+      completed_at: nullableString(row.completed_at),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  getTopicChatBinding(
+    projectId: string,
+    topicId: string,
+    actor: AuthActor,
+  ): ConversationTopicChatBindingDTO {
+    assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    assertProjectAccess(actor, projectId);
+    this.requireProjectExists(projectId);
+    const row = this.requireTopicRowInProject(projectId, topicId);
+    return this.toTopicChatBindingDTO(row);
+  }
+
+  manageTopicChatBinding(
+    projectId: string,
+    topicId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): ConversationTopicChatBindingDTO {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin and orchestrator can manage conversation topic chat bindings',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectExists(projectId);
+
+    const data = parseOrThrow(ManageTopicChatBindingSchema, input);
+    assertNoSecrets(data, 'conversation topic chat binding');
+
+    const now = nowIso();
+    let updatedRow!: Row;
+
+    withImmediateTransaction(this.db, () => {
+      const existing = this.requireTopicRowInProject(projectId, topicId);
+      const reasonsSet = new Set<RedactionReason>(
+        mergeRedactionReasons(parseJson<string[]>(existing.redaction_reasons_json, [])),
+      );
+
+      let nextTargetBot = nullableString(existing.target_bot);
+      let nextOrcaChatId = nullableString(existing.orca_chat_id);
+      const prevOrcaChatId = nextOrcaChatId;
+      let nextChatTitle = nullableString(existing.chat_title);
+      let nextChatStatus = nullableString(existing.chat_status) as ConversationChatStatus | null;
+      let nextSourceGroupId = nullableString(existing.source_group_id);
+      let nextChatBoundAt = nullableString(existing.chat_bound_at);
+      let nextChatClosedAt = nullableString(existing.chat_closed_at);
+
+      if (data.chat_title !== undefined) {
+        if (data.chat_title === null) {
+          nextChatTitle = null;
+        } else {
+          const clean = sanitizeConversationText(data.chat_title, { maxLength: 240 });
+          for (const r of clean.reasons) reasonsSet.add(r);
+          nextChatTitle = clean.text;
+        }
+      }
+      if (data.source_group_id !== undefined) {
+        nextSourceGroupId = data.source_group_id;
+      }
+
+      const cleanReason = data.reason
+        ? sanitizeConversationText(data.reason, { maxLength: 1000 })
+        : null;
+      if (cleanReason) {
+        for (const r of cleanReason.reasons) reasonsSet.add(r);
+      }
+
+      let changeSummary = '';
+      switch (data.action) {
+        case 'bind':
+        case 'rebind': {
+          nextTargetBot = data.target_bot ?? nextTargetBot ?? defaultProjectMainBot(projectId);
+          nextOrcaChatId = data.orca_chat_id!;
+          nextChatTitle = nextChatTitle ?? formatDefaultChatTitle(String(existing.title));
+          nextChatStatus = 'active';
+          nextChatBoundAt = now;
+          nextChatClosedAt = null;
+          changeSummary =
+            cleanReason?.text ||
+            (data.action === 'rebind' && prevOrcaChatId
+              ? `Rebound chat from ${prevOrcaChatId} to ${nextOrcaChatId} (${nextTargetBot})`
+              : `Bound chat ${nextOrcaChatId} (${nextTargetBot})`);
+          break;
+        }
+        case 'unbind': {
+          nextOrcaChatId = null;
+          nextChatStatus = 'unbound';
+          nextChatClosedAt = null;
+          if (data.target_bot !== undefined) nextTargetBot = data.target_bot;
+          changeSummary =
+            cleanReason?.text ||
+            `Unbound chat${prevOrcaChatId ? ` (was ${prevOrcaChatId})` : ''}`;
+          break;
+        }
+        case 'close': {
+          nextChatStatus = 'closed';
+          nextChatClosedAt = now;
+          if (data.target_bot !== undefined) nextTargetBot = data.target_bot;
+          changeSummary =
+            cleanReason?.text ||
+            `Marked chat${prevOrcaChatId ? ` ${prevOrcaChatId}` : ''} as closed`;
+          break;
+        }
+        case 'mark_failed': {
+          nextChatStatus = 'failed';
+          if (data.target_bot !== undefined) nextTargetBot = data.target_bot;
+          changeSummary =
+            cleanReason?.text ||
+            `Marked chat${prevOrcaChatId ? ` ${prevOrcaChatId}` : ''} binding as failed`;
+          break;
+        }
+      }
+
+      const nextVersion = Number(existing.version) + 1;
+      this.db
+        .prepare(
+          `UPDATE conversation_topics SET
+             target_bot = ?,
+             orca_chat_id = ?,
+             chat_title = ?,
+             chat_status = ?,
+             source_group_id = ?,
+             chat_bound_at = ?,
+             chat_closed_at = ?,
+             redaction_reasons_json = ?,
+             version = ?,
+             updated_by_role = ?,
+             updated_by_name = ?,
+             updated_at = ?
+           WHERE id = ? AND project_id = ?`,
+        )
+        .run(
+          nextTargetBot,
+          nextOrcaChatId,
+          nextChatTitle,
+          nextChatStatus,
+          nextSourceGroupId,
+          nextChatBoundAt,
+          nextChatClosedAt,
+          JSON.stringify(Array.from(reasonsSet)),
+          nextVersion,
+          actor.role,
+          actor.name,
+          now,
+          topicId,
+          projectId,
+        );
+
+      updatedRow = this.requireTopicRowInProject(projectId, topicId);
+      this.insertRevisionInTx({
+        topicRow: updatedRow,
+        action: 'status_change',
+        changeSummary,
+        actor,
+        createdAt: now,
+      });
+    });
+
+    return this.toTopicChatBindingDTO(updatedRow);
+  }
+
+  private ensureGroupMessageArchivedInTx(
+    projectId: string,
+    params: {
+      sourceMessageId: string;
+      sourceGroupId: string;
+      sender?: string;
+      rawContent?: string;
+      sentAt?: string;
+      now: string;
+    },
+  ): string | null {
+    const existing = this.db
+      .prepare(
+        `SELECT id FROM conversation_messages
+         WHERE project_id = ? AND external_msg_id = ?
+         LIMIT 1`,
+      )
+      .get(projectId, params.sourceMessageId) as { id: string } | undefined;
+    if (existing) {
+      return String(existing.id);
+    }
+    if (!params.rawContent) {
+      return null;
+    }
+
+    const reasonsSet = new Set<RedactionReason>();
+    const cleanSender = sanitizeConversationText(params.sender || 'group-member', {
+      maxLength: 160,
+    });
+    for (const r of cleanSender.reasons) reasonsSet.add(r);
+    const cleanContent = sanitizeConversationText(params.rawContent);
+    for (const r of cleanContent.reasons) reasonsSet.add(r);
+
+    const autoLabels = extractConversationAutoLabels(cleanContent.text);
+    const msgId = crypto.randomUUID();
+    const sentAt = params.sentAt ?? params.now;
+
+    this.db
+      .prepare(
+        `INSERT INTO conversation_messages
+          (id, project_id, external_msg_id, source, thread_key, sender, content, sent_at,
+           auto_labels_json, metadata_json, redaction_reasons_json, created_at)
+         VALUES (?, ?, ?, 'group', ?, ?, ?, ?, ?, '{}', ?, ?)`,
+      )
+      .run(
+        msgId,
+        projectId,
+        params.sourceMessageId,
+        params.sourceGroupId,
+        cleanSender.text,
+        cleanContent.text,
+        sentAt,
+        JSON.stringify(autoLabels),
+        JSON.stringify(Array.from(reasonsSet)),
+        params.now,
+      );
+
+    this.syncMessageFtsInTx({
+      id: msgId,
+      project_id: projectId,
+      source: 'group',
+      sender: cleanSender.text,
+      content: cleanContent.text,
+      auto_labels_json: JSON.stringify(autoLabels),
+    });
+
+    return msgId;
+  }
+
+  private findOpenOrTicketedTopicByTitleInTx(projectId: string, title: string): Row | undefined {
+    return this.db
+      .prepare(
+        `SELECT * FROM conversation_topics
+         WHERE project_id = ?
+           AND status IN ('open', 'ticketed')
+           AND LOWER(TRIM(title)) = LOWER(TRIM(?))
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .get(projectId, title) as Row | undefined;
+  }
+
+  private toDuplicateNoopPlanItem(existingLogRow: Row): PlannedConversationRouteItemDTO {
+    const dto = this.toRouteLogDTO(existingLogRow);
+    let topicTitle: string | null = null;
+    let topicSummary: string | null = null;
+    if (dto.topic_id) {
+      const tRow = this.db
+        .prepare('SELECT title, summary FROM conversation_topics WHERE id = ? AND project_id = ?')
+        .get(dto.topic_id, dto.project_id) as { title: string; summary: string } | undefined;
+      if (tRow) {
+        topicTitle = String(tRow.title);
+        topicSummary = String(tRow.summary);
+      }
+    }
+    return {
+      route_log_id: dto.id,
+      idempotent_hit: true,
+      topic_id: dto.topic_id,
+      topic_title: topicTitle,
+      topic_created: false,
+      scenario: dto.scenario,
+      action: 'duplicate_noop',
+      target_bot: dto.target_bot,
+      orca_chat_id: dto.orca_chat_id,
+      previous_orca_chat_id: dto.previous_orca_chat_id,
+      chat_title: dto.chat_title,
+      excerpt: dto.excerpt,
+      handoff_summary: dto.handoff_summary,
+      topic_summary: topicSummary,
+      dispatch_body: null,
+      status: dto.status,
+      route_log: dto,
+    };
+  }
+
+  planGroupConversationRoute(
+    projectId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): PlanGroupConversationRouteResponse {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin and orchestrator can plan group conversation routes',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectExists(projectId);
+
+    const data = parseOrThrow(PlanGroupConversationRouteSchema, input);
+    if (data.source !== 'group') {
+      throw new HttpError(
+        422,
+        'ROUTE_SOURCE_NOT_ALLOWED',
+        `Group conversation routing only allows source="group" (received "${data.source}"). Home Chat and manual sources are strictly rejected.`,
+      );
+    }
+
+    // Hard 422 secret check before touching SQLite
+    assertNoSecrets(data, 'group conversation route plan');
+
+    const defaultTargetBot = data.target_bot ?? defaultProjectMainBot(projectId);
+    const dryRun = Boolean(data.dry_run);
+    const retryFailed = Boolean(data.retry_failed);
+    const allowAdditionalTopic = Boolean(data.allow_additional_topic);
+    const now = nowIso();
+    const nonSkipCount = data.items.filter((item) => !item.skip_light_interaction).length;
+    const isMultiSplit = nonSkipCount >= 2;
+
+    const plannedItems: PlannedConversationRouteItemDTO[] = [];
+
+    const executePlan = () => {
+      const existingLogsBeforeCall = this.db
+        .prepare(
+          `SELECT * FROM conversation_route_logs
+           WHERE project_id = ? AND source_group_id = ? AND source_message_id = ?
+           ORDER BY created_at ASC, id ASC`,
+        )
+        .all(projectId, data.source_group_id, data.source_message_id) as Row[];
+
+      const existingByDedupeKey = new Map<string, Row>();
+      for (const row of existingLogsBeforeCall) {
+        existingByDedupeKey.set(String(row.dedupe_topic_key), row);
+      }
+
+      const archivedMessageId = dryRun
+        ? null
+        : this.ensureGroupMessageArchivedInTx(projectId, {
+            sourceMessageId: data.source_message_id,
+            sourceGroupId: data.source_group_id,
+            sender: data.sender,
+            rawContent: data.raw_content,
+            sentAt: data.sent_at,
+            now,
+          });
+
+      const seenDedupeKeysInThisCall = new Map<string, PlannedConversationRouteItemDTO>();
+
+      for (let idx = 0; idx < data.items.length; idx++) {
+        const item = data.items[idx];
+        const reasonsSet = new Set<RedactionReason>();
+        const cleanExcerpt = sanitizeConversationText(item.excerpt, { maxLength: 4000 });
+        for (const r of cleanExcerpt.reasons) reasonsSet.add(r);
+        const cleanSender = data.sender
+          ? sanitizeConversationText(data.sender, { maxLength: 160 }).text
+          : undefined;
+
+        // 1. Light interaction direct pass-through skip
+        if (item.skip_light_interaction) {
+          const existingSkip =
+            existingByDedupeKey.get(LIGHT_SKIP_DEDUPE_KEY) ??
+            (!allowAdditionalTopic && existingLogsBeforeCall.length > 0
+              ? existingLogsBeforeCall[0]
+              : undefined);
+          if (existingSkip && !(String(existingSkip.status) === 'failed' && retryFailed)) {
+            plannedItems.push(this.toDuplicateNoopPlanItem(existingSkip));
+            continue;
+          }
+          const inCallDup = seenDedupeKeysInThisCall.get(LIGHT_SKIP_DEDUPE_KEY);
+          if (inCallDup) {
+            plannedItems.push({
+              ...inCallDup,
+              idempotent_hit: true,
+              action: 'duplicate_noop',
+              dispatch_body: null,
+            });
+            continue;
+          }
+
+          const cleanSkipReason = item.skip_reason
+            ? sanitizeConversationText(item.skip_reason, { maxLength: 500 })
+            : null;
+          if (cleanSkipReason) {
+            for (const r of cleanSkipReason.reasons) reasonsSet.add(r);
+          }
+
+          const itemTargetBot = item.target_bot ?? defaultTargetBot;
+          const receipt = {
+            skip_reason: cleanSkipReason?.text ?? 'light_interaction_passthrough',
+          };
+
+          let routeLogDto: ConversationRouteLogDTO | null = null;
+          let routeLogId: string | null = null;
+
+          if (!dryRun) {
+            routeLogId = crypto.randomUUID();
+            this.db
+              .prepare(
+                `INSERT INTO conversation_route_logs
+                  (id, project_id, source, source_group_id, source_message_id, topic_id,
+                   dedupe_topic_key, scenario, action, target_bot, orca_chat_id,
+                   previous_orca_chat_id, chat_title, excerpt, handoff_summary, status,
+                   retry_count, error_message, receipt_json, redaction_reasons_json,
+                   actor_role, actor_name, dispatched_at, completed_at, created_at, updated_at)
+                 VALUES (?, ?, 'group', ?, ?, NULL, ?, 'light_interaction_skip',
+                   'skip_light_interaction', ?, NULL, NULL, NULL, ?, NULL, 'skipped',
+                   0, NULL, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+              )
+              .run(
+                routeLogId,
+                projectId,
+                data.source_group_id,
+                data.source_message_id,
+                LIGHT_SKIP_DEDUPE_KEY,
+                itemTargetBot,
+                cleanExcerpt.text,
+                JSON.stringify(receipt),
+                JSON.stringify(Array.from(reasonsSet)),
+                actor.role,
+                actor.name,
+                now,
+                now,
+                now,
+              );
+            const insertedRow = this.requireRouteLogRowInProject(projectId, routeLogId);
+            routeLogDto = this.toRouteLogDTO(insertedRow);
+          }
+
+          const planned: PlannedConversationRouteItemDTO = {
+            route_log_id: routeLogId,
+            idempotent_hit: false,
+            topic_id: null,
+            topic_title: null,
+            topic_created: false,
+            scenario: 'light_interaction_skip',
+            action: 'skip_light_interaction',
+            target_bot: itemTargetBot,
+            orca_chat_id: null,
+            previous_orca_chat_id: null,
+            chat_title: null,
+            excerpt: cleanExcerpt.text,
+            handoff_summary: null,
+            topic_summary: null,
+            dispatch_body: null,
+            status: 'skipped',
+            route_log: routeLogDto,
+          };
+          seenDedupeKeysInThisCall.set(LIGHT_SKIP_DEDUPE_KEY, planned);
+          plannedItems.push(planned);
+          continue;
+        }
+
+        // 2. Substantive topic item: match or prepare topic strictly within project_id
+        let topicRow: Row | undefined;
+        let topicCreated = false;
+        let resolvedTitle = '';
+
+        if (item.topic_id) {
+          // Strict project isolation: throws 404 if topic belongs to another project or doesn't exist
+          topicRow = this.requireTopicRowInProject(projectId, item.topic_id);
+          resolvedTitle = String(topicRow.title);
+        } else {
+          const cleanTitleInput = sanitizeConversationText(item.title!, { maxLength: 240 });
+          for (const r of cleanTitleInput.reasons) reasonsSet.add(r);
+          resolvedTitle = cleanTitleInput.text;
+          topicRow = this.findOpenOrTicketedTopicByTitleInTx(projectId, resolvedTitle);
+        }
+
+        // 2a. Idempotency check (explicit topic_id OR matched topic OR concurrent multi-bot race on same message)
+        if (topicRow) {
+          const existingTopicId = String(topicRow.id);
+          const existingLog = existingByDedupeKey.get(existingTopicId);
+          if (existingLog && !(String(existingLog.status) === 'failed' && retryFailed)) {
+            plannedItems.push(this.toDuplicateNoopPlanItem(existingLog));
+            continue;
+          }
+          const inCallDup = seenDedupeKeysInThisCall.get(existingTopicId);
+          if (inCallDup) {
+            plannedItems.push({
+              ...inCallDup,
+              idempotent_hit: true,
+              action: 'duplicate_noop',
+              dispatch_body: null,
+            });
+            continue;
+          }
+        } else if (!allowAdditionalTopic && existingLogsBeforeCall.length > 0) {
+          // Multi-bot concurrency guard: another bot already routed this exact source_message_id!
+          const nonFailedLogs = existingLogsBeforeCall.filter(
+            (r) => String(r.status) !== 'failed',
+          );
+          if (nonFailedLogs.length > 0) {
+            const matchedFallback =
+              nonFailedLogs.find(
+                (r) =>
+                  String(r.chat_title ?? '').toLowerCase() ===
+                    formatDefaultChatTitle(resolvedTitle).toLowerCase() ||
+                  String(r.excerpt ?? '').trim() === cleanExcerpt.text.trim(),
+              ) ?? nonFailedLogs[Math.min(idx, nonFailedLogs.length - 1)];
+            plannedItems.push(this.toDuplicateNoopPlanItem(matchedFallback));
+            continue;
+          }
+        }
+
+        // Also check within-call dedupe by normalized title for brand-new topics in dryRun or same batch
+        const titleDedupeKey = `title:${resolvedTitle.trim().toLowerCase()}`;
+        if (!topicRow && seenDedupeKeysInThisCall.has(titleDedupeKey)) {
+          const dup = seenDedupeKeysInThisCall.get(titleDedupeKey)!;
+          plannedItems.push({
+            ...dup,
+            idempotent_hit: true,
+            action: 'duplicate_noop',
+            dispatch_body: null,
+          });
+          continue;
+        }
+
+        // 2b. Clean optional summary/chat_title
+        const cleanSummaryInput = item.summary
+          ? sanitizeConversationText(item.summary, { maxLength: 40_000 })
+          : null;
+        if (cleanSummaryInput) {
+          for (const r of cleanSummaryInput.reasons) reasonsSet.add(r);
+        }
+        const cleanChatTitleInput = item.chat_title
+          ? sanitizeConversationText(item.chat_title, { maxLength: 240 })
+          : null;
+        if (cleanChatTitleInput) {
+          for (const r of cleanChatTitleInput.reasons) reasonsSet.add(r);
+        }
+
+        const itemTargetBot =
+          item.target_bot ??
+          (topicRow ? nullableString(topicRow.target_bot) : null) ??
+          defaultTargetBot;
+        const itemChatTitle =
+          cleanChatTitleInput?.text ??
+          (topicRow ? nullableString(topicRow.chat_title) : null) ??
+          formatDefaultChatTitle(resolvedTitle);
+
+        let topicId: string | null = topicRow ? String(topicRow.id) : null;
+        let currentChatStatus: ConversationChatStatus | null = topicRow
+          ? (nullableString(topicRow.chat_status) as ConversationChatStatus | null)
+          : null;
+        let currentOrcaChatId: string | null = topicRow
+          ? nullableString(topicRow.orca_chat_id)
+          : null;
+        let topicSummary: string = topicRow
+          ? String(topicRow.summary ?? '')
+          : cleanSummaryInput?.text ?? cleanExcerpt.text;
+
+        if (!topicRow) {
+          topicCreated = true;
+          if (!dryRun) {
+            topicId = crypto.randomUUID();
+            const autoLabels = extractConversationAutoLabels(
+              `${resolvedTitle}\n${cleanExcerpt.text}`,
+            );
+            const category = item.category ?? autoLabels.primary_category;
+            const tags = dedupeTags(item.tags ?? []);
+
+            this.db
+              .prepare(
+                `INSERT INTO conversation_topics
+                  (id, project_id, category, title, summary, status, version, tags_json,
+                   linked_task_keys_json, linked_knowledge_proposal_id, redaction_reasons_json,
+                   target_bot, orca_chat_id, chat_title, chat_status, source_group_id,
+                   chat_bound_at, chat_closed_at, last_routed_at,
+                   created_by_role, created_by_name, updated_by_role, updated_by_name,
+                   created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, 'open', 1, ?, '[]', NULL, ?, ?, NULL, ?, 'unbound', ?,
+                   NULL, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                topicId,
+                projectId,
+                category,
+                resolvedTitle,
+                topicSummary,
+                JSON.stringify(tags),
+                JSON.stringify(Array.from(reasonsSet)),
+                itemTargetBot,
+                itemChatTitle,
+                data.source_group_id,
+                actor.role,
+                actor.name,
+                actor.role,
+                actor.name,
+                now,
+                now,
+              );
+
+            if (archivedMessageId) {
+              this.db
+                .prepare(
+                  `INSERT INTO conversation_topic_messages
+                    (id, project_id, topic_id, message_id, excerpt, start_offset, end_offset, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(topic_id, message_id) DO UPDATE SET
+                     excerpt = excluded.excerpt,
+                     start_offset = excluded.start_offset,
+                     end_offset = excluded.end_offset,
+                     updated_at = excluded.updated_at`,
+                )
+                .run(
+                  crypto.randomUUID(),
+                  projectId,
+                  topicId,
+                  archivedMessageId,
+                  cleanExcerpt.text,
+                  item.start_offset ?? null,
+                  item.end_offset ?? null,
+                  now,
+                  now,
+                );
+            }
+
+            const freshTopic = this.requireTopicRowInProject(projectId, topicId);
+            this.insertRevisionInTx({
+              topicRow: freshTopic,
+              action: 'create',
+              changeSummary: `Created topic via group chat routing (${data.source_group_id}/${data.source_message_id})`,
+              actor,
+              createdAt: now,
+            });
+            this.syncTopicFtsInTx(freshTopic);
+            topicRow = freshTopic;
+          }
+        } else if (!dryRun && topicId) {
+          // Existing topic: attach N:M message link if message archived, and incrementally append summary if provided
+          if (archivedMessageId) {
+            this.db
+              .prepare(
+                `INSERT INTO conversation_topic_messages
+                  (id, project_id, topic_id, message_id, excerpt, start_offset, end_offset, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(topic_id, message_id) DO UPDATE SET
+                   excerpt = excluded.excerpt,
+                   start_offset = excluded.start_offset,
+                   end_offset = excluded.end_offset,
+                   updated_at = excluded.updated_at`,
+              )
+              .run(
+                crypto.randomUUID(),
+                projectId,
+                topicId,
+                archivedMessageId,
+                cleanExcerpt.text,
+                item.start_offset ?? null,
+                item.end_offset ?? null,
+                now,
+                now,
+              );
+          }
+
+          if (cleanSummaryInput) {
+            const mergedSummary = mergeSummaryIncrementally(topicSummary, cleanSummaryInput.text);
+            if (mergedSummary !== topicSummary) {
+              const nextVersion = Number(topicRow.version) + 1;
+              this.db
+                .prepare(
+                  `UPDATE conversation_topics SET
+                     summary = ?,
+                     version = ?,
+                     updated_by_role = ?,
+                     updated_by_name = ?,
+                     updated_at = ?
+                   WHERE id = ? AND project_id = ?`,
+                )
+                .run(mergedSummary, nextVersion, actor.role, actor.name, now, topicId, projectId);
+              topicSummary = mergedSummary;
+              const freshTopic = this.requireTopicRowInProject(projectId, topicId);
+              this.insertRevisionInTx({
+                topicRow: freshTopic,
+                action: 'append',
+                changeSummary: `Appended group route summary (${data.source_message_id})`,
+                actor,
+                createdAt: now,
+              });
+              this.syncTopicFtsInTx(freshTopic);
+              topicRow = freshTopic;
+            }
+          } else if (archivedMessageId) {
+            this.syncTopicFtsInTx(topicRow);
+          }
+        }
+
+        // 2c. Compute routing scenario, action, handoff_summary & pure dispatch_body
+        let action: ConversationRouteAction;
+        let scenario: ConversationRouteScenario;
+        let plannedOrcaChatId: string | null = null;
+        let previousOrcaChatId: string | null = null;
+        let handoffSummary: string | null = null;
+        let dispatchBody: string;
+
+        if (!topicCreated && !item.force_rebuild && currentChatStatus === 'active' && currentOrcaChatId) {
+          action = 'send_existing_chat';
+          scenario = isMultiSplit ? 'multi_topic_split' : 'resume_active';
+          plannedOrcaChatId = currentOrcaChatId;
+          dispatchBody = formatPureExcerptDispatchBody({
+            excerpt: cleanExcerpt.text,
+            sender: cleanSender,
+          });
+        } else if (
+          !topicCreated &&
+          (item.force_rebuild || currentChatStatus === 'closed' || currentChatStatus === 'failed')
+        ) {
+          action = 'rebuild_new_chat';
+          scenario = isMultiSplit ? 'multi_topic_split' : 'rebuild_closed';
+          previousOrcaChatId = currentOrcaChatId;
+          handoffSummary = buildConciseHandoffSummary(topicSummary, resolvedTitle);
+          dispatchBody = formatRebuildDispatchBody({
+            topicTitle: resolvedTitle,
+            handoffSummary,
+            excerpt: cleanExcerpt.text,
+            sender: cleanSender,
+            previousChatId: previousOrcaChatId,
+          });
+        } else {
+          action = 'create_new_chat';
+          scenario = isMultiSplit ? 'multi_topic_split' : 'single_topic_new';
+          if (!topicCreated && topicSummary.trim() && topicSummary.trim() !== cleanExcerpt.text.trim()) {
+            handoffSummary = buildConciseHandoffSummary(topicSummary, resolvedTitle);
+            dispatchBody = formatRebuildDispatchBody({
+              topicTitle: resolvedTitle,
+              handoffSummary,
+              excerpt: cleanExcerpt.text,
+              sender: cleanSender,
+            });
+          } else {
+            dispatchBody = formatPureExcerptDispatchBody({
+              excerpt: cleanExcerpt.text,
+              sender: cleanSender,
+            });
+          }
+        }
+
+        // 2d. Persist (or re-plan failed) conversation_route_logs row when !dryRun
+        let routeLogId: string | null = null;
+        let routeLogDto: ConversationRouteLogDTO | null = null;
+
+        if (!dryRun && topicId) {
+          const existingFailed = existingByDedupeKey.get(topicId);
+          if (existingFailed && String(existingFailed.status) === 'failed' && retryFailed) {
+            routeLogId = String(existingFailed.id);
+            this.db
+              .prepare(
+                `UPDATE conversation_route_logs SET
+                   scenario = ?,
+                   action = ?,
+                   target_bot = ?,
+                   orca_chat_id = ?,
+                   previous_orca_chat_id = ?,
+                   chat_title = ?,
+                   excerpt = ?,
+                   handoff_summary = ?,
+                   status = 'planned',
+                   error_message = NULL,
+                   redaction_reasons_json = ?,
+                   actor_role = ?,
+                   actor_name = ?,
+                   updated_at = ?
+                 WHERE id = ? AND project_id = ?`,
+              )
+              .run(
+                scenario,
+                action,
+                itemTargetBot,
+                plannedOrcaChatId,
+                previousOrcaChatId,
+                itemChatTitle,
+                cleanExcerpt.text,
+                handoffSummary,
+                JSON.stringify(Array.from(reasonsSet)),
+                actor.role,
+                actor.name,
+                now,
+                routeLogId,
+                projectId,
+              );
+          } else {
+            routeLogId = crypto.randomUUID();
+            this.db
+              .prepare(
+                `INSERT INTO conversation_route_logs
+                  (id, project_id, source, source_group_id, source_message_id, topic_id,
+                   dedupe_topic_key, scenario, action, target_bot, orca_chat_id,
+                   previous_orca_chat_id, chat_title, excerpt, handoff_summary, status,
+                   retry_count, error_message, receipt_json, redaction_reasons_json,
+                   actor_role, actor_name, dispatched_at, completed_at, created_at, updated_at)
+                 VALUES (?, ?, 'group', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned',
+                   0, NULL, '{}', ?, ?, ?, NULL, NULL, ?, ?)`,
+              )
+              .run(
+                routeLogId,
+                projectId,
+                data.source_group_id,
+                data.source_message_id,
+                topicId,
+                topicId,
+                scenario,
+                action,
+                itemTargetBot,
+                plannedOrcaChatId,
+                previousOrcaChatId,
+                itemChatTitle,
+                cleanExcerpt.text,
+                handoffSummary,
+                JSON.stringify(Array.from(reasonsSet)),
+                actor.role,
+                actor.name,
+                now,
+                now,
+              );
+          }
+
+          const storedLogRow = this.requireRouteLogRowInProject(projectId, routeLogId);
+          routeLogDto = this.toRouteLogDTO(storedLogRow);
+        }
+
+        const planned: PlannedConversationRouteItemDTO = {
+          route_log_id: routeLogId,
+          idempotent_hit: false,
+          topic_id: topicId,
+          topic_title: resolvedTitle,
+          topic_created: topicCreated,
+          scenario,
+          action,
+          target_bot: itemTargetBot,
+          orca_chat_id: plannedOrcaChatId,
+          previous_orca_chat_id: previousOrcaChatId,
+          chat_title: itemChatTitle,
+          excerpt: cleanExcerpt.text,
+          handoff_summary: handoffSummary,
+          topic_summary: topicSummary ? buildConciseHandoffSummary(topicSummary, resolvedTitle) : null,
+          dispatch_body: dispatchBody,
+          status: 'planned',
+          route_log: routeLogDto,
+        };
+
+        if (topicId) {
+          seenDedupeKeysInThisCall.set(topicId, planned);
+        }
+        seenDedupeKeysInThisCall.set(titleDedupeKey, planned);
+        plannedItems.push(planned);
+      }
+    };
+
+    if (dryRun) {
+      executePlan();
+    } else {
+      withImmediateTransaction(this.db, executePlan);
+    }
+
+    const allIdempotent =
+      plannedItems.length > 0 && plannedItems.every((r) => r.idempotent_hit);
+
+    return {
+      project_id: projectId,
+      source: 'group',
+      source_group_id: data.source_group_id,
+      source_message_id: data.source_message_id,
+      dry_run: dryRun,
+      default_target_bot: defaultTargetBot,
+      idempotent_hit: allIdempotent,
+      routes: plannedItems,
+    };
+  }
+
+  recordConversationRouteResult(
+    projectId: string,
+    routeLogId: string,
+    input: unknown,
+    actor: AuthActor,
+  ): {
+    route_log: ConversationRouteLogDTO;
+    binding: ConversationTopicChatBindingDTO | null;
+  } {
+    assertRole(
+      actor,
+      ['admin', 'orchestrator'],
+      'Only admin and orchestrator can record conversation route delivery results',
+    );
+    assertProjectAccess(actor, projectId);
+    this.requireProjectExists(projectId);
+
+    const data = parseOrThrow(RecordConversationRouteResultSchema, input);
+    assertNoSecrets(data, 'conversation route result');
+
+    const now = nowIso();
+    let updatedLogRow!: Row;
+    let updatedTopicRow: Row | null = null;
+
+    withImmediateTransaction(this.db, () => {
+      const existingLog = this.requireRouteLogRowInProject(projectId, routeLogId);
+      const reasonsSet = new Set<RedactionReason>(
+        mergeRedactionReasons(parseJson<string[]>(existingLog.redaction_reasons_json, [])),
+      );
+
+      let nextOrcaChatId = nullableString(existingLog.orca_chat_id);
+      if (data.orca_chat_id !== undefined) {
+        nextOrcaChatId = data.orca_chat_id;
+      }
+
+      let nextChatTitle = nullableString(existingLog.chat_title);
+      if (data.chat_title !== undefined) {
+        if (data.chat_title === null) {
+          nextChatTitle = null;
+        } else {
+          const clean = sanitizeConversationText(data.chat_title, { maxLength: 240 });
+          for (const r of clean.reasons) reasonsSet.add(r);
+          nextChatTitle = clean.text;
+        }
+      }
+
+      const nextTargetBot = data.target_bot ?? String(existingLog.target_bot);
+      const nextRetryCount =
+        data.retry_count !== undefined
+          ? data.retry_count
+          : Number(existingLog.retry_count ?? 0);
+
+      let nextErrorMessage = nullableString(existingLog.error_message);
+      if (data.error_message !== undefined) {
+        if (data.error_message === null) {
+          nextErrorMessage = null;
+        } else {
+          const cleanErr = sanitizeConversationText(data.error_message, { maxLength: 4000 });
+          for (const r of cleanErr.reasons) reasonsSet.add(r);
+          nextErrorMessage = cleanErr.text;
+        }
+      } else if (data.status === 'sent' || data.status === 'skipped') {
+        nextErrorMessage = null;
+      }
+
+      const existingReceipt = parseJson<Record<string, unknown>>(existingLog.receipt_json, {});
+      let nextReceipt = existingReceipt;
+      if (data.receipt !== undefined) {
+        nextReceipt =
+          data.receipt === null
+            ? {}
+            : (sanitizeMetadataValue(data.receipt, reasonsSet) as Record<string, unknown>);
+      }
+
+      const dispatchedAt =
+        data.status === 'dispatched' || data.status === 'sent'
+          ? nullableString(existingLog.dispatched_at) ?? now
+          : nullableString(existingLog.dispatched_at);
+      const completedAt =
+        data.status === 'sent' || data.status === 'failed' || data.status === 'skipped'
+          ? now
+          : nullableString(existingLog.completed_at);
+
+      this.db
+        .prepare(
+          `UPDATE conversation_route_logs SET
+             status = ?,
+             target_bot = ?,
+             orca_chat_id = ?,
+             chat_title = ?,
+             retry_count = ?,
+             error_message = ?,
+             receipt_json = ?,
+             redaction_reasons_json = ?,
+             dispatched_at = ?,
+             completed_at = ?,
+             updated_at = ?
+           WHERE id = ? AND project_id = ?`,
+        )
+        .run(
+          data.status,
+          nextTargetBot,
+          nextOrcaChatId,
+          nextChatTitle,
+          nextRetryCount,
+          nextErrorMessage,
+          JSON.stringify(nextReceipt),
+          JSON.stringify(Array.from(reasonsSet)),
+          dispatchedAt,
+          completedAt,
+          now,
+          routeLogId,
+          projectId,
+        );
+
+      updatedLogRow = this.requireRouteLogRowInProject(projectId, routeLogId);
+
+      const topicId = nullableString(existingLog.topic_id);
+      if (topicId) {
+        const topicRow = this.db
+          .prepare('SELECT * FROM conversation_topics WHERE id = ? AND project_id = ?')
+          .get(topicId, projectId) as Row | undefined;
+
+        if (topicRow) {
+          const prevChatId = nullableString(topicRow.orca_chat_id);
+          const prevChatStatus = nullableString(topicRow.chat_status);
+
+          if (data.status === 'sent') {
+            const boundChatId = nextOrcaChatId ?? prevChatId;
+            const boundTitle =
+              nextChatTitle ??
+              nullableString(topicRow.chat_title) ??
+              formatDefaultChatTitle(String(topicRow.title));
+            const chatChanged = Boolean(boundChatId && boundChatId !== prevChatId);
+            const nextChatBoundAt =
+              chatChanged || !nullableString(topicRow.chat_bound_at)
+                ? now
+                : nullableString(topicRow.chat_bound_at);
+            const nextVersion =
+              chatChanged || prevChatStatus !== 'active'
+                ? Number(topicRow.version) + 1
+                : Number(topicRow.version);
+
+            this.db
+              .prepare(
+                `UPDATE conversation_topics SET
+                   target_bot = ?,
+                   orca_chat_id = ?,
+                   chat_title = ?,
+                   chat_status = 'active',
+                   source_group_id = ?,
+                   chat_bound_at = ?,
+                   chat_closed_at = NULL,
+                   last_routed_at = ?,
+                   version = ?,
+                   updated_by_role = ?,
+                   updated_by_name = ?,
+                   updated_at = ?
+                 WHERE id = ? AND project_id = ?`,
+              )
+              .run(
+                nextTargetBot,
+                boundChatId,
+                boundTitle,
+                String(existingLog.source_group_id),
+                nextChatBoundAt,
+                now,
+                nextVersion,
+                actor.role,
+                actor.name,
+                now,
+                topicId,
+                projectId,
+              );
+
+            updatedTopicRow = this.requireTopicRowInProject(projectId, topicId);
+            if (chatChanged || prevChatStatus !== 'active') {
+              this.insertRevisionInTx({
+                topicRow: updatedTopicRow,
+                action: 'status_change',
+                changeSummary: prevChatId && chatChanged
+                  ? `Rebound active chat from ${prevChatId} to ${boundChatId} via route ${routeLogId}`
+                  : `Bound active chat ${boundChatId ?? '(pending)'} (${nextTargetBot}) via route ${routeLogId}`,
+                actor,
+                createdAt: now,
+              });
+            }
+          } else if (data.status === 'failed') {
+            const nextStatus: ConversationChatStatus = data.mark_chat_closed ? 'closed' : 'failed';
+            const nextClosedAt = data.mark_chat_closed
+              ? now
+              : nullableString(topicRow.chat_closed_at);
+            const nextVersion = Number(topicRow.version) + 1;
+
+            this.db
+              .prepare(
+                `UPDATE conversation_topics SET
+                   chat_status = ?,
+                   chat_closed_at = ?,
+                   last_routed_at = ?,
+                   version = ?,
+                   updated_by_role = ?,
+                   updated_by_name = ?,
+                   updated_at = ?
+                 WHERE id = ? AND project_id = ?`,
+              )
+              .run(
+                nextStatus,
+                nextClosedAt,
+                now,
+                nextVersion,
+                actor.role,
+                actor.name,
+                now,
+                topicId,
+                projectId,
+              );
+
+            updatedTopicRow = this.requireTopicRowInProject(projectId, topicId);
+            this.insertRevisionInTx({
+              topicRow: updatedTopicRow,
+              action: 'status_change',
+              changeSummary: `Route ${routeLogId} failed -> chat_status=${nextStatus}${nextErrorMessage ? `: ${nextErrorMessage.slice(0, 200)}` : ''}`,
+              actor,
+              createdAt: now,
+            });
+          } else {
+            updatedTopicRow = topicRow;
+          }
+        }
+      }
+    });
+
+    return {
+      route_log: this.toRouteLogDTO(updatedLogRow),
+      binding: updatedTopicRow ? this.toTopicChatBindingDTO(updatedTopicRow) : null,
+    };
+  }
+
+  listConversationRoutes(
+    projectId: string,
+    rawQuery: unknown,
+    actor: AuthActor,
+  ): ListConversationRoutesResponse {
+    assertRole(actor, ['admin', 'orchestrator', 'worker', 'member']);
+    assertProjectAccess(actor, projectId);
+    this.requireProjectExists(projectId);
+
+    const q = parseOrThrow(ListConversationRoutesQuerySchema, rawQuery ?? {});
+    const limit = q.limit ?? 50;
+    const offset = q.offset ?? 0;
+
+    const whereParts = ['project_id = ?'];
+    const params: Array<string | number> = [projectId];
+
+    if (q.topic_id) {
+      whereParts.push('topic_id = ?');
+      params.push(q.topic_id);
+    }
+    if (q.source_group_id) {
+      whereParts.push('source_group_id = ?');
+      params.push(q.source_group_id);
+    }
+    if (q.source_message_id) {
+      whereParts.push('source_message_id = ?');
+      params.push(q.source_message_id);
+    }
+    if (q.scenario) {
+      whereParts.push('scenario = ?');
+      params.push(q.scenario);
+    }
+    if (q.status) {
+      whereParts.push('status = ?');
+      params.push(q.status);
+    }
+    if (q.target_bot) {
+      whereParts.push('target_bot = ?');
+      params.push(q.target_bot);
+    }
+
+    const whereSql = whereParts.join(' AND ');
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM conversation_route_logs WHERE ${whereSql}`)
+      .get(...params) as { cnt: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM conversation_route_logs
+         WHERE ${whereSql}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Row[];
+
+    return {
+      project_id: projectId,
+      routes: rows.map((r) => this.toRouteLogDTO(r)),
+      total: Number(totalRow.cnt),
+      limit,
+      offset,
     };
   }
 }

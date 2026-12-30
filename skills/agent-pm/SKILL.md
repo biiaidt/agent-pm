@@ -157,6 +157,14 @@ description: >-
   node "<SKILL_DIR>/scripts/archive-chat.mjs" status -p <PROJECT_ID>
   ```
 - **两跳省 Token MCP 与 N:M 交叉归档**：
-  - 第一跳只读 `search_project_conversations`（FTS5 `trigram` + 中文短词混合检索，仅返议题摘要与命中片段，绝不进 `get_project_snapshot`）；
-  - 第二跳只读 `get_conversation_topic`（按需展开单议题修订时间线、关联消息 `excerpt` 及前后文窗口）；
-  - 管理归档 `upsert_conversation_topic`（仅 `admin`/`orchestrator`，支持单消息 N:M 挂入多议题并留独立 `excerpt`、`append`/`merge` 递增 `version`；REST 另提供 `/convert-ticket` 与 `/promote-knowledge`，禁删已转单历史）。
+  - 第一跳只读 `search_project_conversations`（FTS5 `trigram` + 中文短词混合检索，仅返议题摘要、独立对话绑定摘要与命中片段，绝不进 `get_project_snapshot`）；
+  - 第二跳只读 `get_conversation_topic`（按需展开单议题修订时间线、绑定状态、关联消息 `excerpt`、前后文窗口及可选 `include_routes`）；
+  - 管理归档 `upsert_conversation_topic`（仅 `admin`/`orchestrator`，支持 N:M 挂载独立 `excerpt`、`append`/`merge` 与可选绑定维护；REST 另提供 `/convert-ticket` 与 `/promote-knowledge`，禁删已转单历史）。
+- **群聊实时拆条与独立对话路由（APM-48，仅 `source="group"`，严禁 Home Chat 触发）**：
+  - 统一经 0-Token CLI `scripts/route-group-chat.mjs`（默认路由至 `<project>-main`，活跃会话 `--chat <id>` 续发纯净 `excerpt`，新话或已关闭/失效会话 `--chat new` 并按 `topic.summary` 摘要重建，内置冷启动重试 1 次、幂等防重与失败回写）：
+    ```bash
+    node "<SKILL_DIR>/scripts/route-group-chat.mjs" route -p <PROJECT_ID> -i ./split.json --dry-run --json
+    node "<SKILL_DIR>/scripts/route-group-chat.mjs" route -p <PROJECT_ID> -i ./split.json --json
+    node "<SKILL_DIR>/scripts/route-group-chat.mjs" logs -p <PROJECT_ID> --status failed --json
+    ```
+  - 路由与绑定 MCP（仅 `admin`/`orchestrator` 写，`worker`/`member` 只读）：`plan_group_conversation_route`、`record_conversation_route_result`、`manage_conversation_topic_binding`、`list_conversation_routes`（详单见 [api-and-mcp.md](./references/api-and-mcp.md)）。

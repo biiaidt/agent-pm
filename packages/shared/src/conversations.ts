@@ -40,6 +40,55 @@ export const CONVERSATION_TOPIC_REVISION_ACTIONS = [
   'promote_knowledge',
 ] as const;
 
+// --- APM-48: Group Chat Real-Time Split & Independent Conversation Routing ---
+
+export const CONVERSATION_CHAT_STATUSES = [
+  'active',
+  'closed',
+  'unbound',
+  'failed',
+] as const;
+
+export const CONVERSATION_ROUTE_SCENARIOS = [
+  'single_topic_new',
+  'multi_topic_split',
+  'resume_active',
+  'rebuild_closed',
+  'light_interaction_skip',
+] as const;
+
+export const CONVERSATION_ROUTE_STATUSES = [
+  'planned',
+  'dispatched',
+  'sent',
+  'skipped',
+  'failed',
+] as const;
+
+export const CONVERSATION_ROUTE_ACTIONS = [
+  'create_new_chat',
+  'send_existing_chat',
+  'rebuild_new_chat',
+  'skip_light_interaction',
+  'duplicate_noop',
+] as const;
+
+export const CONVERSATION_BINDING_ACTIONS = [
+  'bind',
+  'rebind',
+  'unbind',
+  'close',
+  'mark_failed',
+] as const;
+
+export const CONVERSATION_ROUTE_MAX_ITEMS = 20;
+export const CONVERSATION_HANDOFF_SUMMARY_MAX_CHARS = 1200;
+
+export function defaultProjectMainBot(projectId: string): string {
+  const clean = String(projectId ?? '').trim().toLowerCase();
+  return clean ? `${clean}-main` : 'main';
+}
+
 export const CONVERSATION_MAX_BATCH_MESSAGES = 500;
 export const CONVERSATION_DEFAULT_CONTEXT_WINDOW = 3;
 export const CONVERSATION_MAX_CONTEXT_WINDOW = 20;
@@ -60,6 +109,21 @@ export type ConversationTopicRevisionAction = z.infer<typeof ConversationTopicRe
 
 export const ConversationTopicUpsertModeSchema = z.enum(['create', 'append', 'merge', 'replace']);
 export type ConversationTopicUpsertMode = z.infer<typeof ConversationTopicUpsertModeSchema>;
+
+export const ConversationChatStatusSchema = z.enum(CONVERSATION_CHAT_STATUSES);
+export type ConversationChatStatus = z.infer<typeof ConversationChatStatusSchema>;
+
+export const ConversationRouteScenarioSchema = z.enum(CONVERSATION_ROUTE_SCENARIOS);
+export type ConversationRouteScenario = z.infer<typeof ConversationRouteScenarioSchema>;
+
+export const ConversationRouteStatusSchema = z.enum(CONVERSATION_ROUTE_STATUSES);
+export type ConversationRouteStatus = z.infer<typeof ConversationRouteStatusSchema>;
+
+export const ConversationRouteActionSchema = z.enum(CONVERSATION_ROUTE_ACTIONS);
+export type ConversationRouteAction = z.infer<typeof ConversationRouteActionSchema>;
+
+export const ConversationBindingActionSchema = z.enum(CONVERSATION_BINDING_ACTIONS);
+export type ConversationBindingAction = z.infer<typeof ConversationBindingActionSchema>;
 
 // --- Auto-Labeling (0-Token Deterministic Rules) ---
 
@@ -255,6 +319,11 @@ export const UpsertConversationTopicBaseSchema = z.object({
   linked_task_keys: z.array(z.string().trim().min(1).max(40)).max(50).optional(),
   message_links: z.array(ConversationTopicMessageLinkInputSchema).max(200).optional(),
   change_summary: z.string().trim().max(1000).optional(),
+  target_bot: z.string().trim().min(1).max(120).nullable().optional(),
+  orca_chat_id: z.string().trim().min(1).max(200).nullable().optional(),
+  chat_title: z.string().trim().min(1).max(240).nullable().optional(),
+  chat_status: ConversationChatStatusSchema.nullable().optional(),
+  source_group_id: z.string().trim().min(1).max(200).nullable().optional(),
 });
 
 export const UpsertConversationTopicSchema = UpsertConversationTopicBaseSchema.superRefine(
@@ -327,6 +396,7 @@ export const SearchProjectConversationsQuerySchema = z.object({
   query: z.string().trim().max(500).optional(),
   category: ConversationTopicCategorySchema.optional(),
   status: ConversationTopicStatusSchema.optional(),
+  chat_status: ConversationChatStatusSchema.optional(),
   source: ConversationMessageSourceSchema.optional(),
   since: z.string().trim().max(80).optional(),
   until: z.string().trim().max(80).optional(),
@@ -341,6 +411,7 @@ export const ListConversationTopicsQuerySchema = z.object({
   query: z.string().trim().max(500).optional(),
   category: ConversationTopicCategorySchema.optional(),
   status: ConversationTopicStatusSchema.optional(),
+  chat_status: ConversationChatStatusSchema.optional(),
   source: ConversationMessageSourceSchema.optional(),
   limit: z.number().int().min(1).max(200).optional(),
   offset: z.number().int().min(0).optional(),
@@ -361,10 +432,117 @@ export type ListConversationMessagesQuery = z.infer<typeof ListConversationMessa
 export const GetConversationTopicQuerySchema = z.object({
   include_messages: z.boolean().optional(),
   include_revisions: z.boolean().optional(),
+  include_routes: z.boolean().optional(),
   context_message_id: z.string().trim().min(1).max(200).optional(),
   context_window: z.number().int().min(0).max(CONVERSATION_MAX_CONTEXT_WINDOW).optional(),
 });
 export type GetConversationTopicQuery = z.infer<typeof GetConversationTopicQuerySchema>;
+
+// --- APM-48 Input Zod Schemas ---
+
+export const ManageTopicChatBindingBaseSchema = z.object({
+  action: ConversationBindingActionSchema.default('bind'),
+  target_bot: z.string().trim().min(1).max(120).optional(),
+  orca_chat_id: z.string().trim().min(1).max(200).nullable().optional(),
+  chat_title: z.string().trim().min(1).max(240).nullable().optional(),
+  source_group_id: z.string().trim().min(1).max(200).nullable().optional(),
+  reason: z.string().trim().max(1000).optional(),
+});
+
+export const ManageTopicChatBindingSchema = ManageTopicChatBindingBaseSchema.superRefine(
+  (data, ctx) => {
+    if ((data.action === 'bind' || data.action === 'rebind') && !data.orca_chat_id) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['orca_chat_id'],
+        message: `"orca_chat_id" is required for binding action "${data.action}"`,
+      });
+    }
+  },
+);
+export type ManageTopicChatBindingInput = z.infer<typeof ManageTopicChatBindingSchema>;
+
+export const GroupRouteSplitItemSchema = z
+  .object({
+    topic_id: z.string().trim().min(1).max(120).optional(),
+    title: z.string().trim().min(1).max(240).optional(),
+    category: ConversationTopicCategorySchema.optional(),
+    summary: z.string().trim().min(1).max(40_000).optional(),
+    tags: z.array(z.string().trim().min(1).max(60)).max(50).optional(),
+    excerpt: z.string().trim().min(1).max(4000),
+    start_offset: z.number().int().min(0).nullable().optional(),
+    end_offset: z.number().int().min(0).nullable().optional(),
+    target_bot: z.string().trim().min(1).max(120).optional(),
+    chat_title: z.string().trim().min(1).max(240).optional(),
+    skip_light_interaction: z.boolean().optional(),
+    skip_reason: z.string().trim().max(500).optional(),
+    force_rebuild: z.boolean().optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.start_offset !== undefined &&
+      data.start_offset !== null &&
+      data.end_offset !== undefined &&
+      data.end_offset !== null &&
+      data.end_offset < data.start_offset
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['end_offset'],
+        message: 'end_offset must be greater than or equal to start_offset',
+      });
+    }
+    if (!data.skip_light_interaction && !data.topic_id && !data.title) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['title'],
+        message: 'Either "topic_id" or "title" is required unless skip_light_interaction is true',
+      });
+    }
+  });
+export type GroupRouteSplitItemInput = z.infer<typeof GroupRouteSplitItemSchema>;
+
+export const PlanGroupConversationRouteBaseSchema = z.object({
+  source: ConversationMessageSourceSchema,
+  source_group_id: z.string().trim().min(1).max(200),
+  source_message_id: z.string().trim().min(1).max(200),
+  sender: z.string().trim().min(1).max(160).optional(),
+  raw_content: z.string().trim().min(1).max(100_000).optional(),
+  sent_at: z.string().trim().min(1).max(80).optional(),
+  target_bot: z.string().trim().min(1).max(120).optional(),
+  dry_run: z.boolean().optional(),
+  retry_failed: z.boolean().optional(),
+  allow_additional_topic: z.boolean().optional(),
+  items: z.array(GroupRouteSplitItemSchema).min(1).max(CONVERSATION_ROUTE_MAX_ITEMS),
+});
+export const PlanGroupConversationRouteSchema = PlanGroupConversationRouteBaseSchema;
+export type PlanGroupConversationRouteInput = z.infer<typeof PlanGroupConversationRouteSchema>;
+
+export const RecordConversationRouteResultSchema = z.object({
+  status: z.enum(['dispatched', 'sent', 'failed', 'skipped']),
+  orca_chat_id: z.string().trim().min(1).max(200).nullable().optional(),
+  chat_title: z.string().trim().min(1).max(240).nullable().optional(),
+  target_bot: z.string().trim().min(1).max(120).nullable().optional(),
+  retry_count: z.number().int().min(0).max(20).optional(),
+  error_message: z.string().trim().max(4000).nullable().optional(),
+  receipt: z.record(z.string(), z.unknown()).nullable().optional(),
+  mark_chat_closed: z.boolean().optional(),
+});
+export type RecordConversationRouteResultInput = z.infer<
+  typeof RecordConversationRouteResultSchema
+>;
+
+export const ListConversationRoutesQuerySchema = z.object({
+  topic_id: z.string().trim().min(1).max(120).optional(),
+  source_group_id: z.string().trim().min(1).max(200).optional(),
+  source_message_id: z.string().trim().min(1).max(200).optional(),
+  scenario: ConversationRouteScenarioSchema.optional(),
+  status: ConversationRouteStatusSchema.optional(),
+  target_bot: z.string().trim().min(1).max(120).optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+  offset: z.number().int().min(0).optional(),
+});
+export type ListConversationRoutesQuery = z.infer<typeof ListConversationRoutesQuerySchema>;
 
 // --- DTO Types ---
 
@@ -412,6 +590,14 @@ export interface ConversationTopicSummaryDTO {
   linked_knowledge_proposal_id: string | null;
   message_count: number;
   sources: ConversationMessageSource[];
+  target_bot: string | null;
+  orca_chat_id: string | null;
+  chat_title: string | null;
+  chat_status: ConversationChatStatus | null;
+  source_group_id: string | null;
+  chat_bound_at: string | null;
+  chat_closed_at: string | null;
+  last_routed_at: string | null;
   snippet?: string;
   matched_fields?: string[];
   score?: number;
@@ -476,6 +662,90 @@ export interface ConversationTopicDetailDTO extends ConversationTopicSummaryDTO 
   messages: ConversationTopicLinkedMessageDTO[];
   revisions: ConversationTopicRevisionDTO[];
   context_window?: ConversationMessageContextWindowDTO | null;
+  routes?: ConversationRouteLogDTO[];
+}
+
+export interface ConversationTopicChatBindingDTO {
+  topic_id: string;
+  project_id: string;
+  title: string;
+  topic_status: ConversationTopicStatus;
+  target_bot: string | null;
+  orca_chat_id: string | null;
+  chat_title: string | null;
+  chat_status: ConversationChatStatus | null;
+  source_group_id: string | null;
+  chat_bound_at: string | null;
+  chat_closed_at: string | null;
+  last_routed_at: string | null;
+  updated_at: string;
+}
+
+export interface ConversationRouteLogDTO {
+  id: string;
+  project_id: string;
+  source: ConversationMessageSource;
+  source_group_id: string;
+  source_message_id: string;
+  topic_id: string | null;
+  scenario: ConversationRouteScenario;
+  action: ConversationRouteAction;
+  target_bot: string;
+  orca_chat_id: string | null;
+  previous_orca_chat_id: string | null;
+  chat_title: string | null;
+  excerpt: string;
+  handoff_summary: string | null;
+  status: ConversationRouteStatus;
+  retry_count: number;
+  error_message: string | null;
+  receipt: Record<string, unknown>;
+  redaction_reasons: RedactionReason[];
+  actor_role: string;
+  actor_name: string;
+  dispatched_at: string | null;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PlannedConversationRouteItemDTO {
+  route_log_id: string | null;
+  idempotent_hit: boolean;
+  topic_id: string | null;
+  topic_title: string | null;
+  topic_created: boolean;
+  scenario: ConversationRouteScenario;
+  action: ConversationRouteAction;
+  target_bot: string;
+  orca_chat_id: string | null;
+  previous_orca_chat_id: string | null;
+  chat_title: string | null;
+  excerpt: string;
+  handoff_summary: string | null;
+  topic_summary: string | null;
+  dispatch_body: string | null;
+  status: ConversationRouteStatus;
+  route_log: ConversationRouteLogDTO | null;
+}
+
+export interface PlanGroupConversationRouteResponse {
+  project_id: string;
+  source: 'group';
+  source_group_id: string;
+  source_message_id: string;
+  dry_run: boolean;
+  default_target_bot: string;
+  idempotent_hit: boolean;
+  routes: PlannedConversationRouteItemDTO[];
+}
+
+export interface ListConversationRoutesResponse {
+  project_id: string;
+  routes: ConversationRouteLogDTO[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface BatchIngestConversationMessagesResponse {

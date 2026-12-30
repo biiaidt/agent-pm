@@ -1038,6 +1038,64 @@ CREATE INDEX IF NOT EXISTS idx_conv_topic_revs_topic_ver
   ON conversation_topic_revisions(topic_id, version DESC);
 `;
 
+/**
+ * APM-48: Group Chat Real-Time Split & Independent Conversation Routing tables/indexes.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ */
+const CONVERSATION_ROUTING_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS conversation_route_logs (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'group',
+  source_group_id TEXT NOT NULL,
+  source_message_id TEXT NOT NULL,
+  topic_id TEXT,
+  dedupe_topic_key TEXT NOT NULL,
+  scenario TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_bot TEXT NOT NULL,
+  orca_chat_id TEXT,
+  previous_orca_chat_id TEXT,
+  chat_title TEXT,
+  excerpt TEXT NOT NULL,
+  handoff_summary TEXT,
+  status TEXT NOT NULL DEFAULT 'planned',
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT,
+  receipt_json TEXT NOT NULL DEFAULT '{}',
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  actor_role TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  dispatched_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(project_id, source_group_id, source_message_id, dedupe_topic_key),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (topic_id) REFERENCES conversation_topics(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topics_project_chat_status
+  ON conversation_topics(project_id, chat_status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topics_project_orca_chat
+  ON conversation_topics(project_id, orca_chat_id)
+  WHERE orca_chat_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_conv_route_logs_project_created
+  ON conversation_route_logs(project_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_route_logs_project_topic
+  ON conversation_route_logs(project_id, topic_id, created_at DESC)
+  WHERE topic_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_conv_route_logs_project_msg
+  ON conversation_route_logs(project_id, source_group_id, source_message_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_route_logs_project_status
+  ON conversation_route_logs(project_id, status, updated_at DESC);
+`;
+
 function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some((c) => c.name === column);
@@ -1579,6 +1637,17 @@ function runAdditiveMigrations(db: Db): void {
 
   // APM-46: Project Conversation Archive & Auto-Classification tables (strictly additive)
   db.exec(CONVERSATION_ARCHIVE_SCHEMA_SQL);
+
+  // APM-48: Group Chat Split & Independent Conversation Routing (strictly additive, lazy null defaults)
+  ensureColumn(db, 'conversation_topics', 'target_bot', 'target_bot TEXT');
+  ensureColumn(db, 'conversation_topics', 'orca_chat_id', 'orca_chat_id TEXT');
+  ensureColumn(db, 'conversation_topics', 'chat_title', 'chat_title TEXT');
+  ensureColumn(db, 'conversation_topics', 'chat_status', 'chat_status TEXT');
+  ensureColumn(db, 'conversation_topics', 'source_group_id', 'source_group_id TEXT');
+  ensureColumn(db, 'conversation_topics', 'chat_bound_at', 'chat_bound_at TEXT');
+  ensureColumn(db, 'conversation_topics', 'chat_closed_at', 'chat_closed_at TEXT');
+  ensureColumn(db, 'conversation_topics', 'last_routed_at', 'last_routed_at TEXT');
+  db.exec(CONVERSATION_ROUTING_SCHEMA_SQL);
 }
 
 function migrateWebhookDeliveriesNullableProject(db: Db): void {

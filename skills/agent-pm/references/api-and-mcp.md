@@ -1415,7 +1415,30 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   - `POST /api/projects/:id/conversations/topics/:topicId/convert-ticket`：一键转结构化 Ticket 并回写 `linked_task_keys` + `status="ticketed"`（重复转单默认 `409 TOPIC_ALREADY_TICKETED`，传 `force_new=true` 可追加）
   - `POST /api/projects/:id/conversations/topics/:topicId/promote-knowledge`：一键沉淀至 `knowledge_proposals` 并回写 `linked_knowledge_proposal_id`
 - **MCP 工具（3 个）**：
-  - `search_project_conversations`（只读第一跳，四角色）
-  - `get_conversation_topic`（只读第二跳，四角色）
-  - `upsert_conversation_topic`（创建/增量合并与 N:M 摘录挂载，仅 `admin`/`orchestrator`，`worker`/`member` 403）
+  - `search_project_conversations`（只读第一跳，四角色；返回议题摘要 + 独立对话绑定摘要 `target_bot`/`orca_chat_id`/`chat_status`/`last_routed_at`，支持 `chat_status` 过滤）
+  - `get_conversation_topic`（只读第二跳，四角色；返回完整绑定元数据，支持 `include_routes=true` 按需展开最近路由流水）
+  - `upsert_conversation_topic`（创建/增量合并、N:M 摘录挂载与可选绑定维护，仅 `admin`/`orchestrator`，`worker`/`member` 403）
 - **0-Token CLI**：`skills/agent-pm/scripts/archive-chat.mjs`（子命令 `ingest`/`search`/`status`，支持 `--dry-run`、`processed_cursor` 本地增量游标与 `--json`）。
+
+### 9.1.5 群聊对话实时拆条与独立对话路由（APM-48，仅 `source="group"`，严禁进 `get_project_snapshot`）
+- **核心约束**：
+  - **来源白名单**：路由规划严格仅允许 `source === "group"`；`source === "home"` 或 `source === "manual"` 一律返回 `422 ROUTE_SOURCE_NOT_ALLOWED` 拒绝；
+  - **默认目标 Bot**：统一按 `<project_id>-main` 归属项目主总管（如 `agentpm-main` / `uninstaller-main` / `scenevoca-main`）；
+  - **绑定状态 4 态**：`active | closed | unbound | failed`（存量 `APM-46` 议题惰性兼容默认 `null`）；
+  - **路由场景 5 态**：`single_topic_new | multi_topic_split | resume_active | rebuild_closed | light_interaction_skip`；
+  - **路由流水状态 5 态**：`planned | dispatched | sent | skipped | failed`；
+  - **幂等锁**：`conversation_route_logs` 唯一约束 `(project_id, source_group_id, source_message_id, dedupe_topic_key)` + 事务内同消息并发多 Bot 拦截，重复请求返回 `idempotent_hit: true` / `action: "duplicate_noop"`；
+  - **纯净摘录**：下发独立对话的 `dispatch_body` 仅含该议题纯净 `excerpt`（旧会话关闭/失效重建时附加精炼 `topic.summary` 接力），绝不灌入未拆分群聊原文；
+  - **RBAC & 安全**：`admin`/`orchestrator` 可写绑定与路由，`worker`/`member` 写操作返 `403`（只读查询四角色开放）；全部写入强制 `assertNoSecrets` `422 SECRET_LEAK_DETECTED` + 软脱敏。
+- **REST 端点（全部严格 `project_id` 隔离，跨项目 403/404）**：
+  - `GET /api/projects/:id/conversations/topics/:topicId/binding`：查询议题独立对话绑定元数据（四角色只读）
+  - `PUT /api/projects/:id/conversations/topics/:topicId/binding`：绑定/换绑/解绑/关闭/标失败（`action`: `bind | rebind | unbind | close | mark_failed`，仅 `admin`/`orchestrator`）
+  - `POST /api/projects/:id/conversations/routes/plan`：群聊拆条路由规划与幂等占锁（支持单议题、多议题 N:M `items[]`、轻互动 `skip_light_interaction`、`dry_run: true` 无副作用预览与 `retry_failed: true` 失败重放；仅 `admin`/`orchestrator`）
+  - `POST /api/projects/:id/conversations/routes/:routeLogId/result`：回写投递结果（`sent | dispatched | failed | skipped`）、新 `orca_chat_id`、`retry_count`、`error_message` 与 `receipt`，原子更新议题绑定状态（仅 `admin`/`orchestrator`）
+  - `GET /api/projects/:id/conversations/routes?topic_id=&source_group_id=&source_message_id=&scenario=&status=&target_bot=&limit=&offset=`：分页查询路由流水（四角色只读）
+- **新增 MCP 工具（#71 ~ #74，严格隔离 `get_project_snapshot`）**：
+  - `manage_conversation_topic_binding`（仅 `admin`/`orchestrator`）
+  - `plan_group_conversation_route`（仅 `admin`/`orchestrator`）
+  - `record_conversation_route_result`（仅 `admin`/`orchestrator`）
+  - `list_conversation_routes`（四角色只读）
+- **0-Token 路由辅助 CLI**：`skills/agent-pm/scripts/route-group-chat.mjs`（子命令 `route` / `binding` / `logs`，支持 `--dry-run` / `--json` / `--stdin` / `--orca-bin`，自动调 `orca orchestration send --to bot:<project>-main --type handoff --chat <id|new> --subject "[议题标题]" --body-file - --json`，内置冷启动重试 1 次、运行期关闭会话自动按 `topic.summary` 摘要重建与失败显式告警回写）。

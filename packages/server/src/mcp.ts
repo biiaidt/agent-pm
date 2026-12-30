@@ -75,9 +75,15 @@ import {
   HeartbeatWorkflowPipelineSchema,
   ListWorkflowPipelinesQuerySchema,
   RecoverWorkflowPipelineSchema,
+  ConversationChatStatusSchema,
   ConversationMessageSourceSchema,
+  ConversationRouteScenarioSchema,
+  ConversationRouteStatusSchema,
   ConversationTopicCategorySchema,
   ConversationTopicStatusSchema,
+  ManageTopicChatBindingBaseSchema,
+  PlanGroupConversationRouteBaseSchema,
+  RecordConversationRouteResultSchema,
   UpsertConversationTopicBaseSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
@@ -1333,10 +1339,14 @@ function registerGlobalSkillTools(
 }
 
 /**
- * APM-46 Project Conversation Archive two-hop token-saving MCP tools (3):
- * - search_project_conversations (hop 1: topic summaries & matched snippets only, never raw message dumps)
- * - get_conversation_topic (hop 2: on-demand topic detail, revisions, linked excerpts/messages & context window)
- * - upsert_conversation_topic (RBAC-guarded create/append/merge with N:M message_links & excerpts)
+ * APM-46 + APM-48 Project Conversation Archive & Group Chat Routing MCP tools (7):
+ * - search_project_conversations (hop 1: topic summaries + independent chat binding summary & snippets)
+ * - get_conversation_topic (hop 2: on-demand topic detail, revisions, excerpts, binding & optional routes)
+ * - upsert_conversation_topic (RBAC-guarded create/append/merge with N:M message_links & optional binding)
+ * - manage_conversation_topic_binding (bind/rebind/unbind/close/mark_failed independent chat binding)
+ * - plan_group_conversation_route (source=group strict idempotent split & route planning)
+ * - record_conversation_route_result (delivery outcome / orca_chat_id / failure writeback)
+ * - list_conversation_routes (read-only paginated route log lookup)
  */
 function registerConversationTools(
   server: McpServer,
@@ -1347,12 +1357,13 @@ function registerConversationTools(
     'search_project_conversations',
     {
       description:
-        'First-hop read-only hybrid search (FTS5 trigram + CJK short-word LIKE) over project conversation topics and messages. Returns ONLY lightweight topic summaries (summary_preview, snippet, linked_task_keys, message_count) and bounded message snippets — NEVER raw full message bodies. Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
+        'First-hop read-only hybrid search (FTS5 trigram + CJK short-word LIKE) over project conversation topics and messages. Returns ONLY lightweight topic summaries (including independent chat binding summary: target_bot, orca_chat_id, chat_status, last_routed_at) and bounded message snippets — NEVER raw full message bodies. Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
       inputSchema: {
         project_id: z.string().min(1),
         query: z.string().trim().max(500).optional(),
         category: ConversationTopicCategorySchema.optional(),
         status: ConversationTopicStatusSchema.optional(),
+        chat_status: ConversationChatStatusSchema.optional(),
         source: ConversationMessageSourceSchema.optional(),
         since: z.string().trim().max(80).optional(),
         until: z.string().trim().max(80).optional(),
@@ -1368,12 +1379,13 @@ function registerConversationTools(
     'get_conversation_topic',
     {
       description:
-        'Second-hop read-only detail fetch for a single project conversation topic. Expands full summary, revision timeline, N:M linked messages with per-topic excerpts & optional start_offset/end_offset, and optional surrounding context window (context_message_id + context_window). Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
+        'Second-hop read-only detail fetch for a single project conversation topic. Expands full summary, independent chat binding metadata (target_bot, orca_chat_id, chat_status, last_routed_at), revision timeline, N:M linked messages with per-topic excerpts, optional surrounding context window, and optional recent route logs (include_routes=true). Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
       inputSchema: {
         project_id: z.string().min(1),
         topic_id: z.string().min(1),
         include_messages: z.boolean().optional(),
         include_revisions: z.boolean().optional(),
+        include_routes: z.boolean().optional(),
         context_message_id: z.string().trim().min(1).max(200).optional(),
         context_window: z.number().int().min(0).max(20).optional(),
       },
@@ -1386,7 +1398,7 @@ function registerConversationTools(
     'upsert_conversation_topic',
     {
       description:
-        'Create a new project conversation topic or incrementally append/merge into an existing topic (topic_id), supporting N:M cross-message linking with independent excerpt and optional start_offset/end_offset, automatic version bumping, and revision history. Admin/orchestrator ONLY (worker/member 403); enforces 422 assertNoSecrets and redaction.',
+        'Create a new project conversation topic or incrementally append/merge into an existing topic (topic_id), supporting N:M cross-message linking with independent excerpt, optional independent chat binding metadata (target_bot, orca_chat_id, chat_title, chat_status, source_group_id), automatic version bumping, and revision history. Admin/orchestrator ONLY (worker/member 403); enforces 422 assertNoSecrets and redaction.',
       inputSchema: {
         project_id: z.string().min(1),
         ...UpsertConversationTopicBaseSchema.shape,
@@ -1394,6 +1406,73 @@ function registerConversationTools(
     },
     async ({ project_id, ...input }) =>
       runTool(() => conversations.upsertTopic(project_id, input, actor)),
+  );
+
+  server.registerTool(
+    'manage_conversation_topic_binding',
+    {
+      description:
+        'Manage a conversation topic independent Orca chat binding (bind, rebind, unbind, close, mark_failed). Defaults target_bot to <project_id>-main. Admin/orchestrator ONLY (worker/member 403); strictly project_id isolated and enforces 422 assertNoSecrets.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        topic_id: z.string().min(1),
+        ...ManageTopicChatBindingBaseSchema.shape,
+      },
+    },
+    async ({ project_id, topic_id, ...input }) =>
+      runTool(() => conversations.manageTopicChatBinding(project_id, topic_id, input, actor)),
+  );
+
+  server.registerTool(
+    'plan_group_conversation_route',
+    {
+      description:
+        'Plan and idempotently lock group-chat split routing to project main bot (<project_id>-main) independent conversations. Strictly allows source="group" only (source="home"/"manual" rejected with 422). Supports single-topic new, multi-topic N:M split, active resume, closed/failed summary rebuild, light-interaction skip, and dry_run preview. Admin/orchestrator ONLY (worker/member 403); enforces 422 assertNoSecrets.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        ...PlanGroupConversationRouteBaseSchema.shape,
+      },
+    },
+    async ({ project_id, ...input }) =>
+      runTool(() => conversations.planGroupConversationRoute(project_id, input, actor)),
+  );
+
+  server.registerTool(
+    'record_conversation_route_result',
+    {
+      description:
+        'Write back delivery result (sent, dispatched, failed, skipped), bound orca_chat_id, retry_count, and failure details for a planned conversation route log, atomically updating the linked topic chat binding state. Admin/orchestrator ONLY (worker/member 403); enforces 422 assertNoSecrets.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        route_log_id: z.string().min(1),
+        ...RecordConversationRouteResultSchema.shape,
+      },
+    },
+    async ({ project_id, route_log_id, ...input }) =>
+      runTool(() =>
+        conversations.recordConversationRouteResult(project_id, route_log_id, input, actor),
+      ),
+  );
+
+  server.registerTool(
+    'list_conversation_routes',
+    {
+      description:
+        'Read-only paginated listing of group-chat conversation route logs scoped to project_id, filterable by topic_id, source_group_id, source_message_id, scenario, status, and target_bot. Allowed for admin/orchestrator/worker/member.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        topic_id: z.string().trim().min(1).max(120).optional(),
+        source_group_id: z.string().trim().min(1).max(200).optional(),
+        source_message_id: z.string().trim().min(1).max(200).optional(),
+        scenario: ConversationRouteScenarioSchema.optional(),
+        status: ConversationRouteStatusSchema.optional(),
+        target_bot: z.string().trim().min(1).max(120).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async ({ project_id, ...query }) =>
+      runTool(() => conversations.listConversationRoutes(project_id, query, actor)),
   );
 }
 

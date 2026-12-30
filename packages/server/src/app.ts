@@ -2245,6 +2245,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
           query: c.req.query('q') ?? c.req.query('query') ?? undefined,
           category: c.req.query('category') ?? undefined,
           status: c.req.query('status') ?? undefined,
+          chat_status: c.req.query('chat_status') ?? undefined,
           source: c.req.query('source') ?? undefined,
           since: c.req.query('since') ?? undefined,
           until: c.req.query('until') ?? undefined,
@@ -2274,6 +2275,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
           query: c.req.query('q') ?? c.req.query('query') ?? undefined,
           category: c.req.query('category') ?? undefined,
           status: c.req.query('status') ?? undefined,
+          chat_status: c.req.query('chat_status') ?? undefined,
           source: c.req.query('source') ?? undefined,
           limit,
           offset,
@@ -2292,9 +2294,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.get('/api/projects/:id/conversations/topics/:topicId', requireAuth, (c) => {
     const incMsgRaw = c.req.query('include_messages');
     const incRevRaw = c.req.query('include_revisions');
+    const incRoutesRaw = c.req.query('include_routes');
     const winRaw = c.req.query('context_window');
     let includeMessages: boolean | undefined;
     let includeRevisions: boolean | undefined;
+    let includeRoutes: boolean | undefined;
     if (incMsgRaw !== undefined) {
       if (incMsgRaw === 'true' || incMsgRaw === '1') includeMessages = true;
       else if (incMsgRaw === 'false' || incMsgRaw === '0') includeMessages = false;
@@ -2304,6 +2308,11 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       if (incRevRaw === 'true' || incRevRaw === '1') includeRevisions = true;
       else if (incRevRaw === 'false' || incRevRaw === '0') includeRevisions = false;
       else throw new HttpError(400, 'VALIDATION_ERROR', 'include_revisions must be boolean');
+    }
+    if (incRoutesRaw !== undefined) {
+      if (incRoutesRaw === 'true' || incRoutesRaw === '1') includeRoutes = true;
+      else if (incRoutesRaw === 'false' || incRoutesRaw === '0') includeRoutes = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'include_routes must be boolean');
     }
     const contextWindow = winRaw !== undefined ? Number(winRaw) : undefined;
     if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
@@ -2316,6 +2325,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         {
           include_messages: includeMessages,
           include_revisions: includeRevisions,
+          include_routes: includeRoutes,
           context_message_id: c.req.query('context_message_id') ?? undefined,
           context_window: contextWindow,
         },
@@ -2405,6 +2415,82 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
       return c.json(result, 201);
     },
   );
+
+  // --- Group Chat Real-Time Split & Independent Conversation Routing (APM-48, project-scoped) ---
+
+  app.get('/api/projects/:id/conversations/topics/:topicId/binding', requireAuth, (c) => {
+    return c.json(
+      conversations.getTopicChatBinding(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.put('/api/projects/:id/conversations/topics/:topicId/binding', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      conversations.manageTopicChatBinding(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        body,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/conversations/routes/plan', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = conversations.planGroupConversationRoute(
+      requireParam(c, 'id'),
+      body,
+      c.get('actor'),
+    );
+    const hasCreated = !result.dry_run && !result.idempotent_hit && result.routes.some((r) => !r.idempotent_hit);
+    return c.json(result, hasCreated ? 201 : 200);
+  });
+
+  app.post('/api/projects/:id/conversations/routes/:routeLogId/result', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      conversations.recordConversationRouteResult(
+        requireParam(c, 'id'),
+        requireParam(c, 'routeLogId'),
+        body,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/conversations/routes', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    if (limit !== undefined && !Number.isInteger(limit)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'limit must be an integer');
+    }
+    if (offset !== undefined && !Number.isInteger(offset)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'offset must be an integer');
+    }
+    return c.json(
+      conversations.listConversationRoutes(
+        requireParam(c, 'id'),
+        {
+          topic_id: c.req.query('topic_id') ?? undefined,
+          source_group_id: c.req.query('source_group_id') ?? undefined,
+          source_message_id: c.req.query('source_message_id') ?? undefined,
+          scenario: c.req.query('scenario') ?? undefined,
+          status: c.req.query('status') ?? undefined,
+          target_bot: c.req.query('target_bot') ?? undefined,
+          limit,
+          offset,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
 
   // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
