@@ -28,7 +28,7 @@ export type AnalyticsAuditDecision = z.infer<typeof AnalyticsAuditDecisionSchema
 
 export const AnalyticsOverviewQuerySchema = z.object({
   range: AnalyticsRangeSchema.default('30d'),
-  scope: AnalyticsScopeSchema.default('project'),
+  scope: AnalyticsScopeSchema.default('all_authorized'),
   project_id: z.string().trim().min(1).max(60).optional(),
   type: AnalyticsTypeFilterSchema.default('all'),
 });

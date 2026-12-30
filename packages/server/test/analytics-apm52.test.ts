@@ -654,6 +654,18 @@ describe('APM-52: Efficiency & Cost Analytics Dashboard (Read-only SQL API + /an
       assert.equal(allData.kpi.retry_tasks_count, 3);
       assert.ok(allData.models.some((m) => m.model === 'gpt-5.4'));
 
+      // Default scope (omitted) -> all_authorized across all authorized projects
+      const resDefaultScope = await env.instance.app.request(
+        'http://localhost/api/analytics/overview?range=all',
+        { headers: { Authorization: `Bearer ${env.adminToken}` } },
+      );
+      assert.equal(resDefaultScope.status, 200);
+      const defaultScopeData = (await resDefaultScope.json()) as AnalyticsOverviewDTO;
+      assert.equal(defaultScopeData.filters.scope, 'all_authorized');
+      assert.equal(defaultScopeData.filters.project_id, null);
+      assert.equal(defaultScopeData.kpi.total_runs, 8);
+      assert.equal(defaultScopeData.authorized_projects.length, 2);
+
       // Range=all + scope=all_authorized merges alpha + beta
       const resAllAuth = await env.instance.app.request(
         'http://localhost/api/analytics/overview?range=all&scope=all_authorized',
@@ -795,23 +807,26 @@ describe('APM-52: Efficiency & Cost Analytics Dashboard (Read-only SQL API + /an
       );
       assert.equal(memberBetaAllAuthRes.status, 403);
 
-      // 6) Member requesting scope=all_authorized -> 200, ZERO leakage from beta!
-      const memberAllRes = await env.instance.app.request(
-        'http://localhost/api/analytics/overview?scope=all_authorized&range=all',
-        { headers: { Cookie: memberCookie } },
-      );
-      assert.equal(memberAllRes.status, 200);
-      const memberAllText = await memberAllRes.text();
-      assert.equal(memberAllText.includes('BET-1'), false, 'Leaked unauthorized task key');
-      assert.equal(memberAllText.includes('TOP SECRET BETA'), false, 'Leaked unauthorized task title');
-      assert.equal(memberAllText.includes('secret-beta-host'), false, 'Leaked unauthorized host');
-      assert.equal(memberAllText.includes('secret-beta-model'), false, 'Leaked unauthorized model');
-      const memberAllBody = JSON.parse(memberAllText) as AnalyticsOverviewDTO;
-      assert.equal(memberAllBody.kpi.total_runs, 1);
-      assert.deepEqual(
-        memberAllBody.authorized_projects.map((p) => p.id),
-        ['alpha'],
-      );
+      // 6) Member requesting default scope (omitted -> all_authorized) & explicit scope=all_authorized -> 200, ZERO leakage from beta!
+      for (const qs of ['?range=all', '?scope=all_authorized&range=all']) {
+        const memberAllRes = await env.instance.app.request(
+          `http://localhost/api/analytics/overview${qs}`,
+          { headers: { Cookie: memberCookie } },
+        );
+        assert.equal(memberAllRes.status, 200);
+        const memberAllText = await memberAllRes.text();
+        assert.equal(memberAllText.includes('BET-1'), false, `Leaked unauthorized task key for ${qs}`);
+        assert.equal(memberAllText.includes('TOP SECRET BETA'), false, `Leaked unauthorized task title for ${qs}`);
+        assert.equal(memberAllText.includes('secret-beta-host'), false, `Leaked unauthorized host for ${qs}`);
+        assert.equal(memberAllText.includes('secret-beta-model'), false, `Leaked unauthorized model for ${qs}`);
+        const memberAllBody = JSON.parse(memberAllText) as AnalyticsOverviewDTO;
+        assert.equal(memberAllBody.filters.scope, 'all_authorized');
+        assert.equal(memberAllBody.kpi.total_runs, 1);
+        assert.deepEqual(
+          memberAllBody.authorized_projects.map((p) => p.id),
+          ['alpha'],
+        );
+      }
 
       // 7) Invalid query params -> 400 VALIDATION_ERROR
       for (const invalidQs of [
@@ -909,12 +924,12 @@ describe('APM-52: Efficiency & Cost Analytics Dashboard (Read-only SQL API + /an
       { product: true, test_hub: false },
     );
 
-    // URL query sync round-trip & F5 restore
+    // URL query sync round-trip & F5 restore (default scope is all_authorized per AC-1)
     const parsedDefault = parseAnalyticsSearch('', 'agentpm');
     assert.deepEqual(parsedDefault, {
       range: '30d',
-      scope: 'project',
-      projectId: 'agentpm',
+      scope: 'all_authorized',
+      projectId: null,
       type: 'all',
     });
     const parsedCustom = parseAnalyticsSearch(
@@ -942,7 +957,7 @@ describe('APM-52: Efficiency & Cost Analytics Dashboard (Read-only SQL API + /an
     // Invalid query params safely fall back to defaults
     assert.deepEqual(
       parseAnalyticsSearch('?range=999d&scope=invalid&type=bad', 'agentpm'),
-      { range: '30d', scope: 'project', projectId: 'agentpm', type: 'all' },
+      { range: '30d', scope: 'all_authorized', projectId: null, type: 'all' },
     );
 
     // Safe formatters never produce NaN

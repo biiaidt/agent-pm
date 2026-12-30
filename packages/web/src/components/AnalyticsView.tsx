@@ -49,8 +49,8 @@ const RANGE_OPTIONS: Array<{ value: AnalyticsRange; label: string }> = [
 ];
 
 const SCOPE_OPTIONS: Array<{ value: AnalyticsScope; label: string }> = [
-  { value: 'project', label: '当前项目' },
   { value: 'all_authorized', label: '全部授权项目' },
+  { value: 'project', label: '当前项目' },
 ];
 
 const TYPE_OPTIONS: Array<{ value: AnalyticsTypeFilter; label: string }> = [

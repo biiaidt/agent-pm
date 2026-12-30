@@ -39,7 +39,7 @@ export function parseAnalyticsSearch(
   const rawScope = sp.get('scope')?.trim() ?? '';
   const scope: AnalyticsScope = VALID_SCOPES.has(rawScope as AnalyticsScope)
     ? (rawScope as AnalyticsScope)
-    : 'project';
+    : 'all_authorized';
 
   const rawType = sp.get('type')?.trim() ?? '';
   const type: AnalyticsTypeFilter = VALID_TYPES.has(rawType as AnalyticsTypeFilter)
