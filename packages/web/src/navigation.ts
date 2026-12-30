@@ -7,6 +7,7 @@ import type {
 
 export const TOP_LEVEL_NAV_MODULES = [
   'knowledge',
+  'conversations',
   'pipelines',
   'product',
   'test_hub',
@@ -18,6 +19,7 @@ export type NavGroupId = 'product' | 'test_hub';
 
 export type ActiveNavLeafId =
   | 'knowledge'
+  | 'conversations'
   | 'pipelines'
   | 'project_config'
   | 'global_skills'
@@ -68,6 +70,8 @@ export function getProductNavFromRoute(route: ParsedAppRoute): ProductNavView {
   switch (route.view) {
     case 'knowledge':
       return 'context';
+    case 'conversations':
+      return 'conversations';
     case 'pipelines':
       return 'pipelines';
     case 'project_config':
@@ -121,6 +125,8 @@ export function resolveActiveNavLeaf(params: {
   switch (productNav) {
     case 'context':
       return 'knowledge';
+    case 'conversations':
+      return 'conversations';
     case 'pipelines':
       return 'pipelines';
     case 'project_config':
@@ -145,14 +151,15 @@ export function resolveActiveNavLeaf(params: {
 
 /**
  * Returns the collapsible parent group that owns the given leaf, or `null` for
- * standalone top-level modules (`knowledge`, `pipelines`, `project_config`) and
- * bottom-left / global entries (`users`, `tokens`, `webhooks`).
+ * standalone top-level modules (`knowledge`, `conversations`, `pipelines`, `project_config`) and
+ * bottom-left / global entries (`global_skills`, `users`, `tokens`, `webhooks`).
  */
 export function resolveParentGroupForLeaf(
   leaf: ActiveNavLeafId,
 ): NavGroupId | null {
   switch (leaf) {
     case 'knowledge':
+    case 'conversations':
     case 'pipelines':
     case 'project_config':
     case 'global_skills':
@@ -182,6 +189,7 @@ export function resolveParentGroupForRoute(
   }
   if (
     route.view === 'knowledge' ||
+    route.view === 'conversations' ||
     route.view === 'pipelines' ||
     route.view === 'project_config' ||
     route.view === 'global_skills' ||

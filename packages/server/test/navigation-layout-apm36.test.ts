@@ -88,6 +88,7 @@ describe('APM-36: Unified 4-module navigation layout, routing & mutually-exclusi
   it('2. top-level module ordering, unique active leaf resolution & parent group mapping', () => {
     assert.deepEqual([...TOP_LEVEL_NAV_MODULES], [
       'knowledge',
+      'conversations',
       'pipelines',
       'product',
       'test_hub',

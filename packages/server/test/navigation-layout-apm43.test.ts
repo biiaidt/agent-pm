@@ -37,6 +37,7 @@ describe('APM-43: Move Webhook Settings from top-right header into bottom-left s
     // Top-level 5 business modules and Product Workbench sub-items never contain webhooks
     assert.deepEqual([...TOP_LEVEL_NAV_MODULES], [
       'knowledge',
+      'conversations',
       'pipelines',
       'product',
       'test_hub',

@@ -62,6 +62,7 @@ describe('APM-45: Global Skills Center Web UI, bottom-left nav placement, SPA fa
     assert.deepEqual([...getVisibleFooterAdminNavItems(false)], []);
     assert.deepEqual([...TOP_LEVEL_NAV_MODULES], [
       'knowledge',
+      'conversations',
       'pipelines',
       'product',
       'test_hub',

@@ -2,6 +2,7 @@ export type WorkbenchId = 'product' | 'test_hub';
 export type TestHubSection = 'runs' | 'human_queue' | 'suites';
 export type ProductNavView =
   | 'cockpit'
+  | 'conversations'
   | 'pipelines'
   | 'submissions'
   | 'device_test'
@@ -20,6 +21,7 @@ export interface ParsedTaskRoute {
 export type ParsedAppRoute =
   | { workbench: 'product'; view: 'workspace' }
   | { workbench: 'product'; view: 'knowledge' }
+  | { workbench: 'product'; view: 'conversations'; topicId?: string }
   | { workbench: 'product'; view: 'pipelines' }
   | { workbench: 'product'; view: 'project_config' }
   | { workbench: 'product'; view: 'global_skills'; skillSlug?: string }
@@ -160,6 +162,23 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'product', view: 'knowledge' };
   }
 
+  if (clean === '/conversations' || clean === '/conversations/') {
+    return { workbench: 'product', view: 'conversations' };
+  }
+
+  const conversationTopicMatch = /^\/conversations\/([^/]+)\/?$/.exec(clean);
+  if (conversationTopicMatch?.[1]) {
+    const decoded = safeDecodeSegment(conversationTopicMatch[1]);
+    if (decoded) {
+      return { workbench: 'product', view: 'conversations', topicId: decoded };
+    }
+    return { workbench: 'product', view: 'conversations' };
+  }
+
+  if (/^\/conversations\/.*$/.test(clean)) {
+    return { workbench: 'product', view: 'conversations' };
+  }
+
   if (/^\/pipelines(?:\/.*)?$/.test(clean)) {
     return { workbench: 'product', view: 'pipelines' };
   }
@@ -223,6 +242,17 @@ export function buildKnowledgeHref(): string {
 }
 
 /**
+ * Builds canonical Project Conversations Archive href (`/conversations` or `/conversations/:topicId`).
+ */
+export function buildConversationsHref(topicId?: string | null): string {
+  const clean = topicId?.trim();
+  if (clean) {
+    return `/conversations/${encodeURIComponent(clean)}`;
+  }
+  return '/conversations';
+}
+
+/**
  * Builds canonical Workflow Pipelines Memory Pool href.
  */
 export function buildPipelinesHref(): string {
@@ -254,6 +284,8 @@ export function buildProductSectionHref(nav: ProductNavView): string {
   switch (nav) {
     case 'context':
       return '/knowledge';
+    case 'conversations':
+      return '/conversations';
     case 'pipelines':
       return '/pipelines';
     case 'project_config':

@@ -17,6 +17,21 @@ import type {
   ContextBlockDTO,
   ContextCardDTO,
   ContextRevisionDTO,
+  BatchIngestConversationMessagesInput,
+  BatchIngestConversationMessagesResponse,
+  ConversationArchiveStatusDTO,
+  ConversationMessageContextWindowDTO,
+  ConversationMessageDTO,
+  ConversationMessageSource,
+  ConversationTopicCategory,
+  ConversationTopicDetailDTO,
+  ConversationTopicStatus,
+  ConvertTopicToTicketInput,
+  ListConversationTopicsResponse,
+  PromoteTopicToKnowledgeInput,
+  SearchProjectConversationsResponse,
+  UpdateConversationTopicStatusInput,
+  UpsertConversationTopicInput,
   CreateProjectInput,
   CreateGlobalSkillInput,
   CreateSubmissionInput,
@@ -1387,5 +1402,244 @@ export const api = {
       `/api/global-skills/${encodeURIComponent(slug)}/download${buildQuery({
         version: version !== undefined ? String(version) : undefined,
       })}`,
+  },
+
+  conversations: {
+    ingestMessages: (
+      projectId: string,
+      input: BatchIngestConversationMessagesInput,
+    ) =>
+      request<BatchIngestConversationMessagesResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/messages`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+
+    listMessages: (
+      projectId: string,
+      params?: {
+        source?: ConversationMessageSource;
+        thread_key?: string;
+        since?: string;
+        until?: string;
+        unlinked_only?: boolean;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<{
+        project_id: string;
+        messages: ConversationMessageDTO[];
+        total: number;
+        limit: number;
+        offset: number;
+      }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/messages${buildQuery({
+          source: params?.source,
+          thread_key: params?.thread_key,
+          since: params?.since,
+          until: params?.until,
+          unlinked_only:
+            params?.unlinked_only !== undefined
+              ? String(params.unlinked_only)
+              : undefined,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    getMessageContext: (
+      projectId: string,
+      messageId: string,
+      windowSize?: number,
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<ConversationMessageContextWindowDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/messages/${encodeURIComponent(messageId)}/context${buildQuery({
+          window: windowSize !== undefined ? String(windowSize) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    status: (projectId: string, requestOptions?: { signal?: AbortSignal }) =>
+      request<ConversationArchiveStatusDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/status`,
+        { signal: requestOptions?.signal },
+      ),
+
+    search: (
+      projectId: string,
+      params?: {
+        query?: string;
+        category?: ConversationTopicCategory;
+        status?: ConversationTopicStatus;
+        source?: ConversationMessageSource;
+        since?: string;
+        until?: string;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<SearchProjectConversationsResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/search${buildQuery({
+          q: params?.query,
+          category: params?.category,
+          status: params?.status,
+          source: params?.source,
+          since: params?.since,
+          until: params?.until,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    listTopics: (
+      projectId: string,
+      params?: {
+        query?: string;
+        category?: ConversationTopicCategory;
+        status?: ConversationTopicStatus;
+        source?: ConversationMessageSource;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<ListConversationTopicsResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics${buildQuery({
+          q: params?.query,
+          category: params?.category,
+          status: params?.status,
+          source: params?.source,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    getTopic: (
+      projectId: string,
+      topicId: string,
+      params?: {
+        include_messages?: boolean;
+        include_revisions?: boolean;
+        context_message_id?: string;
+        context_window?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<ConversationTopicDetailDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}${buildQuery({
+          include_messages:
+            params?.include_messages !== undefined
+              ? String(params.include_messages)
+              : undefined,
+          include_revisions:
+            params?.include_revisions !== undefined
+              ? String(params.include_revisions)
+              : undefined,
+          context_message_id: params?.context_message_id,
+          context_window:
+            params?.context_window !== undefined
+              ? String(params.context_window)
+              : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    createTopic: (projectId: string, input: UpsertConversationTopicInput) =>
+      request<{ created: boolean; topic: ConversationTopicDetailDTO }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+
+    updateTopic: (
+      projectId: string,
+      topicId: string,
+      input: Omit<UpsertConversationTopicInput, 'topic_id'>,
+    ) =>
+      request<{ created: boolean; topic: ConversationTopicDetailDTO }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}`,
+        {
+          method: 'PATCH',
+          body: input,
+        },
+      ),
+
+    mergeTopic: (
+      projectId: string,
+      topicId: string,
+      input: Omit<UpsertConversationTopicInput, 'topic_id'>,
+    ) =>
+      request<{ created: boolean; topic: ConversationTopicDetailDTO }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/merge`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+
+    updateTopicStatus: (
+      projectId: string,
+      topicId: string,
+      input: UpdateConversationTopicStatusInput,
+    ) =>
+      request<ConversationTopicDetailDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/status`,
+        {
+          method: 'PATCH',
+          body: input,
+        },
+      ),
+
+    deleteTopic: (projectId: string, topicId: string) =>
+      request<{ deleted: boolean; topic_id: string }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}`,
+        {
+          method: 'DELETE',
+        },
+      ),
+
+    convertToTicket: (
+      projectId: string,
+      topicId: string,
+      input: ConvertTopicToTicketInput = {},
+    ) =>
+      request<{
+        topic: ConversationTopicDetailDTO;
+        task: TaskDTO;
+        task_url: string;
+      }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/convert-ticket`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
+
+    promoteToKnowledge: (
+      projectId: string,
+      topicId: string,
+      input: PromoteTopicToKnowledgeInput = {},
+    ) =>
+      request<{
+        topic: ConversationTopicDetailDTO;
+        proposal: KnowledgeProposalDTO;
+      }>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/promote-knowledge`,
+        {
+          method: 'POST',
+          body: input,
+        },
+      ),
   },
 };

@@ -18,6 +18,7 @@ import {
   UserCircle2,
   Hand,
   Layers,
+  MessageSquareText,
   Workflow,
   ChevronDown,
   ChevronRight,
@@ -53,6 +54,7 @@ import {
   type ProductSubNavLeafId,
 } from './navigation';
 import {
+  buildConversationsHref,
   buildGlobalSkillsHref,
   buildProductHref,
   buildProductSectionHref,
@@ -83,6 +85,8 @@ import { AndonBanner } from './components/AndonBanner';
 import { WorkflowPipelinesView } from './components/WorkflowPipelinesView';
 import { WebhookSettingsView } from './components/WebhookSettingsView';
 import { GlobalSkillsView } from './components/GlobalSkillsView';
+import { ConversationsView } from './components/ConversationsView';
+import { canWriteConversationTopics } from './conversationsClient';
 
 const STORAGE_PROJECT_KEY = 'agent_pm_active_project';
 
@@ -91,6 +95,16 @@ function readSkillSlugFromSearch(): string | null {
   try {
     const slug = new URLSearchParams(window.location.search).get('slug')?.trim();
     return slug && slug.length > 0 ? slug : null;
+  } catch {
+    return null;
+  }
+}
+
+function readTopicIdFromSearch(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const topicId = new URLSearchParams(window.location.search).get('topic')?.trim();
+    return topicId && topicId.length > 0 ? topicId : null;
   } catch {
     return null;
   }
@@ -160,6 +174,11 @@ export default function App() {
       ? (initialRoute.skillSlug ?? readSkillSlugFromSearch())
       : null,
   );
+  const [routeConversationTopicId, setRouteConversationTopicId] = useState<string | null>(
+    initialRoute.workbench === 'product' && initialRoute.view === 'conversations'
+      ? (initialRoute.topicId ?? readTopicIdFromSearch())
+      : null,
+  );
   const [testHubSection, setTestHubSection] = useState<TestHubSection>(
     initialRoute.workbench === 'test_hub' ? initialRoute.section : 'runs',
   );
@@ -203,6 +222,7 @@ export default function App() {
   const isAdmin = userRole === 'admin';
   const canManageWebhooks = userRole === 'admin' || userRole === 'orchestrator';
   const canManageGlobalSkills = userRole === 'admin' || userRole === 'orchestrator';
+  const canWriteConversations = canWriteConversationTopics(userRole);
   const isTestHub = workbench === 'test_hub';
 
   const activeNavLeaf = resolveActiveNavLeaf({
@@ -236,6 +256,7 @@ export default function App() {
         if (parsed.view === 'task_detail') {
           setRouteTaskKey(parsed.taskKey);
           setRouteSkillSlug(null);
+          setRouteConversationTopicId(null);
           if (parsed.projectId) {
             setActiveProjectId(parsed.projectId);
           }
@@ -251,6 +272,11 @@ export default function App() {
           setRouteSkillSlug(
             parsed.view === 'global_skills'
               ? (parsed.skillSlug ?? readSkillSlugFromSearch())
+              : null,
+          );
+          setRouteConversationTopicId(
+            parsed.view === 'conversations'
+              ? (parsed.topicId ?? readTopicIdFromSearch())
               : null,
           );
           setProductNav(guardedNav);
@@ -280,6 +306,7 @@ export default function App() {
       } else {
         setRouteTaskKey(null);
         setRouteSkillSlug(null);
+        setRouteConversationTopicId(null);
         setTestHubSection(parsed.section);
         setRouteTestTaskId(parsed.section === 'runs' ? (parsed.testTaskId ?? null) : null);
         setRouteSuiteId(parsed.section === 'suites' ? (parsed.suiteId ?? null) : null);
@@ -357,6 +384,8 @@ export default function App() {
       document.title = `${routeTaskKey} · Agent PM 产品研发台`;
     } else if (productNav === 'context') {
       document.title = 'Agent PM · 项目知识库';
+    } else if (productNav === 'conversations') {
+      document.title = 'Agent PM · 对话留存';
     } else if (productNav === 'pipelines') {
       document.title = 'Agent PM · 流程记忆池';
     } else if (productNav === 'project_config') {
@@ -388,6 +417,7 @@ export default function App() {
       setWorkbench('product');
       setRouteTaskKey(null);
       setRouteSkillSlug(null);
+      setRouteConversationTopicId(null);
       setRouteTestTaskId(null);
       setRouteSuiteId(null);
       setProductNav(target);
@@ -424,6 +454,21 @@ export default function App() {
       setRouteSkillSlug(clean);
       const nextHref = buildGlobalSkillsHref(clean);
       const state = { workbench: 'product', nav: 'global_skills', skillSlug: clean };
+      if (options?.replace) {
+        replacePath(nextHref, state);
+      } else {
+        pushPath(nextHref, state);
+      }
+    },
+    [pushPath, replacePath],
+  );
+
+  const handleSelectConversationTopic = useCallback(
+    (topicId: string | null, options?: { replace?: boolean }) => {
+      const clean = topicId?.trim() || null;
+      setRouteConversationTopicId(clean);
+      const nextHref = buildConversationsHref(clean);
+      const state = { workbench: 'product', nav: 'conversations', topicId: clean };
       if (options?.replace) {
         replacePath(nextHref, state);
       } else {
@@ -544,9 +589,24 @@ export default function App() {
       } else if (routeTaskKey) {
         setRouteTaskKey(null);
         pushPath(buildProductHref(), { workbench: 'product', nav: 'cockpit' });
+      } else if (productNav === 'conversations' && routeConversationTopicId) {
+        setRouteConversationTopicId(null);
+        replacePath(buildConversationsHref(), {
+          workbench: 'product',
+          nav: 'conversations',
+        });
       }
     },
-    [workbench, routeTestTaskId, routeSuiteId, routeTaskKey, pushPath],
+    [
+      workbench,
+      routeTestTaskId,
+      routeSuiteId,
+      routeTaskKey,
+      productNav,
+      routeConversationTopicId,
+      pushPath,
+      replacePath,
+    ],
   );
 
   useEffect(() => {
@@ -815,6 +875,7 @@ export default function App() {
     setWorkbench('product');
     setRouteTaskKey(null);
     setRouteSkillSlug(null);
+    setRouteConversationTopicId(null);
     setRouteTestTaskId(null);
     setRouteSuiteId(null);
     setProductNav('cockpit');
@@ -923,7 +984,9 @@ export default function App() {
               ? `${activeProject?.name ?? '项目'} · 问题收件箱`
               : productNav === 'context'
                 ? `${activeProject?.name ?? '项目'} · 项目知识库`
-                : productNav === 'device_test'
+                : productNav === 'conversations'
+                  ? `${activeProject?.name ?? '项目'} · 对话留存`
+                  : productNav === 'device_test'
                   ? `${activeProject?.name ?? '项目'} · 待真机试测`
                   : `${activeProject?.name ?? 'Agent PM'} · 总览看板`;
 
@@ -1111,7 +1174,27 @@ export default function App() {
             )}
           </button>
 
-          {/* 2. 流程记忆池 (Standalone Top-Level Entry) */}
+          {/* 2. 对话留存 (Standalone Top-Level Entry, Immediately Below 项目知识库, APM-47) */}
+          <button
+            type="button"
+            data-testid="nav-conversations-btn"
+            data-top-level-module="conversations"
+            data-nav-leaf="conversations"
+            aria-current={activeNavLeaf === 'conversations' ? 'page' : undefined}
+            onClick={() => navigateProductNav('conversations')}
+            className={`w-full min-h-[44px] md:min-h-0 flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium duration-0 cursor-pointer ${
+              activeNavLeaf === 'conversations'
+                ? 'bg-sky-500/18 text-sky-100 border border-sky-400/50'
+                : 'text-slate-300 hover:text-slate-100 hover:bg-[#161c28]/60 border border-transparent'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 whitespace-nowrap">
+              <MessageSquareText className="w-4 h-4 text-sky-400 shrink-0" />
+              对话留存
+            </span>
+          </button>
+
+          {/* 3. 流程记忆池 (Standalone Top-Level Entry) */}
           <button
             type="button"
             data-testid="nav-pipelines-btn"
@@ -1964,6 +2047,17 @@ export default function App() {
                 onSelectTask={navigateToTask}
                 onKnowledgeMutated={handleKnowledgeMutated}
               />
+            ) : productNav === 'conversations' ? (
+              <ConversationsView
+                key={activeProject.id}
+                project={activeProject}
+                canWrite={canWriteConversations}
+                currentUserName={userName || currentUsername || '管理员'}
+                routeTopicId={routeConversationTopicId}
+                onSelectTopicRoute={handleSelectConversationTopic}
+                onSelectTask={navigateToTask}
+                onDataMutated={handleKnowledgeMutated}
+              />
             ) : productNav === 'project_config' ? (
               <ProjectConfigSection
                 project={activeProject}
@@ -2018,7 +2112,7 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Unified Bottom Navigation Bar (< md) — 5 Top-Level Modules in Strict Order (APM-40) */}
+        {/* Mobile Unified Bottom Navigation Bar (< md) — 6 Top-Level Modules in Strict Order (APM-47) */}
         <nav
           data-testid="mobile-bottom-nav"
           aria-label="移动端主导航"
@@ -2026,7 +2120,7 @@ export default function App() {
         >
           <div
             data-testid="mobile-bottom-nav-unified"
-            className="grid grid-cols-5 px-1 py-1 gap-0.5"
+            className="grid grid-cols-6 px-1 py-1 gap-0.5"
           >
             {/* 1. 项目知识库 */}
             <button
@@ -2054,7 +2148,23 @@ export default function App() {
               <span>知识库</span>
             </button>
 
-            {/* 2. 流程记忆池 */}
+            {/* 2. 对话留存 */}
+            <button
+              type="button"
+              data-testid="mobile-nav-conversations"
+              aria-current={activeNavLeaf === 'conversations' ? 'page' : undefined}
+              onClick={() => navigateProductNav('conversations')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 min-h-[50px] rounded-xl text-[10px] font-semibold duration-0 cursor-pointer whitespace-nowrap ${
+                activeNavLeaf === 'conversations'
+                  ? 'text-sky-200 bg-sky-500/18'
+                  : 'text-slate-400 active:bg-[#161c28]'
+              }`}
+            >
+              <MessageSquareText className="w-5 h-5" />
+              <span>对话</span>
+            </button>
+
+            {/* 3. 流程记忆池 */}
             <button
               type="button"
               data-testid="mobile-nav-pipelines"

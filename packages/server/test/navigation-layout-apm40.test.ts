@@ -29,6 +29,7 @@ describe('APM-40: Standalone top-level Project Config navigation & pure Knowledg
   it('AC-1: top-level primary navigation strictly has 5 items with project_config immediately below test_hub', () => {
     assert.deepEqual([...TOP_LEVEL_NAV_MODULES], [
       'knowledge',
+      'conversations',
       'pipelines',
       'product',
       'test_hub',
