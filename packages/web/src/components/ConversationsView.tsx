@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   ExternalLink,
   Link2,
   Loader2,
@@ -19,11 +22,13 @@ import {
 } from 'lucide-react';
 import type {
   ConversationArchiveStatusDTO,
+  ConversationChatStatus,
   ConversationMessageContextWindowDTO,
   ConversationMessageDTO,
   ConversationMessageSnippetDTO,
   ConversationMessageSource,
   ConversationTopicCategory,
+  ConversationTopicChatBindingDTO,
   ConversationTopicDetailDTO,
   ConversationTopicStatus,
   ConversationTopicSummaryDTO,
@@ -33,12 +38,20 @@ import { api } from '../api';
 import {
   CONVERSATION_CATEGORY_LIST,
   CONVERSATION_CATEGORY_META,
+  CONVERSATION_CHAT_STATUS_LIST,
+  CONVERSATION_CHAT_STATUS_META,
   CONVERSATION_SOURCE_LIST,
   CONVERSATION_SOURCE_META,
   CONVERSATION_STATUS_LIST,
   CONVERSATION_STATUS_META,
+  applyBindingUpdateToTopicDetail,
+  applyBindingUpdateToTopicSummary,
+  copyTextToClipboard,
   formatConversationApiError,
   isConversationResponseForActiveProject,
+  mergeTopicDetailPreservingRoutes,
+  resolveDisplayTargetBot,
+  resolveEffectiveChatStatus,
 } from '../conversationsClient';
 import { isAbortError } from '../humanQueueState';
 import { buildTaskHref, isPlainLeftClick } from '../routing';
@@ -46,6 +59,7 @@ import { formatDateTime, formatRelativeTime } from '../utils';
 import {
   ConvertToTicketModal,
   CrossLinkMessageModal,
+  ManageChatBindingModal,
   ManualIngestModal,
   PromoteToKnowledgeModal,
   UpsertTopicModal,
@@ -87,8 +101,12 @@ export function ConversationsView({
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<ConversationTopicCategory | ''>('');
   const [statusFilter, setStatusFilter] = useState<ConversationTopicStatus | ''>('');
+  const [chatStatusFilter, setChatStatusFilter] = useState<ConversationChatStatus | ''>('');
   const [sourceFilter, setSourceFilter] = useState<ConversationMessageSource | ''>('');
   const [unlinkedOnly, setUnlinkedOnly] = useState(false);
+
+  // List-card copy feedback
+  const [copiedListTopicId, setCopiedListTopicId] = useState<string | null>(null);
 
   // Archive overview counts
   const [archiveStatus, setArchiveStatus] = useState<ConversationArchiveStatusDTO | null>(
@@ -101,10 +119,11 @@ export function ConversationsView({
   const [loadingTopics, setLoadingTopics] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
-  // Hop 2: On-Demand Topic Detail
+  // Hop 2: On-Demand Topic Detail & Route Timeline
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(routeTopicId);
   const [topicDetail, setTopicDetail] = useState<ConversationTopicDetailDTO | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [loadingRoutes, setLoadingRoutes] = useState(false);
 
   // Raw Timeline Messages & Search Snippets
   const [messages, setMessages] = useState<ConversationMessageDTO[]>([]);
@@ -132,6 +151,7 @@ export function ConversationsView({
     useState<ConversationMessageDTO | null>(null);
   const [showConvertTicket, setShowConvertTicket] = useState(false);
   const [showPromoteKnowledge, setShowPromoteKnowledge] = useState(false);
+  const [showManageBinding, setShowManageBinding] = useState(false);
 
   // Feedback toast banner
   const [notice, setNotice] = useState<{
@@ -146,6 +166,8 @@ export function ConversationsView({
   const topicsSeqRef = useRef(0);
   const detailAbortRef = useRef<AbortController | null>(null);
   const detailSeqRef = useRef(0);
+  const routesAbortRef = useRef<AbortController | null>(null);
+  const routesSeqRef = useRef(0);
   const messagesAbortRef = useRef<AbortController | null>(null);
   const messagesSeqRef = useRef(0);
   const statusAbortRef = useRef<AbortController | null>(null);
@@ -177,10 +199,12 @@ export function ConversationsView({
     activeProjectIdRef.current = projectId;
     topicsAbortRef.current?.abort();
     detailAbortRef.current?.abort();
+    routesAbortRef.current?.abort();
     messagesAbortRef.current?.abort();
     statusAbortRef.current?.abort();
     topicsSeqRef.current += 1;
     detailSeqRef.current += 1;
+    routesSeqRef.current += 1;
     messagesSeqRef.current += 1;
     statusSeqRef.current += 1;
 
@@ -189,6 +213,7 @@ export function ConversationsView({
     setTopicsTotal(0);
     setSelectedTopicId(null);
     setTopicDetail(null);
+    setLoadingRoutes(false);
     setMessages([]);
     setMessagesTotal(0);
     setSearchMessageHits([]);
@@ -201,8 +226,10 @@ export function ConversationsView({
     setDebouncedQuery('');
     setCategoryFilter('');
     setStatusFilter('');
+    setChatStatusFilter('');
     setSourceFilter('');
     setUnlinkedOnly(false);
+    setCopiedListTopicId(null);
     setMobilePane('list');
     setShowManualIngest(false);
     setShowUpsertTopic(false);
@@ -210,6 +237,7 @@ export function ConversationsView({
     setCrossLinkMessage(null);
     setShowConvertTicket(false);
     setShowPromoteKnowledge(false);
+    setShowManageBinding(false);
   }, [projectId]);
 
   // Abort all requests on unmount
@@ -217,6 +245,7 @@ export function ConversationsView({
     return () => {
       topicsAbortRef.current?.abort();
       detailAbortRef.current?.abort();
+      routesAbortRef.current?.abort();
       messagesAbortRef.current?.abort();
       statusAbortRef.current?.abort();
     };
@@ -265,6 +294,7 @@ export function ConversationsView({
           query: debouncedQuery || undefined,
           category: categoryFilter || undefined,
           status: statusFilter || undefined,
+          chat_status: chatStatusFilter || undefined,
           source: sourceFilter || undefined,
           limit: 100,
         },
@@ -292,11 +322,12 @@ export function ConversationsView({
         setLoadingTopics(false);
       }
     }
-  }, [projectId, debouncedQuery, categoryFilter, statusFilter, sourceFilter]);
+  }, [projectId, debouncedQuery, categoryFilter, statusFilter, chatStatusFilter, sourceFilter]);
 
   const loadTopicDetail = useCallback(
     async (topicId: string) => {
       detailAbortRef.current?.abort();
+      routesAbortRef.current?.abort();
       const controller = new AbortController();
       detailAbortRef.current = controller;
       const seq = ++detailSeqRef.current;
@@ -306,7 +337,7 @@ export function ConversationsView({
         const detail = await api.conversations.getTopic(
           projectId,
           topicId,
-          { include_messages: true, include_revisions: true },
+          { include_messages: true, include_revisions: true, include_routes: true },
           { signal: controller.signal },
         );
         if (
@@ -329,6 +360,52 @@ export function ConversationsView({
       } finally {
         if (detailSeqRef.current === seq && !controller.signal.aborted) {
           setLoadingDetail(false);
+        }
+      }
+    },
+    [projectId],
+  );
+
+  const loadTopicRoutes = useCallback(
+    async (topicId: string) => {
+      routesAbortRef.current?.abort();
+      const controller = new AbortController();
+      routesAbortRef.current = controller;
+      const seq = ++routesSeqRef.current;
+
+      setLoadingRoutes(true);
+      try {
+        const res = await api.conversations.listRoutes(
+          projectId,
+          { topic_id: topicId, limit: 50 },
+          { signal: controller.signal },
+        );
+        if (
+          !isConversationResponseForActiveProject({
+            expectedProjectId: projectId,
+            activeProjectId: activeProjectIdRef.current,
+            responseProjectId: res.project_id,
+            expectedSeq: seq,
+            currentSeq: routesSeqRef.current,
+            aborted: controller.signal.aborted,
+          })
+        ) {
+          return;
+        }
+        setTopicDetail((prev) =>
+          prev && prev.id === topicId && prev.project_id === projectId
+            ? { ...prev, routes: res.routes }
+            : prev,
+        );
+      } catch (err) {
+        if (isAbortError(err) || routesSeqRef.current !== seq) return;
+        setNotice({
+          type: 'error',
+          text: formatConversationApiError(err, '刷新路由流水失败').message,
+        });
+      } finally {
+        if (routesSeqRef.current === seq && !controller.signal.aborted) {
+          setLoadingRoutes(false);
         }
       }
     },
@@ -490,8 +567,35 @@ export function ConversationsView({
     setDebouncedQuery('');
     setCategoryFilter('');
     setStatusFilter('');
+    setChatStatusFilter('');
     setSourceFilter('');
     setUnlinkedOnly(false);
+  }
+
+  async function handleCopyListChatId(topicId: string, chatId: string) {
+    const ok = await copyTextToClipboard(chatId);
+    if (ok) {
+      setCopiedListTopicId(topicId);
+      window.setTimeout(() => {
+        setCopiedListTopicId((cur) => (cur === topicId ? null : cur));
+      }, 1800);
+    }
+  }
+
+  function handleBindingUpdated(
+    binding: ConversationTopicChatBindingDTO,
+    successText: string,
+  ) {
+    setTopics((prev) => prev.map((t) => applyBindingUpdateToTopicSummary(t, binding)));
+    setTopicDetail((prev) =>
+      prev ? applyBindingUpdateToTopicDetail(prev, binding) : prev,
+    );
+    setNotice({ type: 'success', text: successText });
+    // Refresh topic detail & list so revisions and binding filter stay synchronized
+    void loadTopics();
+    if (selectedTopicId === binding.topic_id) {
+      void loadTopicDetail(binding.topic_id);
+    }
   }
 
   async function handleToggleTimelineContext(messageId: string) {
@@ -549,7 +653,12 @@ export function ConversationsView({
   }
 
   const hasActiveFilters = Boolean(
-    debouncedQuery || categoryFilter || statusFilter || sourceFilter || unlinkedOnly,
+    debouncedQuery ||
+      categoryFilter ||
+      statusFilter ||
+      chatStatusFilter ||
+      sourceFilter ||
+      unlinkedOnly,
   );
 
   // Guard against rendering stale project state during transition
@@ -607,7 +716,7 @@ export function ConversationsView({
           data-testid="conv-readonly-banner"
           className="px-4 py-2 rounded-xl bg-sky-500/8 border border-sky-500/25 text-xs text-sky-200/85"
         >
-          只读模式：当前角色仅可浏览与检索项目对话留存，管理员与编排者负责手工补录、交叉归档、转 Ticket 与知识库沉淀。
+          只读模式：当前角色仅可浏览与检索项目对话留存、独立对话绑定状态及群聊路由流水；管理员与编排者负责手工补录、独立对话换绑/解绑/关闭、转 Ticket 与知识库沉淀。
         </div>
       )}
 
@@ -792,22 +901,41 @@ export function ConversationsView({
             </select>
 
             {viewMode === 'topics' && (
-              <select
-                data-testid="conv-status-filter"
-                aria-label="按状态筛选"
-                value={statusFilter}
-                onChange={(e) =>
-                  setStatusFilter(e.target.value as ConversationTopicStatus | '')
-                }
-                className="flex-1 min-w-[110px] min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
-              >
-                <option value="">全部状态 (4)</option>
-                {CONVERSATION_STATUS_LIST.map((st) => (
-                  <option key={st} value={st}>
-                    {CONVERSATION_STATUS_META[st].label} ({st})
-                  </option>
-                ))}
-              </select>
+              <>
+                <select
+                  data-testid="conv-status-filter"
+                  aria-label="按状态筛选"
+                  value={statusFilter}
+                  onChange={(e) =>
+                    setStatusFilter(e.target.value as ConversationTopicStatus | '')
+                  }
+                  className="flex-1 min-w-[110px] min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                >
+                  <option value="">全部状态 (4)</option>
+                  {CONVERSATION_STATUS_LIST.map((st) => (
+                    <option key={st} value={st}>
+                      {CONVERSATION_STATUS_META[st].label} ({st})
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  data-testid="conv-chat-status-filter"
+                  aria-label="按绑定状态筛选"
+                  value={chatStatusFilter}
+                  onChange={(e) =>
+                    setChatStatusFilter(e.target.value as ConversationChatStatus | '')
+                  }
+                  className="flex-1 min-w-[125px] min-h-[44px] md:min-h-0 px-2.5 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-sm md:text-xs text-slate-200 focus:outline-none focus:border-sky-500/70"
+                >
+                  <option value="">全部绑定状态 (4)</option>
+                  {CONVERSATION_CHAT_STATUS_LIST.map((cs) => (
+                    <option key={cs} value={cs}>
+                      {CONVERSATION_CHAT_STATUS_META[cs].label} ({cs})
+                    </option>
+                  ))}
+                </select>
+              </>
             )}
 
             <select
@@ -925,13 +1053,26 @@ export function ConversationsView({
                   const active = selectedTopicId === topic.id;
                   const catMeta = CONVERSATION_CATEGORY_META[topic.category];
                   const statusMeta = CONVERSATION_STATUS_META[topic.status];
+                  const effectiveChatStatus = resolveEffectiveChatStatus(topic.chat_status);
+                  const chatStatusMeta = CONVERSATION_CHAT_STATUS_META[effectiveChatStatus];
+                  const displayBot = resolveDisplayTargetBot(projectId, topic.target_bot);
+                  const isCopied = copiedListTopicId === topic.id;
+
                   return (
-                    <button
+                    <div
                       key={topic.id}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       data-testid={`conv-topic-card-${topic.id}`}
                       data-topic-title={topic.title}
+                      data-chat-status={effectiveChatStatus}
                       onClick={() => handleSelectTopic(topic.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectTopic(topic.id);
+                        }
+                      }}
                       className={`w-full min-h-[44px] text-left p-3.5 transition cursor-pointer ${
                         active
                           ? 'bg-sky-500/12 border-l-2 border-l-sky-400'
@@ -939,7 +1080,7 @@ export function ConversationsView({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1.5 mb-1">
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           <span
                             className={`text-[10px] font-medium px-1.5 py-0.2 rounded border shrink-0 ${catMeta.bg} ${catMeta.border} ${catMeta.text}`}
                           >
@@ -949,6 +1090,16 @@ export function ConversationsView({
                             className={`text-[10px] font-medium px-1.5 py-0.2 rounded border shrink-0 ${statusMeta.bg} ${statusMeta.border} ${statusMeta.text}`}
                           >
                             {statusMeta.label}
+                          </span>
+                          <span
+                            data-testid={`conv-topic-chat-status-${topic.id}`}
+                            data-chat-status={effectiveChatStatus}
+                            className={`inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.2 rounded border shrink-0 ${chatStatusMeta.bg} ${chatStatusMeta.border} ${chatStatusMeta.text}`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${chatStatusMeta.dot}`}
+                            />
+                            {chatStatusMeta.label}
                           </span>
                         </div>
                         <span className="font-mono text-[10px] text-slate-500 shrink-0 tabular-nums">
@@ -964,6 +1115,58 @@ export function ConversationsView({
                         {debouncedQuery && topic.snippet
                           ? topic.snippet
                           : topic.summary_preview}
+                      </div>
+
+                      {/* Independent conversation binding strip */}
+                      <div className="mt-2 px-2 py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d]/80 space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] min-w-0">
+                          <span className="inline-flex items-center gap-1 font-mono text-sky-300/90 truncate max-w-full">
+                            <Bot className="w-3 h-3 shrink-0 text-sky-400" />
+                            <span className="truncate">{displayBot}</span>
+                          </span>
+                          {topic.last_routed_at && (
+                            <span className="font-mono text-slate-500 shrink-0">
+                              路由 {formatRelativeTime(topic.last_routed_at)}
+                            </span>
+                          )}
+                        </div>
+                        {(topic.chat_title || topic.orca_chat_id) && (
+                          <div className="flex items-center justify-between gap-1.5 min-w-0">
+                            <span className="text-[10px] text-slate-300 truncate min-w-0 flex-1">
+                              {topic.chat_title || topic.orca_chat_id}
+                            </span>
+                            {topic.orca_chat_id && (
+                              <button
+                                type="button"
+                                data-testid={`conv-list-copy-chat-id-${topic.id}`}
+                                data-copied={isCopied ? 'true' : 'false'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleCopyListChatId(
+                                    topic.id,
+                                    topic.orca_chat_id!,
+                                  );
+                                }}
+                                className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1 px-2 md:px-1.5 py-1 md:py-0.5 rounded bg-[#161c28] hover:bg-[#1e2636] border border-[#232c3d] font-mono text-[10px] text-slate-300 hover:text-sky-200 cursor-pointer shrink-0"
+                                title={`复制 ${topic.orca_chat_id}`}
+                              >
+                                {isCopied ? (
+                                  <>
+                                    <Check className="w-2.5 h-2.5 text-emerald-400" />
+                                    <span className="text-emerald-300">已复制</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="w-2.5 h-2.5" />
+                                    <span className="max-w-[84px] truncate">
+                                      {topic.orca_chat_id}
+                                    </span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
@@ -989,7 +1192,7 @@ export function ConversationsView({
                           {formatRelativeTime(topic.updated_at)}
                         </span>
                       </div>
-                    </button>
+                    </div>
                   );
                 })
               )}
@@ -1007,6 +1210,7 @@ export function ConversationsView({
               project={project}
               topic={safeTopicDetail}
               loading={loadingDetail}
+              routesLoading={loadingRoutes}
               canWrite={canWrite}
               onSelectTask={onSelectTask}
               onOpenMerge={() => {
@@ -1014,10 +1218,15 @@ export function ConversationsView({
                   void handleOpenUpsertTopic(safeTopicDetail);
                 }
               }}
+              onOpenManageBinding={() => {
+                if (safeTopicDetail) {
+                  setShowManageBinding(true);
+                }
+              }}
               onOpenConvertTicket={() => setShowConvertTicket(true)}
               onOpenPromoteKnowledge={() => setShowPromoteKnowledge(true)}
               onStatusChanged={(updated) => {
-                setTopicDetail(updated);
+                setTopicDetail((prev) => mergeTopicDetailPreservingRoutes(prev, updated));
                 setTopics((prev) =>
                   prev.map((t) =>
                     t.id === updated.id
@@ -1025,6 +1234,11 @@ export function ConversationsView({
                           ...t,
                           status: updated.status,
                           version: updated.version,
+                          target_bot: updated.target_bot,
+                          orca_chat_id: updated.orca_chat_id,
+                          chat_title: updated.chat_title,
+                          chat_status: updated.chat_status,
+                          chat_closed_at: updated.chat_closed_at,
                           updated_at: updated.updated_at,
                         }
                       : t,
@@ -1035,6 +1249,12 @@ export function ConversationsView({
                   type: 'success',
                   text: `议题状态已切换为「${CONVERSATION_STATUS_META[updated.status].label}」`,
                 });
+              }}
+              onBindingChanged={handleBindingUpdated}
+              onRefreshRoutes={() => {
+                if (safeTopicDetail) {
+                  void loadTopicRoutes(safeTopicDetail.id);
+                }
               }}
               onDeleted={(deletedId) => {
                 setTopicDetail(null);
@@ -1453,7 +1673,7 @@ export function ConversationsView({
             onSaved={(saved) => {
               setShowUpsertTopic(false);
               setUpsertExistingTopic(null);
-              setTopicDetail(saved);
+              setTopicDetail((prev) => mergeTopicDetailPreservingRoutes(prev, saved));
               setSelectedTopicId(saved.id);
               onSelectTopicRoute(saved.id);
               setViewMode('topics');
@@ -1467,6 +1687,24 @@ export function ConversationsView({
             }}
           />
 
+          {showManageBinding && safeTopicDetail && (
+            <ManageChatBindingModal
+              open={showManageBinding}
+              project={project}
+              topic={safeTopicDetail}
+              onClose={() => setShowManageBinding(false)}
+              onBound={(binding, action) => {
+                setShowManageBinding(false);
+                handleBindingUpdated(
+                  binding,
+                  action === 'rebind'
+                    ? `已换绑独立对话至 ${binding.orca_chat_id} (${binding.target_bot ?? resolveDisplayTargetBot(projectId, null)})`
+                    : `已绑定独立对话 ${binding.orca_chat_id} (${binding.target_bot ?? resolveDisplayTargetBot(projectId, null)})`,
+                );
+              }}
+            />
+          )}
+
           {showConvertTicket && safeTopicDetail && (
             <ConvertToTicketModal
               key={`convert-${safeTopicDetail.id}-${safeTopicDetail.version}`}
@@ -1476,7 +1714,7 @@ export function ConversationsView({
               onClose={() => setShowConvertTicket(false)}
               onConverted={(res) => {
                 setShowConvertTicket(false);
-                setTopicDetail(res.topic);
+                setTopicDetail((prev) => mergeTopicDetailPreservingRoutes(prev, res.topic));
                 void loadArchiveStatus();
                 void loadTopics();
                 onDataMutated?.();
@@ -1495,7 +1733,7 @@ export function ConversationsView({
               onClose={() => setShowPromoteKnowledge(false)}
               onPromoted={(res) => {
                 setShowPromoteKnowledge(false);
-                setTopicDetail(res.topic);
+                setTopicDetail((prev) => mergeTopicDetailPreservingRoutes(prev, res.topic));
                 void loadArchiveStatus();
                 void loadTopics();
                 onDataMutated?.();

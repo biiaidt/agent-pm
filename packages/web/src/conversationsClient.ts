@@ -1,13 +1,20 @@
-import type {
-  ActorRole,
-  ConversationMessageInput,
-  ConversationMessageSource,
-  ConversationTopicCategory,
-  ConversationTopicDetailDTO,
-  ConversationTopicRevisionAction,
-  ConversationTopicStatus,
-  KnowledgeKind,
-  TaskType,
+import {
+  defaultProjectMainBot,
+  type ActorRole,
+  type ConversationChatStatus,
+  type ConversationMessageInput,
+  type ConversationMessageSource,
+  type ConversationRouteAction,
+  type ConversationRouteScenario,
+  type ConversationRouteStatus,
+  type ConversationTopicCategory,
+  type ConversationTopicChatBindingDTO,
+  type ConversationTopicDetailDTO,
+  type ConversationTopicRevisionAction,
+  type ConversationTopicStatus,
+  type ConversationTopicSummaryDTO,
+  type KnowledgeKind,
+  type TaskType,
 } from '@agent-pm/shared';
 import { ApiError } from './api';
 
@@ -31,6 +38,13 @@ export const CONVERSATION_SOURCE_LIST: readonly ConversationMessageSource[] = [
   'group',
   'home',
   'manual',
+];
+
+export const CONVERSATION_CHAT_STATUS_LIST: readonly ConversationChatStatus[] = [
+  'active',
+  'closed',
+  'unbound',
+  'failed',
 ];
 
 export interface BadgeMeta {
@@ -140,6 +154,364 @@ export const CONVERSATION_SOURCE_META: Record<ConversationMessageSource, BadgeMe
     dot: 'bg-amber-400',
   },
 };
+
+export const CONVERSATION_CHAT_STATUS_META: Record<ConversationChatStatus, BadgeMeta> = {
+  active: {
+    label: '活跃绑定',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-400/45',
+    text: 'text-emerald-200',
+    dot: 'bg-emerald-400',
+  },
+  closed: {
+    label: '会话已关闭',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-500/40',
+    text: 'text-zinc-300',
+    dot: 'bg-zinc-400',
+  },
+  unbound: {
+    label: '未绑定',
+    bg: 'bg-slate-500/15',
+    border: 'border-slate-500/40',
+    text: 'text-slate-300',
+    dot: 'bg-slate-400',
+  },
+  failed: {
+    label: '路由异常',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-400/45',
+    text: 'text-rose-200',
+    dot: 'bg-rose-400',
+  },
+};
+
+export interface RouteActionMeta {
+  label: string;
+  shortCode: string;
+  badgeClass: string;
+}
+
+export const CONVERSATION_ROUTE_ACTION_META: Record<
+  ConversationRouteAction,
+  RouteActionMeta
+> = {
+  create_new_chat: {
+    label: '新建独立对话',
+    shortCode: 'create_new',
+    badgeClass: 'bg-sky-500/15 border-sky-400/40 text-sky-200',
+  },
+  send_existing_chat: {
+    label: '复用活跃会话',
+    shortCode: 'reuse_active',
+    badgeClass: 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200',
+  },
+  rebuild_new_chat: {
+    label: '关闭摘要重建',
+    shortCode: 'rebuild_closed',
+    badgeClass: 'bg-amber-500/15 border-amber-400/40 text-amber-200',
+  },
+  skip_light_interaction: {
+    label: '轻互动跳过',
+    shortCode: 'skip_light',
+    badgeClass: 'bg-zinc-500/15 border-zinc-500/40 text-zinc-300',
+  },
+  duplicate_noop: {
+    label: '幂等防重跳过',
+    shortCode: 'duplicate_noop',
+    badgeClass: 'bg-slate-500/15 border-slate-500/40 text-slate-300',
+  },
+};
+
+export const CONVERSATION_ROUTE_SCENARIO_META: Record<
+  ConversationRouteScenario,
+  { label: string; badgeClass: string }
+> = {
+  single_topic_new: {
+    label: '单议题新话',
+    badgeClass: 'bg-sky-500/12 border-sky-400/35 text-sky-200',
+  },
+  multi_topic_split: {
+    label: '多议题拆条',
+    badgeClass: 'bg-indigo-500/15 border-indigo-400/40 text-indigo-200',
+  },
+  resume_active: {
+    label: '续聊活跃会话',
+    badgeClass: 'bg-emerald-500/12 border-emerald-400/35 text-emerald-200',
+  },
+  rebuild_closed: {
+    label: '关闭重建会话',
+    badgeClass: 'bg-amber-500/12 border-amber-400/35 text-amber-200',
+  },
+  light_interaction_skip: {
+    label: '轻互动直通',
+    badgeClass: 'bg-zinc-500/12 border-zinc-500/35 text-zinc-300',
+  },
+};
+
+export const CONVERSATION_ROUTE_STATUS_META: Record<ConversationRouteStatus, BadgeMeta> = {
+  sent: {
+    label: '已投递',
+    bg: 'bg-emerald-500/15',
+    border: 'border-emerald-400/45',
+    text: 'text-emerald-200',
+    dot: 'bg-emerald-400',
+  },
+  dispatched: {
+    label: '已派发',
+    bg: 'bg-sky-500/15',
+    border: 'border-sky-400/40',
+    text: 'text-sky-200',
+    dot: 'bg-sky-400',
+  },
+  planned: {
+    label: '已规划',
+    bg: 'bg-indigo-500/15',
+    border: 'border-indigo-400/40',
+    text: 'text-indigo-200',
+    dot: 'bg-indigo-400',
+  },
+  skipped: {
+    label: '已跳过',
+    bg: 'bg-zinc-500/15',
+    border: 'border-zinc-500/40',
+    text: 'text-zinc-300',
+    dot: 'bg-zinc-400',
+  },
+  failed: {
+    label: '投递失败',
+    bg: 'bg-rose-500/15',
+    border: 'border-rose-400/45',
+    text: 'text-rose-200',
+    dot: 'bg-rose-400',
+  },
+};
+
+export function resolveEffectiveChatStatus(
+  chatStatus: ConversationChatStatus | null | undefined,
+): ConversationChatStatus {
+  if (
+    chatStatus === 'active' ||
+    chatStatus === 'closed' ||
+    chatStatus === 'unbound' ||
+    chatStatus === 'failed'
+  ) {
+    return chatStatus;
+  }
+  return 'unbound';
+}
+
+export function resolveDisplayTargetBot(
+  projectId: string,
+  targetBot: string | null | undefined,
+): string {
+  const clean = targetBot?.trim();
+  return clean && clean.length > 0 ? clean : defaultProjectMainBot(projectId);
+}
+
+export function getRouteActionMeta(action: string): RouteActionMeta {
+  if (action in CONVERSATION_ROUTE_ACTION_META) {
+    return CONVERSATION_ROUTE_ACTION_META[action as ConversationRouteAction];
+  }
+  return {
+    label: action,
+    shortCode: action,
+    badgeClass: 'bg-slate-500/15 border-slate-500/40 text-slate-300',
+  };
+}
+
+export function getRouteStatusMeta(status: string): BadgeMeta {
+  if (status in CONVERSATION_ROUTE_STATUS_META) {
+    return CONVERSATION_ROUTE_STATUS_META[status as ConversationRouteStatus];
+  }
+  if (status === 'succeeded') {
+    return CONVERSATION_ROUTE_STATUS_META.sent;
+  }
+  return {
+    label: status,
+    bg: 'bg-slate-500/15',
+    border: 'border-slate-500/40',
+    text: 'text-slate-300',
+    dot: 'bg-slate-400',
+  };
+}
+
+/**
+ * AC-3: When switching a topic status to `resolved` or `parked` while it has
+ * an `active` independent conversation binding, prompt the user whether to
+ * synchronously mark the independent chat as `closed`.
+ */
+export function shouldPromptLinkedChatClose(
+  prevStatus: ConversationTopicStatus,
+  nextStatus: ConversationTopicStatus,
+  chatStatus: ConversationChatStatus | null | undefined,
+): boolean {
+  return (
+    prevStatus !== nextStatus &&
+    (nextStatus === 'resolved' || nextStatus === 'parked') &&
+    chatStatus === 'active'
+  );
+}
+
+export function canManageTopicChatBinding(
+  role: ActorRole | '' | null | undefined,
+): boolean {
+  return canWriteConversationTopics(role);
+}
+
+export interface ChatBindingFormValidationResult {
+  ok: boolean;
+  error?: string;
+  payload?: {
+    action: 'bind' | 'rebind';
+    orca_chat_id: string;
+    target_bot: string;
+    chat_title?: string | null;
+    source_group_id?: string | null;
+    reason?: string;
+  };
+}
+
+export function validateChatBindingForm(input: {
+  projectId: string;
+  action: 'bind' | 'rebind';
+  orcaChatId: string;
+  targetBot: string;
+  chatTitle: string;
+  sourceGroupId: string;
+  reason: string;
+}): ChatBindingFormValidationResult {
+  const cleanChatId = input.orcaChatId.trim();
+  if (!cleanChatId) {
+    return { ok: false, error: '请填写有效的 orca_chat_id' };
+  }
+  if (cleanChatId.length > 200) {
+    return { ok: false, error: 'orca_chat_id 长度不能超过 200 字符' };
+  }
+  const cleanBot = input.targetBot.trim() || defaultProjectMainBot(input.projectId);
+  if (cleanBot.length > 120) {
+    return { ok: false, error: '目标 Bot 名称长度不能超过 120 字符' };
+  }
+  const cleanTitle = input.chatTitle.trim();
+  if (cleanTitle.length > 240) {
+    return { ok: false, error: '独立对话标题长度不能超过 240 字符' };
+  }
+  const cleanGroupId = input.sourceGroupId.trim();
+  if (cleanGroupId.length > 200) {
+    return { ok: false, error: '来源群聊 ID 长度不能超过 200 字符' };
+  }
+  const cleanReason = input.reason.trim();
+  if (cleanReason.length > 1000) {
+    return { ok: false, error: '操作备注长度不能超过 1000 字符' };
+  }
+  return {
+    ok: true,
+    payload: {
+      action: input.action,
+      orca_chat_id: cleanChatId,
+      target_bot: cleanBot,
+      ...(cleanTitle ? { chat_title: cleanTitle } : {}),
+      ...(cleanGroupId ? { source_group_id: cleanGroupId } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
+    },
+  };
+}
+
+export function applyBindingUpdateToTopicSummary(
+  topic: ConversationTopicSummaryDTO,
+  binding: ConversationTopicChatBindingDTO,
+): ConversationTopicSummaryDTO {
+  if (topic.id !== binding.topic_id || topic.project_id !== binding.project_id) {
+    return topic;
+  }
+  return {
+    ...topic,
+    status: binding.topic_status,
+    target_bot: binding.target_bot,
+    orca_chat_id: binding.orca_chat_id,
+    chat_title: binding.chat_title,
+    chat_status: binding.chat_status,
+    source_group_id: binding.source_group_id,
+    chat_bound_at: binding.chat_bound_at,
+    chat_closed_at: binding.chat_closed_at,
+    last_routed_at: binding.last_routed_at,
+    updated_at: binding.updated_at,
+  };
+}
+
+export function applyBindingUpdateToTopicDetail(
+  detail: ConversationTopicDetailDTO,
+  binding: ConversationTopicChatBindingDTO,
+): ConversationTopicDetailDTO {
+  if (detail.id !== binding.topic_id || detail.project_id !== binding.project_id) {
+    return detail;
+  }
+  return {
+    ...detail,
+    status: binding.topic_status,
+    target_bot: binding.target_bot,
+    orca_chat_id: binding.orca_chat_id,
+    chat_title: binding.chat_title,
+    chat_status: binding.chat_status,
+    source_group_id: binding.source_group_id,
+    chat_bound_at: binding.chat_bound_at,
+    chat_closed_at: binding.chat_closed_at,
+    last_routed_at: binding.last_routed_at,
+    updated_at: binding.updated_at,
+  };
+}
+
+export function mergeTopicDetailPreservingRoutes(
+  prev: ConversationTopicDetailDTO | null,
+  next: ConversationTopicDetailDTO,
+): ConversationTopicDetailDTO {
+  if (
+    prev &&
+    prev.id === next.id &&
+    prev.project_id === next.project_id &&
+    next.routes === undefined &&
+    prev.routes !== undefined
+  ) {
+    return {
+      ...next,
+      routes: prev.routes,
+    };
+  }
+  return next;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  const value = String(text ?? '');
+  if (!value) return false;
+  try {
+    if (
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // fall through to textarea fallback
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const el = document.createElement('textarea');
+    el.value = value;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    el.style.pointerEvents = 'none';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 export const CONVERSATION_REVISION_ACTION_LABELS: Record<
   ConversationTopicRevisionAction,

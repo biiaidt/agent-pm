@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
+  Bot,
   CheckCircle2,
   GitMerge,
   Link2,
   Loader2,
   MessageSquarePlus,
   Plus,
+  PowerOff,
   Send,
   Sparkles,
   Ticket,
@@ -20,6 +22,7 @@ import {
   type ConversationMessageDTO,
   type ConversationMessageSource,
   type ConversationTopicCategory,
+  type ConversationTopicChatBindingDTO,
   type ConversationTopicDetailDTO,
   type ConversationTopicStatus,
   type ConversationTopicSummaryDTO,
@@ -34,6 +37,7 @@ import { api } from '../api';
 import {
   CONVERSATION_CATEGORY_LIST,
   CONVERSATION_CATEGORY_META,
+  CONVERSATION_CHAT_STATUS_META,
   CONVERSATION_SOURCE_LIST,
   CONVERSATION_SOURCE_META,
   CONVERSATION_STATUS_LIST,
@@ -45,7 +49,10 @@ import {
   deriveKnowledgeSlugForTopic,
   formatConversationApiError,
   parseManualDiscussionTranscript,
+  resolveDisplayTargetBot,
+  resolveEffectiveChatStatus,
   splitCommaTags,
+  validateChatBindingForm,
   type ManualParseMode,
 } from '../conversationsClient';
 import { KNOWLEDGE_KIND_META } from '../knowledgeDiff';
@@ -1596,6 +1603,407 @@ export function PromoteToKnowledgeModal({
               <Sparkles className="w-3.5 h-3.5" />
             )}
             提交知识库候选
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// --- 6. Manual Bind / Rebind Independent Conversation Modal (APM-49) ---
+
+interface ManageChatBindingModalProps {
+  open: boolean;
+  project: ProjectDTO;
+  topic: ConversationTopicDetailDTO | null;
+  onClose: () => void;
+  onBound: (binding: ConversationTopicChatBindingDTO, action: 'bind' | 'rebind') => void;
+}
+
+export function ManageChatBindingModal({
+  open,
+  project,
+  topic,
+  onClose,
+  onBound,
+}: ManageChatBindingModalProps) {
+  const isRebind = Boolean(
+    topic && topic.orca_chat_id && topic.chat_status !== 'unbound',
+  );
+  const [orcaChatId, setOrcaChatId] = useState('');
+  const [targetBot, setTargetBot] = useState('');
+  const [chatTitle, setChatTitle] = useState('');
+  const [sourceGroupId, setSourceGroupId] = useState('');
+  const [reason, setReason] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Initialize form ONLY when opening or switching topic/project — never wiped by background updates
+  useEffect(() => {
+    if (!open || !topic) return;
+    setError(null);
+    setOrcaChatId(topic.orca_chat_id ?? '');
+    setTargetBot(resolveDisplayTargetBot(project.id, topic.target_bot));
+    setChatTitle(topic.chat_title ?? topic.title);
+    setSourceGroupId(topic.source_group_id ?? '');
+    setReason('');
+  }, [open, topic?.id, project.id]);
+
+  // Clear draft immediately when switching projects (strict APM-30 isolation)
+  useEffect(() => {
+    setOrcaChatId('');
+    setTargetBot('');
+    setChatTitle('');
+    setSourceGroupId('');
+    setReason('');
+    setError(null);
+  }, [project.id]);
+
+  if (!open || !topic) return null;
+
+  const effectiveStatus = resolveEffectiveChatStatus(topic.chat_status);
+  const statusMeta = CONVERSATION_CHAT_STATUS_META[effectiveStatus];
+
+  async function handleSubmit() {
+    if (!topic) return;
+    const action: 'bind' | 'rebind' = isRebind ? 'rebind' : 'bind';
+    const validation = validateChatBindingForm({
+      projectId: project.id,
+      action,
+      orcaChatId,
+      targetBot,
+      chatTitle,
+      sourceGroupId,
+      reason,
+    });
+    if (!validation.ok || !validation.payload) {
+      setError(validation.error ?? '请检查绑定表单参数');
+      return;
+    }
+
+    setSubmitting(true);
+    setError(null);
+    try {
+      const updated = await api.conversations.manageTopicBinding(
+        project.id,
+        topic.id,
+        validation.payload,
+      );
+      onBound(updated, action);
+    } catch (err) {
+      setError(formatConversationApiError(err, '保存独立对话绑定失败').message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div
+      data-testid="conv-binding-modal"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl max-h-[90dvh] overflow-y-auto bg-[#11161f] border border-[#2d394f] rounded-2xl shadow-2xl shadow-black/60 p-4 sm:p-5 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#232c3d]">
+          <div className="flex items-center gap-2 min-w-0">
+            <Bot className="w-4 h-4 text-sky-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-100 truncate">
+              {isRebind ? '换绑独立对话 (rebind)' : '手工绑定独立对话 (bind)'}
+            </h3>
+          </div>
+          <button
+            type="button"
+            data-testid="conv-binding-modal-close"
+            onClick={onClose}
+            className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] cursor-pointer"
+            aria-label="关闭弹窗"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Current binding summary */}
+        <div className="p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-1.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-slate-200 truncate">{topic.title}</span>
+            <span
+              className={`text-[10px] font-medium px-2 py-0.5 rounded border ${statusMeta.bg} ${statusMeta.border} ${statusMeta.text}`}
+            >
+              当前：{statusMeta.label} ({effectiveStatus})
+            </span>
+          </div>
+          <div className="text-[11px] text-slate-400 break-all">
+            默认归属主总管：
+            <span className="font-mono text-sky-300 ml-1">
+              {resolveDisplayTargetBot(project.id, null)}
+            </span>
+            {topic.orca_chat_id && (
+              <>
+                {' · '}原会话：
+                <span className="font-mono text-slate-300 ml-1">
+                  {topic.orca_chat_id}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-3">
+          <div className="space-y-1">
+            <label className="block text-[11px] font-medium text-slate-400">
+              独立对话 ID (orca_chat_id) *
+            </label>
+            <input
+              data-testid="conv-binding-input-chat-id"
+              type="text"
+              value={orcaChatId}
+              onChange={(e) => setOrcaChatId(e.target.value)}
+              placeholder="如：chat_agentpm_main_001"
+              className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-slate-400">
+                目标 Bot（默认 {resolveDisplayTargetBot(project.id, null)}）
+              </label>
+              <input
+                data-testid="conv-binding-input-target-bot"
+                type="text"
+                value={targetBot}
+                onChange={(e) => setTargetBot(e.target.value)}
+                placeholder={resolveDisplayTargetBot(project.id, null)}
+                className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-medium text-slate-400">
+                来源群聊标识（可选）
+              </label>
+              <input
+                data-testid="conv-binding-input-source-group"
+                type="text"
+                value={sourceGroupId}
+                onChange={(e) => setSourceGroupId(e.target.value)}
+                placeholder="如：group_agentpm_work"
+                className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] font-mono text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-medium text-slate-400">
+              独立对话标题 (chat_title)
+            </label>
+            <input
+              data-testid="conv-binding-input-chat-title"
+              type="text"
+              value={chatTitle}
+              onChange={(e) => setChatTitle(e.target.value)}
+              placeholder="如：登录页白屏定位与修复专项"
+              className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="block text-[11px] font-medium text-slate-400">
+              变更备注（可选，记入演进修订时间线）
+            </label>
+            <input
+              data-testid="conv-binding-input-reason"
+              type="text"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="如：原独立会话已归档，切换至新主总管会话"
+              className="w-full min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] border border-[#232c3d] text-xs text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500/70"
+            />
+          </div>
+        </div>
+
+        {error && (
+          <div
+            data-testid="conv-binding-modal-error"
+            className="px-3 py-2 rounded-lg bg-rose-500/12 border border-rose-500/35 text-xs text-rose-200 flex items-start gap-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="break-words">{error}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#232c3d]">
+          <button
+            type="button"
+            data-testid="conv-binding-modal-cancel"
+            onClick={onClose}
+            className="min-h-[44px] md:min-h-0 px-3.5 py-2 md:py-1.5 rounded-lg bg-[#161c28] border border-[#232c3d] text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="conv-binding-modal-submit"
+            disabled={submitting}
+            onClick={handleSubmit}
+            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 px-4 py-2 md:py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 text-slate-950 font-semibold text-xs cursor-pointer"
+          >
+            {submitting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Link2 className="w-3.5 h-3.5" />
+            )}
+            {isRebind ? '确认换绑并置为活跃' : '确认绑定并置为活跃'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// --- 7. Linked Close Confirmation Modal on Topic Resolved / Parked (APM-49 AC-3) ---
+
+interface LinkedChatCloseModalProps {
+  open: boolean;
+  project: ProjectDTO;
+  topic: ConversationTopicDetailDTO | null;
+  targetStatus: ConversationTopicStatus | null;
+  submitting: boolean;
+  error: string | null;
+  onConfirmCloseBoth: () => void;
+  onConfirmStatusOnly: () => void;
+  onCancel: () => void;
+}
+
+export function LinkedChatCloseModal({
+  open,
+  project,
+  topic,
+  targetStatus,
+  submitting,
+  error,
+  onConfirmCloseBoth,
+  onConfirmStatusOnly,
+  onCancel,
+}: LinkedChatCloseModalProps) {
+  if (!open || !topic || !targetStatus) return null;
+
+  const nextStatusMeta = CONVERSATION_STATUS_META[targetStatus];
+  const displayBot = resolveDisplayTargetBot(project.id, topic.target_bot);
+
+  return (
+    <div
+      data-testid="conv-linked-close-modal"
+      className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"
+      onClick={() => {
+        if (!submitting) onCancel();
+      }}
+    >
+      <div
+        className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[#11161f] border border-[#2d394f] rounded-2xl shadow-2xl shadow-black/60 p-4 sm:p-5 space-y-4"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#232c3d]">
+          <div className="flex items-center gap-2 min-w-0">
+            <PowerOff className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 className="text-sm font-semibold text-slate-100 truncate">
+              是否同步关闭已绑定的独立对话？
+            </h3>
+          </div>
+          <button
+            type="button"
+            data-testid="conv-linked-close-x"
+            disabled={submitting}
+            onClick={onCancel}
+            className="min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-[#161c28] cursor-pointer"
+            aria-label="关闭弹窗"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="space-y-2.5 text-xs text-slate-300 leading-relaxed">
+          <p>
+            你正在将议题状态切换为{' '}
+            <span
+              className={`inline-flex items-center px-2 py-0.5 rounded border font-medium ${nextStatusMeta.bg} ${nextStatusMeta.border} ${nextStatusMeta.text}`}
+            >
+              {nextStatusMeta.label} ({targetStatus})
+            </span>
+            ，当前议题仍存在 <strong className="text-emerald-300">活跃 (active)</strong>{' '}
+            独立对话绑定：
+          </p>
+          <div className="p-3 rounded-xl bg-[#0b0e14] border border-[#232c3d] space-y-1 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-400">目标 Bot：</span>
+              <span className="font-mono text-sky-300">{displayBot}</span>
+            </div>
+            {topic.chat_title && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-400">会话标题：</span>
+                <span className="text-slate-100 break-words">{topic.chat_title}</span>
+              </div>
+            )}
+            {topic.orca_chat_id && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-400">orca_chat_id：</span>
+                <span className="font-mono text-slate-200 break-all">
+                  {topic.orca_chat_id}
+                </span>
+              </div>
+            )}
+          </div>
+          <p className="text-[11px] text-slate-400">
+            同步标记为 <span className="font-mono text-zinc-300">closed</span>{' '}
+            后，后续若群聊再次重启该议题，路由引擎会自动基于精炼摘要重建新会话。
+          </p>
+        </div>
+
+        {error && (
+          <div
+            data-testid="conv-linked-close-error"
+            className="px-3 py-2 rounded-lg bg-rose-500/12 border border-rose-500/35 text-xs text-rose-200 flex items-start gap-2"
+          >
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="break-words">{error}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#232c3d]">
+          <button
+            type="button"
+            data-testid="conv-linked-close-cancel"
+            disabled={submitting}
+            onClick={onCancel}
+            className="min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#161c28] border border-[#232c3d] text-xs text-slate-300 hover:text-slate-100 cursor-pointer"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            data-testid="conv-linked-close-status-only"
+            disabled={submitting}
+            onClick={onConfirmStatusOnly}
+            className="min-h-[44px] md:min-h-0 px-3 py-2 md:py-1.5 rounded-lg bg-[#0b0e14] hover:bg-[#161c28] border border-[#2d394f] text-xs text-slate-200 cursor-pointer"
+          >
+            仅切换议题状态
+          </button>
+          <button
+            type="button"
+            data-testid="conv-linked-close-confirm-both"
+            disabled={submitting}
+            onClick={onConfirmCloseBoth}
+            className="min-h-[44px] md:min-h-0 inline-flex items-center gap-1.5 px-3.5 py-2 md:py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-semibold text-xs cursor-pointer"
+          >
+            {submitting ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <PowerOff className="w-3.5 h-3.5" />
+            )}
+            同步关闭独立对话并更新状态
           </button>
         </div>
       </div>

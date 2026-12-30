@@ -20,14 +20,20 @@ import type {
   BatchIngestConversationMessagesInput,
   BatchIngestConversationMessagesResponse,
   ConversationArchiveStatusDTO,
+  ConversationChatStatus,
   ConversationMessageContextWindowDTO,
   ConversationMessageDTO,
   ConversationMessageSource,
+  ConversationRouteScenario,
+  ConversationRouteStatus,
   ConversationTopicCategory,
+  ConversationTopicChatBindingDTO,
   ConversationTopicDetailDTO,
   ConversationTopicStatus,
   ConvertTopicToTicketInput,
+  ListConversationRoutesResponse,
   ListConversationTopicsResponse,
+  ManageTopicChatBindingInput,
   PromoteTopicToKnowledgeInput,
   SearchProjectConversationsResponse,
   UpdateConversationTopicStatusInput,
@@ -1477,6 +1483,7 @@ export const api = {
         query?: string;
         category?: ConversationTopicCategory;
         status?: ConversationTopicStatus;
+        chat_status?: ConversationChatStatus;
         source?: ConversationMessageSource;
         since?: string;
         until?: string;
@@ -1490,6 +1497,7 @@ export const api = {
           q: params?.query,
           category: params?.category,
           status: params?.status,
+          chat_status: params?.chat_status,
           source: params?.source,
           since: params?.since,
           until: params?.until,
@@ -1505,6 +1513,7 @@ export const api = {
         query?: string;
         category?: ConversationTopicCategory;
         status?: ConversationTopicStatus;
+        chat_status?: ConversationChatStatus;
         source?: ConversationMessageSource;
         limit?: number;
         offset?: number;
@@ -1516,6 +1525,7 @@ export const api = {
           q: params?.query,
           category: params?.category,
           status: params?.status,
+          chat_status: params?.chat_status,
           source: params?.source,
           limit: params?.limit !== undefined ? String(params.limit) : undefined,
           offset: params?.offset !== undefined ? String(params.offset) : undefined,
@@ -1529,6 +1539,7 @@ export const api = {
       params?: {
         include_messages?: boolean;
         include_revisions?: boolean;
+        include_routes?: boolean;
         context_message_id?: string;
         context_window?: number;
       },
@@ -1544,11 +1555,66 @@ export const api = {
             params?.include_revisions !== undefined
               ? String(params.include_revisions)
               : undefined,
+          include_routes:
+            params?.include_routes !== undefined
+              ? String(params.include_routes)
+              : undefined,
           context_message_id: params?.context_message_id,
           context_window:
             params?.context_window !== undefined
               ? String(params.context_window)
               : undefined,
+        })}`,
+        { signal: requestOptions?.signal },
+      ),
+
+    getTopicBinding: (
+      projectId: string,
+      topicId: string,
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<ConversationTopicChatBindingDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/binding`,
+        { signal: requestOptions?.signal },
+      ),
+
+    manageTopicBinding: (
+      projectId: string,
+      topicId: string,
+      input: ManageTopicChatBindingInput,
+    ) =>
+      request<ConversationTopicChatBindingDTO>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/topics/${encodeURIComponent(topicId)}/binding`,
+        {
+          method: 'PUT',
+          body: input,
+        },
+      ),
+
+    listRoutes: (
+      projectId: string,
+      params?: {
+        topic_id?: string;
+        source_group_id?: string;
+        source_message_id?: string;
+        scenario?: ConversationRouteScenario;
+        status?: ConversationRouteStatus;
+        target_bot?: string;
+        limit?: number;
+        offset?: number;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<ListConversationRoutesResponse>(
+        `/api/projects/${encodeURIComponent(projectId)}/conversations/routes${buildQuery({
+          topic_id: params?.topic_id,
+          source_group_id: params?.source_group_id,
+          source_message_id: params?.source_message_id,
+          scenario: params?.scenario,
+          status: params?.status,
+          target_bot: params?.target_bot,
+          limit: params?.limit !== undefined ? String(params.limit) : undefined,
+          offset: params?.offset !== undefined ? String(params.offset) : undefined,
         })}`,
         { signal: requestOptions?.signal },
       ),
