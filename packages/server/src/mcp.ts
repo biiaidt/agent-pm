@@ -75,9 +75,14 @@ import {
   HeartbeatWorkflowPipelineSchema,
   ListWorkflowPipelinesQuerySchema,
   RecoverWorkflowPipelineSchema,
+  ConversationMessageSourceSchema,
+  ConversationTopicCategorySchema,
+  ConversationTopicStatusSchema,
+  UpsertConversationTopicBaseSchema,
 } from '@agent-pm/shared';
 import { z } from 'zod';
 import type { AuthActor } from './auth.js';
+import type { ConversationsService } from './conversations.js';
 import { HttpError, isHttpError } from './errors.js';
 import type { GlobalSkillsService } from './global-skills.js';
 import { MAX_ARTIFACT_BYTES, type AgentPmService } from './service.js';
@@ -142,6 +147,7 @@ export function createMcpServer(
   testHub?: TestHubService,
   workflowPipelines?: WorkflowPipelineService,
   globalSkills?: GlobalSkillsService,
+  conversations?: ConversationsService,
 ): McpServer {
   const server = new McpServer({
     name: 'agent-pm',
@@ -809,6 +815,9 @@ export function createMcpServer(
   if (globalSkills) {
     registerGlobalSkillTools(server, globalSkills, actor);
   }
+  if (conversations) {
+    registerConversationTools(server, conversations, actor);
+  }
 
   return server;
 }
@@ -1323,6 +1332,71 @@ function registerGlobalSkillTools(
   );
 }
 
+/**
+ * APM-46 Project Conversation Archive two-hop token-saving MCP tools (3):
+ * - search_project_conversations (hop 1: topic summaries & matched snippets only, never raw message dumps)
+ * - get_conversation_topic (hop 2: on-demand topic detail, revisions, linked excerpts/messages & context window)
+ * - upsert_conversation_topic (RBAC-guarded create/append/merge with N:M message_links & excerpts)
+ */
+function registerConversationTools(
+  server: McpServer,
+  conversations: ConversationsService,
+  actor: AuthActor,
+): void {
+  server.registerTool(
+    'search_project_conversations',
+    {
+      description:
+        'First-hop read-only hybrid search (FTS5 trigram + CJK short-word LIKE) over project conversation topics and messages. Returns ONLY lightweight topic summaries (summary_preview, snippet, linked_task_keys, message_count) and bounded message snippets — NEVER raw full message bodies. Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        query: z.string().trim().max(500).optional(),
+        category: ConversationTopicCategorySchema.optional(),
+        status: ConversationTopicStatusSchema.optional(),
+        source: ConversationMessageSourceSchema.optional(),
+        since: z.string().trim().max(80).optional(),
+        until: z.string().trim().max(80).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        offset: z.number().int().min(0).optional(),
+      },
+    },
+    async ({ project_id, ...query }) =>
+      runTool(() => conversations.searchConversations(project_id, query, actor)),
+  );
+
+  server.registerTool(
+    'get_conversation_topic',
+    {
+      description:
+        'Second-hop read-only detail fetch for a single project conversation topic. Expands full summary, revision timeline, N:M linked messages with per-topic excerpts & optional start_offset/end_offset, and optional surrounding context window (context_message_id + context_window). Strictly project_id isolated; allowed for admin/orchestrator/worker/member.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        topic_id: z.string().min(1),
+        include_messages: z.boolean().optional(),
+        include_revisions: z.boolean().optional(),
+        context_message_id: z.string().trim().min(1).max(200).optional(),
+        context_window: z.number().int().min(0).max(20).optional(),
+      },
+    },
+    async ({ project_id, topic_id, ...query }) =>
+      runTool(() => conversations.getTopicDetail(project_id, topic_id, query, actor)),
+  );
+
+  server.registerTool(
+    'upsert_conversation_topic',
+    {
+      description:
+        'Create a new project conversation topic or incrementally append/merge into an existing topic (topic_id), supporting N:M cross-message linking with independent excerpt and optional start_offset/end_offset, automatic version bumping, and revision history. Admin/orchestrator ONLY (worker/member 403); enforces 422 assertNoSecrets and redaction.',
+      inputSchema: {
+        project_id: z.string().min(1),
+        ...UpsertConversationTopicBaseSchema.shape,
+      },
+    },
+    async ({ project_id, ...input }) =>
+      runTool(() => conversations.upsertTopic(project_id, input, actor)),
+  );
+}
+
 export async function handleMcpRequest(
   request: Request,
   service: AgentPmService,
@@ -1330,6 +1404,7 @@ export async function handleMcpRequest(
   testHub?: TestHubService,
   workflowPipelines?: WorkflowPipelineService,
   globalSkills?: GlobalSkillsService,
+  conversations?: ConversationsService,
 ): Promise<Response> {
   if (request.method !== 'POST') {
     return new Response(
@@ -1351,7 +1426,14 @@ export async function handleMcpRequest(
     );
   }
 
-  const server = createMcpServer(service, actor, testHub, workflowPipelines, globalSkills);
+  const server = createMcpServer(
+    service,
+    actor,
+    testHub,
+    workflowPipelines,
+    globalSkills,
+    conversations,
+  );
   // Allow up to 25MB binary (base64 ~33.4MB) + JSON-RPC framing so upload_run_artifact
   // and upload_test_artifact honor MAX_ARTIFACT_BYTES (25MB) rather than MCP SDK's 4MB default.
   const transport = new WebStandardStreamableHTTPServerTransport({

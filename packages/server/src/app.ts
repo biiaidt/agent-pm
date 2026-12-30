@@ -29,6 +29,7 @@ import {
   type AuthActor,
 } from './auth.js';
 import { loadConfig, type ServerConfig } from './config.js';
+import { ConversationsService } from './conversations.js';
 import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
 import { HttpError, isHttpError } from './errors.js';
 import { GlobalSkillsService } from './global-skills.js';
@@ -135,6 +136,7 @@ export interface AppInstance {
   testHub: TestHubService;
   workflowPipelines: WorkflowPipelineService;
   globalSkills: GlobalSkillsService;
+  conversations: ConversationsService;
   webhookDispatcher: HumanWebhookDispatcher;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
@@ -160,6 +162,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const testHub = new TestHubService(db, config.artifactsDir, webhookDispatcher);
   const workflowPipelines = new WorkflowPipelineService(db, webhookDispatcher);
   const globalSkills = new GlobalSkillsService(db);
+  const conversations = new ConversationsService(db, service);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -2161,6 +2164,248 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(globalSkills.deleteSkill(requireParam(c, 'slug'), c.get('actor')));
   });
 
+  // --- Project Conversation Archive & Auto-Classification (APM-46, project-scoped) ---
+
+  app.post('/api/projects/:id/conversations/messages', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = conversations.ingestMessages(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(result, result.inserted_count > 0 ? 201 : 200);
+  });
+
+  app.get('/api/projects/:id/conversations/messages', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    if (limit !== undefined && !Number.isInteger(limit)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'limit must be an integer');
+    }
+    if (offset !== undefined && !Number.isInteger(offset)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'offset must be an integer');
+    }
+    const unlinkedRaw = c.req.query('unlinked_only');
+    let unlinkedOnly: boolean | undefined;
+    if (unlinkedRaw !== undefined) {
+      if (unlinkedRaw === 'true' || unlinkedRaw === '1') unlinkedOnly = true;
+      else if (unlinkedRaw === 'false' || unlinkedRaw === '0') unlinkedOnly = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'unlinked_only must be boolean');
+    }
+    return c.json(
+      conversations.listMessages(
+        requireParam(c, 'id'),
+        {
+          source: c.req.query('source') ?? undefined,
+          thread_key: c.req.query('thread_key') ?? undefined,
+          since: c.req.query('since') ?? undefined,
+          until: c.req.query('until') ?? undefined,
+          unlinked_only: unlinkedOnly,
+          limit,
+          offset,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/conversations/messages/:messageId/context', requireAuth, (c) => {
+    const windowRaw = c.req.query('window');
+    const windowSize = windowRaw !== undefined ? Number(windowRaw) : undefined;
+    if (windowSize !== undefined && !Number.isInteger(windowSize)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'window must be an integer');
+    }
+    return c.json(
+      conversations.getMessageContextWindow(
+        requireParam(c, 'id'),
+        requireParam(c, 'messageId'),
+        windowSize,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/conversations/status', requireAuth, (c) => {
+    return c.json(conversations.getArchiveStatus(requireParam(c, 'id'), c.get('actor')));
+  });
+
+  app.get('/api/projects/:id/conversations/search', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    if (limit !== undefined && !Number.isInteger(limit)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'limit must be an integer');
+    }
+    if (offset !== undefined && !Number.isInteger(offset)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'offset must be an integer');
+    }
+    return c.json(
+      conversations.searchConversations(
+        requireParam(c, 'id'),
+        {
+          query: c.req.query('q') ?? c.req.query('query') ?? undefined,
+          category: c.req.query('category') ?? undefined,
+          status: c.req.query('status') ?? undefined,
+          source: c.req.query('source') ?? undefined,
+          since: c.req.query('since') ?? undefined,
+          until: c.req.query('until') ?? undefined,
+          limit,
+          offset,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.get('/api/projects/:id/conversations/topics', requireAuth, (c) => {
+    const limitRaw = c.req.query('limit');
+    const offsetRaw = c.req.query('offset');
+    const limit = limitRaw !== undefined ? Number(limitRaw) : undefined;
+    const offset = offsetRaw !== undefined ? Number(offsetRaw) : undefined;
+    if (limit !== undefined && !Number.isInteger(limit)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'limit must be an integer');
+    }
+    if (offset !== undefined && !Number.isInteger(offset)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'offset must be an integer');
+    }
+    return c.json(
+      conversations.listTopics(
+        requireParam(c, 'id'),
+        {
+          query: c.req.query('q') ?? c.req.query('query') ?? undefined,
+          category: c.req.query('category') ?? undefined,
+          status: c.req.query('status') ?? undefined,
+          source: c.req.query('source') ?? undefined,
+          limit,
+          offset,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post('/api/projects/:id/conversations/topics', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const result = conversations.upsertTopic(requireParam(c, 'id'), body, c.get('actor'));
+    return c.json(result, result.created ? 201 : 200);
+  });
+
+  app.get('/api/projects/:id/conversations/topics/:topicId', requireAuth, (c) => {
+    const incMsgRaw = c.req.query('include_messages');
+    const incRevRaw = c.req.query('include_revisions');
+    const winRaw = c.req.query('context_window');
+    let includeMessages: boolean | undefined;
+    let includeRevisions: boolean | undefined;
+    if (incMsgRaw !== undefined) {
+      if (incMsgRaw === 'true' || incMsgRaw === '1') includeMessages = true;
+      else if (incMsgRaw === 'false' || incMsgRaw === '0') includeMessages = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'include_messages must be boolean');
+    }
+    if (incRevRaw !== undefined) {
+      if (incRevRaw === 'true' || incRevRaw === '1') includeRevisions = true;
+      else if (incRevRaw === 'false' || incRevRaw === '0') includeRevisions = false;
+      else throw new HttpError(400, 'VALIDATION_ERROR', 'include_revisions must be boolean');
+    }
+    const contextWindow = winRaw !== undefined ? Number(winRaw) : undefined;
+    if (contextWindow !== undefined && !Number.isInteger(contextWindow)) {
+      throw new HttpError(400, 'VALIDATION_ERROR', 'context_window must be an integer');
+    }
+    return c.json(
+      conversations.getTopicDetail(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        {
+          include_messages: includeMessages,
+          include_revisions: includeRevisions,
+          context_message_id: c.req.query('context_message_id') ?? undefined,
+          context_window: contextWindow,
+        },
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.patch('/api/projects/:id/conversations/topics/:topicId', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const payload =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? { ...(body as Record<string, unknown>), topic_id: requireParam(c, 'topicId') }
+        : body;
+    return c.json(conversations.upsertTopic(requireParam(c, 'id'), payload, c.get('actor')));
+  });
+
+  app.post('/api/projects/:id/conversations/topics/:topicId/merge', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    const payload =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? {
+            mode: 'merge',
+            ...(body as Record<string, unknown>),
+            topic_id: requireParam(c, 'topicId'),
+          }
+        : body;
+    return c.json(conversations.upsertTopic(requireParam(c, 'id'), payload, c.get('actor')));
+  });
+
+  app.patch('/api/projects/:id/conversations/topics/:topicId/status', requireAuth, async (c) => {
+    const body = await readJsonBody(c);
+    return c.json(
+      conversations.updateTopicStatus(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        body,
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.delete('/api/projects/:id/conversations/topics/:topicId', requireAuth, (c) => {
+    return c.json(
+      conversations.deleteTopic(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        c.get('actor'),
+      ),
+    );
+  });
+
+  app.post(
+    '/api/projects/:id/conversations/topics/:topicId/convert-ticket',
+    requireAuth,
+    async (c) => {
+      let body: unknown = {};
+      const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        body = await readJsonBody(c);
+      }
+      const result = conversations.convertTopicToTicket(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        body,
+        c.get('actor'),
+      );
+      return c.json(result, 201);
+    },
+  );
+
+  app.post(
+    '/api/projects/:id/conversations/topics/:topicId/promote-knowledge',
+    requireAuth,
+    async (c) => {
+      let body: unknown = {};
+      const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+      if (contentType.includes('application/json')) {
+        body = await readJsonBody(c);
+      }
+      const result = conversations.promoteTopicToKnowledge(
+        requireParam(c, 'id'),
+        requireParam(c, 'topicId'),
+        body,
+        c.get('actor'),
+      );
+      return c.json(result, 201);
+    },
+  );
+
   // --- MCP (Bearer token required, 100% backward-compatible) ---
   app.all('/mcp', async (c) => {
     const actor = authenticateBearer(db, c.req.header('authorization'));
@@ -2170,7 +2415,15 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
         401,
       );
     }
-    return handleMcpRequest(c.req.raw, service, actor, testHub, workflowPipelines, globalSkills);
+    return handleMcpRequest(
+      c.req.raw,
+      service,
+      actor,
+      testHub,
+      workflowPipelines,
+      globalSkills,
+      conversations,
+    );
   });
 
   app.all('/mcp/*', (c) => {
@@ -2255,6 +2508,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     testHub,
     workflowPipelines,
     globalSkills,
+    conversations,
     webhookDispatcher,
     loginRateLimiter,
     close: () => {

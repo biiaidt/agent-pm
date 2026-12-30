@@ -914,6 +914,130 @@ CREATE INDEX IF NOT EXISTS idx_global_skill_versions_slug_version
   ON global_skill_versions(slug, version DESC);
 `;
 
+/**
+ * APM-46: Project Conversation Archive & Auto-Classification tables.
+ * Strictly additive and DQS=0 compliant (single-quoted string literals only).
+ */
+const CONVERSATION_ARCHIVE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS conversation_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  external_msg_id TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'manual',
+  thread_key TEXT NOT NULL DEFAULT '',
+  sender TEXT NOT NULL,
+  content TEXT NOT NULL,
+  sent_at TEXT NOT NULL,
+  auto_labels_json TEXT NOT NULL DEFAULT '{}',
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  UNIQUE(project_id, external_msg_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS conversation_topics (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  category TEXT NOT NULL,
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'open',
+  version INTEGER NOT NULL DEFAULT 1,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  linked_knowledge_proposal_id TEXT,
+  redaction_reasons_json TEXT NOT NULL DEFAULT '[]',
+  created_by_role TEXT NOT NULL,
+  created_by_name TEXT NOT NULL,
+  updated_by_role TEXT NOT NULL,
+  updated_by_name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS conversation_topic_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  start_offset INTEGER,
+  end_offset INTEGER,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(topic_id, message_id),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (topic_id) REFERENCES conversation_topics(id) ON DELETE CASCADE,
+  FOREIGN KEY (message_id) REFERENCES conversation_messages(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS conversation_topic_revisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  topic_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL,
+  status TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  change_summary TEXT NOT NULL DEFAULT '',
+  linked_task_keys_json TEXT NOT NULL DEFAULT '[]',
+  linked_knowledge_proposal_id TEXT,
+  actor_role TEXT NOT NULL,
+  actor_name TEXT NOT NULL,
+  actor_user_id TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE(topic_id, version),
+  FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY (topic_id) REFERENCES conversation_topics(id) ON DELETE CASCADE
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_topics_fts USING fts5(
+  topic_id UNINDEXED,
+  project_id UNINDEXED,
+  category UNINDEXED,
+  title,
+  summary,
+  tags_text,
+  excerpts_text,
+  tokenize='trigram'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS conversation_messages_fts USING fts5(
+  message_id UNINDEXED,
+  project_id UNINDEXED,
+  source UNINDEXED,
+  sender,
+  content,
+  labels_text,
+  tokenize='trigram'
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_messages_project_sent
+  ON conversation_messages(project_id, source, sent_at DESC, id);
+
+CREATE INDEX IF NOT EXISTS idx_conv_messages_project_thread_sent
+  ON conversation_messages(project_id, source, thread_key, sent_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topics_project_status_updated
+  ON conversation_topics(project_id, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topics_project_category_updated
+  ON conversation_topics(project_id, category, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topic_msgs_topic
+  ON conversation_topic_messages(topic_id, created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topic_msgs_message
+  ON conversation_topic_messages(message_id);
+
+CREATE INDEX IF NOT EXISTS idx_conv_topic_revs_topic_ver
+  ON conversation_topic_revisions(topic_id, version DESC);
+`;
+
 function hasColumn(db: Db, table: string, column: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   return cols.some((c) => c.name === column);
@@ -1452,6 +1576,9 @@ function runAdditiveMigrations(db: Db): void {
 
   // APM-44: Global Skills Center tables (strictly additive)
   db.exec(GLOBAL_SKILLS_SCHEMA_SQL);
+
+  // APM-46: Project Conversation Archive & Auto-Classification tables (strictly additive)
+  db.exec(CONVERSATION_ARCHIVE_SCHEMA_SQL);
 }
 
 function migrateWebhookDeliveriesNullableProject(db: Db): void {

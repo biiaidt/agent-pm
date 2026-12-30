@@ -1398,3 +1398,24 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   - `DUPLICATE_CHECKPOINT_KEY` / `INVALID_WHEN_EXPRESSION` / `UNRESOLVED_TEMPLATE_PARAM`
   - `CHECKPOINT_COVERAGE_INCOMPLETE` / `CHECKPOINT_INVALID_KEY` / `CHECKPOINT_OBSERVED_INSUFFICIENT` / `CHECKPOINT_EVIDENCE_REQUIRED` / `CHECKPOINT_VERDICT_MISMATCH`
 - **`429`**：`TOO_MANY_ATTEMPTS`（登录接口触发账号或 IP 频率限制）
+
+---
+
+## 9. 项目对话留存与自动分类归档（APM-46，按 `project_id` 隔离）
+
+- **REST API**（所有端点强制鉴权 + `project_id` 作用域隔离 + `422 SECRET_LEAK_DETECTED` + 敏感键值/Bearer 脱敏）：
+  - `POST /api/projects/:id/conversations/messages`：按 `(project_id, external_msg_id)` 幂等批量追加消息 + 0-Token 规则初标（`admin`/`orchestrator`/`worker` 允许，`member` 403）
+  - `GET /api/projects/:id/conversations/messages` & `GET /api/projects/:id/conversations/messages/:messageId/context?window=3`：消息分页浏览与同项目同来源前后文回溯（四角色只读）
+  - `GET /api/projects/:id/conversations/status`：消息/议题分类与状态统计（四角色只读）
+  - `GET /api/projects/:id/conversations/search?q=...&category=&status=&source=&since=&until=&limit=`：FTS5 `trigram` + 中文短词 `LIKE` 混合检索（仅返议题摘要与受限片段，不返完整原文）
+  - `GET /api/projects/:id/conversations/topics` & `GET /api/projects/:id/conversations/topics/:topicId`：议题列表（摘要无原文）与详情（含 N:M `excerpt`/`start_offset`/`end_offset`、修订时间线 `revisions[]` 与可选 `context_message_id` 窗口）
+  - `POST /api/projects/:id/conversations/topics`、`PATCH /api/projects/:id/conversations/topics/:topicId`、`POST /api/projects/:id/conversations/topics/:topicId/merge`：创建与增量 `append`/`merge`/`replace`（递增 `version` 并写 `conversation_topic_revisions`，仅 `admin`/`orchestrator`）
+  - `PATCH /api/projects/:id/conversations/topics/:topicId/status`：4 态切换（`open`/`ticketed`/`resolved`/`parked`，仅 `admin`/`orchestrator`）
+  - `DELETE /api/projects/:id/conversations/topics/:topicId`：删除未转单议题（已 `ticketed` 或 `linked_task_keys` 非空返回 `409 TOPIC_TICKETED_PROTECTED`）
+  - `POST /api/projects/:id/conversations/topics/:topicId/convert-ticket`：一键转结构化 Ticket 并回写 `linked_task_keys` + `status="ticketed"`（重复转单默认 `409 TOPIC_ALREADY_TICKETED`，传 `force_new=true` 可追加）
+  - `POST /api/projects/:id/conversations/topics/:topicId/promote-knowledge`：一键沉淀至 `knowledge_proposals` 并回写 `linked_knowledge_proposal_id`
+- **MCP 工具（3 个）**：
+  - `search_project_conversations`（只读第一跳，四角色）
+  - `get_conversation_topic`（只读第二跳，四角色）
+  - `upsert_conversation_topic`（创建/增量合并与 N:M 摘录挂载，仅 `admin`/`orchestrator`，`worker`/`member` 403）
+- **0-Token CLI**：`skills/agent-pm/scripts/archive-chat.mjs`（子命令 `ingest`/`search`/`status`，支持 `--dry-run`、`processed_cursor` 本地增量游标与 `--json`）。

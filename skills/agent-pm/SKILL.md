@@ -145,3 +145,18 @@ description: >-
   ```
 - **新机器冷启动**：`curl -fsSL http://<HOST>:3200/api/global-skills/bootstrap.mjs | node - --url http://<HOST>:3200 --token <TOKEN>`（或下载 `GET /api/global-skills/:slug/download` `.zip`）。
 - **两跳省 Token 只读 MCP**：先 `list_global_skills`（轻量索引无正文），按需再 `get_global_skill(slug, file_paths?)`（默认仅返 `SKILL.md` + 附属文件清单）。
+
+---
+
+## 7. 项目对话留存与自动归档（0-Token CLI + 两跳 MCP）
+
+- **0-Token 增量采集与检索（绝不经 MCP 灌大段聊天记录）**：使用零依赖脚本 `scripts/archive-chat.mjs`（按 `project_id` 隔离、`external_msg_id` 幂等去重、本地 `processed_cursor` 断点续传、`assertNoSecrets` 422 拦截 + 脱敏）：
+  ```bash
+  node "<SKILL_DIR>/scripts/archive-chat.mjs" ingest -p <PROJECT_ID> -i ./chat.jsonl --source group --dry-run
+  node "<SKILL_DIR>/scripts/archive-chat.mjs" search -p <PROJECT_ID> "<关键词>" --category bug --json
+  node "<SKILL_DIR>/scripts/archive-chat.mjs" status -p <PROJECT_ID>
+  ```
+- **两跳省 Token MCP 与 N:M 交叉归档**：
+  - 第一跳只读 `search_project_conversations`（FTS5 `trigram` + 中文短词混合检索，仅返议题摘要与命中片段，绝不进 `get_project_snapshot`）；
+  - 第二跳只读 `get_conversation_topic`（按需展开单议题修订时间线、关联消息 `excerpt` 及前后文窗口）；
+  - 管理归档 `upsert_conversation_topic`（仅 `admin`/`orchestrator`，支持单消息 N:M 挂入多议题并留独立 `excerpt`、`append`/`merge` 递增 `version`；REST 另提供 `/convert-ticket` 与 `/promote-knowledge`，禁删已转单历史）。

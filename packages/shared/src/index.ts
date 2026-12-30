@@ -15,3 +15,4 @@ export * from './knowledge.js';
 export * from './skill-distillation.js';
 export * from './workflow-pipeline.js';
 export * from './global-skills.js';
+export * from './conversations.js';
