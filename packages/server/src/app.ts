@@ -28,6 +28,7 @@ import {
   verifyPasswordDummy,
   type AuthActor,
 } from './auth.js';
+import { AnalyticsService } from './analytics.js';
 import { loadConfig, type ServerConfig } from './config.js';
 import { ConversationsService } from './conversations.js';
 import { bootstrapDefaultTokens, openDatabase, parseJson, type Db } from './db.js';
@@ -137,6 +138,7 @@ export interface AppInstance {
   workflowPipelines: WorkflowPipelineService;
   globalSkills: GlobalSkillsService;
   conversations: ConversationsService;
+  analytics: AnalyticsService;
   webhookDispatcher: HumanWebhookDispatcher;
   loginRateLimiter: LoginRateLimiter;
   close: () => void;
@@ -163,6 +165,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   const workflowPipelines = new WorkflowPipelineService(db, webhookDispatcher);
   const globalSkills = new GlobalSkillsService(db);
   const conversations = new ConversationsService(db, service);
+  const analytics = new AnalyticsService(db);
   const loginRateLimiter = new LoginRateLimiter({
     windowMs: config.loginRateLimitWindowMs,
     maxPerAccount: config.loginRateLimitMaxPerAccount,
@@ -416,6 +419,21 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   app.delete('/api/users/:id', requireAuth, (c) => {
     const result = service.deleteUser(requireParam(c, 'id'), c.get('actor'));
     return c.json(result);
+  });
+
+  // --- Analytics (Read-only SQL aggregation, APM-52) ---
+  app.get('/api/analytics/overview', requireAuth, (c) => {
+    return c.json(
+      analytics.getOverview(
+        {
+          range: c.req.query('range') ?? undefined,
+          scope: c.req.query('scope') ?? undefined,
+          project_id: c.req.query('project_id') ?? undefined,
+          type: c.req.query('type') ?? undefined,
+        },
+        c.get('actor'),
+      ),
+    );
   });
 
   // --- Projects ---
@@ -2595,6 +2613,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     workflowPipelines,
     globalSkills,
     conversations,
+    analytics,
     webhookDispatcher,
     loginRateLimiter,
     close: () => {

@@ -2,6 +2,10 @@ import type {
   AbortRunInput,
   ActorRole,
   AgentRunDTO,
+  AnalyticsOverviewDTO,
+  AnalyticsRange,
+  AnalyticsScope,
+  AnalyticsTypeFilter,
   AndonStatusDTO,
   ApiTokenDTO,
   ArtifactContentResponse,
@@ -332,6 +336,27 @@ export const api = {
         {
           method: 'DELETE',
         },
+      ),
+  },
+
+  analytics: {
+    overview: (
+      params?: {
+        range?: AnalyticsRange;
+        scope?: AnalyticsScope;
+        project_id?: string;
+        type?: AnalyticsTypeFilter;
+      },
+      requestOptions?: { signal?: AbortSignal },
+    ) =>
+      request<AnalyticsOverviewDTO>(
+        `/api/analytics/overview${buildQuery({
+          range: params?.range,
+          scope: params?.scope,
+          project_id: params?.project_id,
+          type: params?.type,
+        })}`,
+        { signal: requestOptions?.signal },
       ),
   },
 

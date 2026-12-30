@@ -214,11 +214,13 @@ describe('APM-36: Unified 4-module navigation layout, routing & mutually-exclusi
       'cockpit',
       'device_test',
       'submissions',
+      'analytics',
     ]);
     assert.deepEqual([...getVisibleProductSubItems(false)], [
       'cockpit',
       'device_test',
       'submissions',
+      'analytics',
     ]);
     assert.deepEqual([...FOOTER_ADMIN_NAV_ITEMS], ['users', 'tokens', 'webhooks']);
     assert.deepEqual([...getVisibleFooterAdminNavItems(true)], ['users', 'tokens', 'webhooks']);

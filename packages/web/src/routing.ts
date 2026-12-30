@@ -5,6 +5,7 @@ export type ProductNavView =
   | 'conversations'
   | 'pipelines'
   | 'submissions'
+  | 'analytics'
   | 'device_test'
   | 'context'
   | 'project_config'
@@ -26,6 +27,7 @@ export type ParsedAppRoute =
   | { workbench: 'product'; view: 'project_config' }
   | { workbench: 'product'; view: 'global_skills'; skillSlug?: string }
   | { workbench: 'product'; view: 'submissions' }
+  | { workbench: 'product'; view: 'analytics' }
   | { workbench: 'product'; view: 'device_test' }
   | { workbench: 'product'; view: 'users' }
   | { workbench: 'product'; view: 'tokens' }
@@ -208,6 +210,10 @@ export function parseAppRoute(pathname: string): ParsedAppRoute | null {
     return { workbench: 'product', view: 'submissions' };
   }
 
+  if (/^\/analytics(?:\/.*)?$/.test(clean)) {
+    return { workbench: 'product', view: 'analytics' };
+  }
+
   if (/^\/device-test(?:\/.*)?$/.test(clean)) {
     return { workbench: 'product', view: 'device_test' };
   }
@@ -278,6 +284,13 @@ export function buildGlobalSkillsHref(slug?: string | null): string {
 }
 
 /**
+ * Builds canonical Efficiency & Cost Analytics href.
+ */
+export function buildAnalyticsHref(): string {
+  return '/analytics';
+}
+
+/**
  * Builds canonical SPA href for any product/top-level nav view.
  */
 export function buildProductSectionHref(nav: ProductNavView): string {
@@ -294,6 +307,8 @@ export function buildProductSectionHref(nav: ProductNavView): string {
       return '/global-skills';
     case 'submissions':
       return '/submissions';
+    case 'analytics':
+      return '/analytics';
     case 'device_test':
       return '/device-test';
     case 'users':
