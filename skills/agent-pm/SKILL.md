@@ -168,3 +168,10 @@ description: >-
     node "<SKILL_DIR>/scripts/route-group-chat.mjs" logs -p <PROJECT_ID> --status failed --json
     ```
   - 路由与绑定 MCP（仅 `admin`/`orchestrator` 写，`worker`/`member` 只读）：`plan_group_conversation_route`、`record_conversation_route_result`、`manage_conversation_topic_binding`、`list_conversation_routes`（详单见 [api-and-mcp.md](./references/api-and-mcp.md)）。
+- **Orca 群聊 0-Token 定时增量自动采集（APM-51，仅 `bot-group-member-*` 白名单）**：
+  - 使用零依赖脚本 `scripts/orca-group-archive.mjs` 定时读取指定群席位（跳过 `tool`、轻裁剪群引用与 `[Agent mail...]`、跨席位确定性去重、本地敏感打码 + 服务端 `422` 单条隔离、本地滑动游标断点续传，严禁抓 Home Chat/巡检/Worker 或跨项目越界）：
+    ```bash
+    node "<SKILL_DIR>/scripts/orca-group-archive.mjs" -p <PROJECT_ID> --group-id bot-group-member-<UUID> --group-label "<群名>" --dry-run --json
+    node "<SKILL_DIR>/scripts/orca-group-archive.mjs" -p <PROJECT_ID> --group-id bot-group-member-<UUID1>,bot-group-member-<UUID2> --group-label "<群名>" --json
+    ```
+  - Windows `AgentPM工作群` 定时挂载模板与试点指引见 `scripts/templates/agentpm-group-archive.ps1` 与 `docs/testing/apm-51-group-archive-pilot.md`。
