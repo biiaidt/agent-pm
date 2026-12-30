@@ -1,22 +1,22 @@
-# `AgentPM工作群` 试点落地配置与其余 2 群一键推广接入清单（APM-50）
+# 三群全局落地配置与推广验收记录（APM-50 / APM-51 / APM-53）
 
 > **作用域隔离红线（最高优先级）**：
-> 本文档中的试点落地配置**仅限 `agentpm` / `AgentPM工作群`** 生效。
-> 第 3 节「其余 2 群一键推广接入清单」（`卸载任务群` / `uninstaller` 与 `SceneVoca任务组` / `scenevoca`）仅为**冻结预备模板**；在 `AgentPM工作群` 试点经老板明确验收拍板前，**严禁**对 `uninstaller-*` 或 `scenevoca-*` 任何 Bot 配置、群规或运行态做提前改动。
+> 2026-12-30 经老板明确拍板「3（应用到全局）」，群聊实时拆条路由（APM-50）与「谁接话谁记 + 0-Token 定时增量自动采集」（APM-51）已正式推广至全部 3 个项目群（`AgentPM工作群`、`卸载任务群`、`SceneVoca任务组`）。
+> **严格隔离原则始终有效**：每个项目群独立维护白名单 `bot-group-member-*` 席位 ID、独立 `project_id`、独立游标文件与本群既有红线（Append-only 追加，不覆盖既有 `SOUL.md` 红线）；严禁跨项目串味，严禁抓取或触发任何 Home Chat、定时巡检或 Worker 会话。
 
 ---
 
-## 1. `AgentPM工作群` 试点参数表（已核验实体）
+## 1. `AgentPM工作群` 试点参数表（已上线 · 1/3）
 
 | 参数项 | 试点实测/锁定值 | 说明 |
 | :--- | :--- | :--- |
 | `project_id` | `agentpm` | AgentPM 项目作用域 ID |
-| 试点群名称 | `AgentPM工作群` | 当前唯一试点群（1/3） |
+| 试点群名称 | `AgentPM工作群` | 首个上线群（APM-50 / APM-51 试点，1/3） |
 | `source_group_id` | `bot-group-member-e67b4b8b-4115-4ed9-b54b-ee166a9d89db` | `agentpm-main` 在 `AgentPM工作群` 的真实 Orca 群座 ID（通过 `orca bot chats --environment windows --bot agentpm-main --json` 核验） |
 | 主路由 & 独立对话归属 Bot | `agentpm-main`（`bot:587f1239-cca3-470d-b750-cd6ffe160f76`） | 唯一默认群拆条路由执行者；所有拆出的独立对话统一落其名下 |
 | 同群防抢发协同 Bot | `agentpm-copilot` / `总管2号` / `总管1号` | 遵循方案 B 后台协作不回群互踢；不抢发群拆条路由；需正式建单时由 `agentpm-main` 在后台转交 `总管2号` |
 | 明确零触发排除集合 | `agentpm-main` Home Chat（`1584763b-82b0-4c4a-976c-477b33355c31`）、其余全部 Bot Home Chat、全部定时巡检自动化、全部 Worker 会话、`gemini-agent-watcher`、`aliyun-ops` | 任何非 `bot-group-member-*` 或非 `source="group"` 会话一律 0 触发 |
-| 0-Token 路由 CLI | `skills/agent-pm/scripts/route-group-chat.mjs` | 复用 APM-48 REST API、SQLite 幂等锁与冷启动重试 1 次 |
+| 0-Token 路由与采集 CLI | `skills/agent-pm/scripts/route-group-chat.mjs`、`skills/agent-pm/scripts/orca-group-archive.mjs` | 复用 APM-48/51 REST API、SQLite 幂等去重与冷启动重试 1 次；独立游标 `.agent-pm\agentpm-group-archive-cursor.json`（实测 `total=36`） |
 | Web 管理与验收入口 | `/conversations`（项目选 `agentpm`） | APM-49 独立对话 4 态绑定卡片、路由流水、换绑/解绑/联动关闭 |
 
 ---
@@ -48,23 +48,26 @@
 
 ---
 
-## 3. 其余 2 群一键推广接入清单（⚠️ 冻结待验收，禁止提前执行）
+## 3. 全局推广上线记录与三群验收状态（APM-53 · ✅ 已全部上线）
 
-> **准入门禁**：仅在 `AgentPM工作群` 试点稳定运行并获老板明确拍板「推广至其余 2 群」后，按本清单逐群接入。**禁止一次性无核验批量覆盖。**
+> **推广拍板与落盘时间**：2026-12-30 老板明确拍板「3（应用到全局）」并解除原 APM-50 冻结门禁后，Windows 宿主机（`DESKTOP-CYULC1`）已完成 `卸载任务群`（`uninstaller`）与 `SceneVoca任务组`（`scenevoca`）双群 `SOUL.md` Append-only 追加、0-Token 定时增量采集挂点挂载以及首轮/二轮真实采集、去重与跨项目隔离验真。
 
-### 3.1 目标群参数映射模板
+### 3.1 全部 3 个项目群上线总览
 
-| 参数 | `卸载任务群`（待推广 1/2） | `SceneVoca任务组`（待推广 2/2） |
-| :--- | :--- | :--- |
-| `{{project_id}}` | `uninstaller` | `scenevoca` |
-| `{{main_bot}}` | `uninstaller-main` | `scenevoca-main` |
-| `{{copilot_bot}}` | `uninstaller-copilot` | `scenevoca-copilot` |
-| 同群其他防抢发 Bot | `uninstaller-db`、`总管2号`、`总管1号` | `总管2号`、`总管1号` |
-| `{{ticket_bot}}` | `总管2号` | `总管2号` |
-| `{{source_group_id}}` | 执行 `orca bot chats --bot uninstaller-main --json` 获取群座 `bot-group-member-*` | 执行 `orca bot chats --bot scenevoca-main --json` 获取群座 `bot-group-member-*` |
-| Home Chat 零触发校验 ID | 同上命令中 `home: true` 的 `id` | 同上命令中 `home: true` 的 `id` |
+| 项目群 (`project_id`) | 状态 | 主路由席位 (`*-main`) | 协同/防重席位 (`*-copilot`) | 0-Token 定时采集挂点与独立游标 | 实测留存 / 去重 / 隔离 | 既有红线保留 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `AgentPM工作群` (`agentpm`) | ✅ 已上线（APM-50 / APM-51） | `agentpm-main`<br>`bot-group-member-e67b4b8b-4115-4ed9-b54b-ee166a9d89db` | `agentpm-copilot` / `总管2号` / `总管1号` | 游标：`.agent-pm\agentpm-group-archive-cursor.json` | `total=36`；Home Chat / 巡检 / Worker 零触发 | 方案 B 后台协作不互踢、单项目隔离 |
+| `卸载任务群` (`uninstaller`) | ✅ 已上线推广（APM-53，2026-12-30） | `uninstaller-main`<br>`bot-group-member-08808685-6492-4d10-87fb-340be7f28bad` | `uninstaller-copilot`<br>`bot-group-member-3ec25d59-60a3-429f-a954-387510686cca`（同群防抢发含 `uninstaller-db` / `总管2号` / `总管1号`） | 挂点：`uninstaller-copilot\skills\uninstaller-poller\precheck.ps1`（AST 0 错）<br>游标：`.agent-pm\uninstaller-group-archive-cursor.json` | R1：`added=37`（`fetched=100`, `skipped_non_message=63`, `failed=0`, `rejected_422=0`）<br>R2：`added=0`, `skipped_seen=37`, `failed=0`<br>API 回读：`HTTP 200`, `total=37`, `wrong_project_count=0` | Append-only 追加；100% 保留常态化 dev、Codex 失败即停、方案 B 与单项目隔离红线 |
+| `SceneVoca任务组` (`scenevoca`) | ✅ 已上线推广（APM-53，2026-12-30） | `scenevoca-main`<br>`bot-group-member-e637d1b9-6b08-4ef5-a49b-2ed638e66131` | `scenevoca-copilot`<br>`bot-group-member-991d30ae-1a70-4f42-8a9e-9e9b6466a194`（同群防抢发含 `总管2号` / `总管1号`） | 挂点：`scenevoca-copilot\skills\scenevoca-poller\precheck.ps1`（AST 0 错）<br>游标：`.agent-pm\scenevoca-group-archive-cursor.json` | R1：`added=14`（`fetched=54`, `skipped_non_message=40`, `failed=0`, `rejected_422=0`）<br>R2：`added=0`, `skipped_seen=14`, `failed=0`<br>API 回读：`HTTP 200`, `total=14`, `wrong_project_count=0` | Append-only 追加；100% 保留禁写线上生产库/服务、方案 B 与单项目隔离红线 |
 
-### 3.2 单群一键推广 8 步核对清单（以 `{{project_id}}` 为例）
+- **负向守卫实测**：向 `orca-group-archive.mjs` 传入 Home Chat ID 稳定拒绝返回 `exit=2`、`error=GROUP_ID_NOT_ALLOWED`，严禁抓取或触发任何非 `bot-group-member-*` 会话。
+- **Windows `SOUL.md` 落盘清单（Append-only，零覆盖既有红线）**：
+  - `uninstaller-main\SOUL.md`：卸载任务群实时拆条、谁接话谁记与 0-Token 自动采集（`bot-group-member-08808685-6492-4d10-87fb-340be7f28bad`）
+  - `uninstaller-copilot\SOUL.md`：卸载任务群「谁接话谁记」与防重协同（`bot-group-member-3ec25d59-60a3-429f-a954-387510686cca`）
+  - `scenevoca-main\SOUL.md`：SceneVoca任务组实时拆条、谁接话谁记与 0-Token 自动采集（`bot-group-member-e637d1b9-6b08-4ef5-a49b-2ed638e66131`）
+  - `scenevoca-copilot\SOUL.md`：SceneVoca任务组「谁接话谁记」与防重协同（`bot-group-member-991d30ae-1a70-4f42-8a9e-9e9b6466a194`）
+
+### 3.2 新项目群复用接入与 0 停机回滚核对清单（标准 Runbook）
 
 1. **获取真实群座 ID**：
    ```bash
