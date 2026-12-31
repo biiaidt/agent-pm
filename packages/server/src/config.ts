@@ -31,6 +31,10 @@ export interface ServerConfig {
   humanWebhookHeaders: Record<string, string>;
   humanWebhookTimeoutMs: number;
   humanWebhookDedupeWindowMs: number;
+  transcriptDirs: string[];
+  agyDataDir: string | null;
+  codexHomeDir: string | null;
+  includeDefaultTranscriptDirs: boolean;
 }
 
 function parsePositiveInt(
@@ -101,6 +105,14 @@ function parseWebhookHeadersJson(raw: string | undefined): Record<string, string
   }
 }
 
+function parsePathList(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  return raw
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig {
   const dataDirRaw = overrides.dataDir ?? process.env.DATA_DIR ?? './data';
   const dataDir = path.isAbsolute(dataDirRaw)
@@ -166,5 +178,20 @@ export function loadConfig(overrides: Partial<ServerConfig> = {}): ServerConfig 
           parseNonNegativeInt(process.env.AGENTPM_HUMAN_WEBHOOK_DEDUPE_WINDOW_MS, 5000, 60_000),
       ),
     ),
+    transcriptDirs:
+      overrides.transcriptDirs !== undefined
+        ? [...overrides.transcriptDirs]
+        : parsePathList(process.env.AGENT_PM_TRANSCRIPT_DIRS),
+    agyDataDir:
+      overrides.agyDataDir !== undefined
+        ? overrides.agyDataDir?.trim() || null
+        : process.env.AGENT_PM_AGY_DATA_DIR?.trim() || null,
+    codexHomeDir:
+      overrides.codexHomeDir !== undefined
+        ? overrides.codexHomeDir?.trim() || null
+        : process.env.CODEX_HOME?.trim() || null,
+    includeDefaultTranscriptDirs:
+      overrides.includeDefaultTranscriptDirs ??
+      parseBool(process.env.AGENT_PM_INCLUDE_DEFAULT_TRANSCRIPT_DIRS, true),
   };
 }

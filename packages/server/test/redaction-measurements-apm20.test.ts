@@ -179,6 +179,12 @@ function baseReport(
 
 function basePassAudit(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
+    auditor_conversation_id: 'conv-auditor-apm20',
+    auditor_evidence_summary: {
+      tool_call_count: 4,
+      image_read_count: 1,
+      transcript_host: 'test-runner',
+    },
     rationality: { status: 'pass', notes: 'Implementation matches design.' },
     completeness: { status: 'pass', missing_items: [], notes: 'All ACs verified.' },
     authenticity: {

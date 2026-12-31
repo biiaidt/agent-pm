@@ -160,7 +160,12 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
   });
 
   const webhookDispatcher = new HumanWebhookDispatcher(db, config);
-  const service = new AgentPmService(db, config.artifactsDir, webhookDispatcher);
+  const service = new AgentPmService(db, config.artifactsDir, webhookDispatcher, {
+    transcriptDirs: config.transcriptDirs,
+    agyDataDir: config.agyDataDir,
+    codexHomeDir: config.codexHomeDir,
+    includeDefaultTranscriptDirs: config.includeDefaultTranscriptDirs,
+  });
   const testHub = new TestHubService(db, config.artifactsDir, webhookDispatcher);
   const workflowPipelines = new WorkflowPipelineService(db, webhookDispatcher);
   const globalSkills = new GlobalSkillsService(db);
@@ -1124,8 +1129,15 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
     return c.json(service.getMeasurementChecks(requireParam(c, 'runId'), c.get('actor')));
   });
 
-  app.get('/api/runs/:runId/audit-gate', requireAuth, (c) => {
-    return c.json(service.getRunAuditGate(requireParam(c, 'runId'), c.get('actor')));
+  app.get('/api/runs/:runId/audit-gate', requireAuth, async (c) => {
+    const auditorConversationId = c.req.query('auditor_conversation_id');
+    return c.json(
+      await service.getRunAuditGate(requireParam(c, 'runId'), c.get('actor'), {
+        ...(auditorConversationId !== undefined
+          ? { auditor_conversation_id: auditorConversationId }
+          : {}),
+      }),
+    );
   });
 
   app.get('/api/runs/:runId/export', requireAuth, (c) => {
@@ -1134,7 +1146,7 @@ export function createApp(options: CreateAppOptions = {}): AppInstance {
 
   app.post('/api/runs/:runId/audit', requireAuth, async (c) => {
     const body = await readJsonBody(c);
-    return c.json(service.submitAuditVerdict(requireParam(c, 'runId'), body, c.get('actor')));
+    return c.json(await service.submitAuditVerdict(requireParam(c, 'runId'), body, c.get('actor')));
   });
 
   app.post('/api/runs/:runId/artifacts', requireAuth, async (c) => {

@@ -351,6 +351,12 @@ describe('APM-18: slim get_project_snapshot (detail_level & include_awaiting_dev
         method: 'POST',
         token: env.orchestratorToken,
         body: {
+          auditor_conversation_id: `conv-auditor-apm18-${i}`,
+          auditor_evidence_summary: {
+            tool_call_count: 2,
+            image_read_count: 0,
+            transcript_host: 'test-runner',
+          },
           rationality: { status: 'pass', notes: 'OK' },
           completeness: { status: 'pass', missing_items: [], notes: 'OK' },
           authenticity: {

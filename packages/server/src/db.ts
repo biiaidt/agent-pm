@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS projects (
   default_lease_minutes INTEGER NOT NULL DEFAULT 30,
   max_retries INTEGER NOT NULL DEFAULT 2,
   next_task_seq INTEGER NOT NULL DEFAULT 1,
+  audit_policy_json TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -1448,6 +1449,8 @@ function runAdditiveMigrations(db: Db): void {
   );
   // APM-21: Benny triage, immutable source_coordinates, multi-dim dedupe, repro gate & compensation (strictly additive)
   ensureColumn(db, 'tasks', 'recurrence_count', 'recurrence_count INTEGER NOT NULL DEFAULT 1');
+  // APM-54: Project-level audit anti-cheat policy (strictly additive)
+  ensureColumn(db, 'projects', 'audit_policy_json', "audit_policy_json TEXT NOT NULL DEFAULT '{}'");
   ensureColumn(db, 'tasks', 'source_links_json', "source_links_json TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(
     db,

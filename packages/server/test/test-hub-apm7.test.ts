@@ -217,6 +217,11 @@ function validWorkerReport(convId: string) {
 function validPassAudit() {
   return {
     auditor_conversation_id: 'conv-auditor-apm7',
+    auditor_evidence_summary: {
+      tool_call_count: 3,
+      image_read_count: 0,
+      transcript_host: 'test-runner',
+    },
     rationality: { status: 'pass', notes: 'Clean targeted fix.' },
     completeness: { status: 'pass', missing_items: [], notes: 'Complete.' },
     authenticity: {

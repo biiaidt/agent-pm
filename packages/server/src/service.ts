@@ -47,6 +47,8 @@ import {
   defaultPriorityForKind,
   deriveOneLiner,
   evaluateDedupeCandidate,
+  evaluateHostScreenshotCheck,
+  evaluateImpactScopeCoverage,
   evaluateReproAttemptIndependence,
   evaluateVerificationGate,
   extractTriageSignals,
@@ -59,6 +61,7 @@ import {
   mergeRedactionReasons,
   normalizeAppliesTo,
   normalizePermalink,
+  normalizeProjectAuditPolicy,
   normalizeSourceTaskKeys,
   recommendedActionForDedupe,
   redactBody,
@@ -77,6 +80,7 @@ import {
   type ArtifactDTO,
   type ArtifactKind,
   type AuditVerdictDTO,
+  type AuditorVerificationResult,
   type CompensateSubmissionResponseDTO,
   type CompensationRecordDTO,
   type ContextBlockDTO,
@@ -94,7 +98,9 @@ import {
   type FailureHandoffTrigger,
   type FailureMode,
   type GetProjectContextFilters,
+  type HostScreenshotCheckResult,
   type HumanVerification,
+  type ImpactScopeCoverageCheckResult,
   type KnowledgeKind,
   type KnowledgeProposalDTO,
   type KnowledgeProposalListResponse,
@@ -108,6 +114,7 @@ import {
   type ReproAttemptDTO,
   type ReproGateState,
   type Role,
+  type RunAuditGateResponse,
   type RunDetailBundle,
   type RunReportDTO,
   type RunStatus,
@@ -149,6 +156,10 @@ import {
   buildAndonStatusDTO,
   toSnapshotAndonDTO,
 } from './andon.js';
+import {
+  evaluateAuditorVerification,
+  type TranscriptLookupConfig,
+} from './audit-transcript.js';
 import {
   assertProjectAccess,
   assertRole,
@@ -293,6 +304,7 @@ function toProjectDTO(row: Row): ProjectDTO {
     default_lease_minutes: Number(row.default_lease_minutes),
     max_retries: Number(row.max_retries),
     next_task_seq: Number(row.next_task_seq),
+    audit_policy: normalizeProjectAuditPolicy(parseJson(row.audit_policy_json, {})),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
   };
@@ -981,6 +993,7 @@ export class AgentPmService {
     public readonly db: Db,
     public readonly artifactsDir: string,
     private readonly webhookDispatcher?: HumanWebhookDispatcher,
+    private readonly transcriptLookupConfig?: TranscriptLookupConfig,
   ) {}
 
   private requireProjectRow(projectId: string): Row {
@@ -1155,13 +1168,14 @@ export class AgentPmService {
       );
     }
 
+    const auditPolicy = normalizeProjectAuditPolicy(data.audit_policy);
     const now = nowIso();
     withImmediateTransaction(this.db, () => {
       this.db
         .prepare(
           `INSERT INTO projects
-            (id, key_prefix, name, description, repos_json, redlines_json, max_concurrency, default_lease_minutes, max_retries, next_task_seq, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+            (id, key_prefix, name, description, repos_json, redlines_json, max_concurrency, default_lease_minutes, max_retries, next_task_seq, audit_policy_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
         )
         .run(
           data.id,
@@ -1173,6 +1187,7 @@ export class AgentPmService {
           data.max_concurrency,
           data.default_lease_minutes,
           data.max_retries,
+          JSON.stringify(auditPolicy),
           now,
           now,
         );
@@ -1198,6 +1213,11 @@ export class AgentPmService {
     assertNoSecrets(data, 'project update');
 
     const current = this.requireProjectRow(projectId);
+    const currentAuditPolicy = normalizeProjectAuditPolicy(parseJson(current.audit_policy_json, {}));
+    const nextAuditPolicy =
+      data.audit_policy !== undefined
+        ? normalizeProjectAuditPolicy(data.audit_policy, currentAuditPolicy)
+        : currentAuditPolicy;
     const now = nowIso();
 
     this.db
@@ -1210,6 +1230,7 @@ export class AgentPmService {
           max_concurrency = ?,
           default_lease_minutes = ?,
           max_retries = ?,
+          audit_policy_json = ?,
           updated_at = ?
          WHERE id = ?`,
       )
@@ -1221,6 +1242,7 @@ export class AgentPmService {
         data.max_concurrency ?? Number(current.max_concurrency),
         data.default_lease_minutes ?? Number(current.default_lease_minutes),
         data.max_retries ?? Number(current.max_retries),
+        JSON.stringify(nextAuditPolicy),
         now,
         projectId,
       );
@@ -2302,6 +2324,7 @@ export class AgentPmService {
     );
 
     const nowMs = Date.now();
+    const project = toProjectDTO(this.requireProjectRow(baseTask.project_id));
     const runs: RunDetailBundle[] = runRows.map((rr) => {
       const run = toRunDTO(rr, nowMs, baseTask.active_run_id === String(rr.id));
       const reportRow = this.db
@@ -2327,12 +2350,30 @@ export class AgentPmService {
             measurementChecks,
           })
         : undefined;
+      const hostScreenshotCheck = report
+        ? evaluateHostScreenshotCheck({
+            auditPolicy: project.audit_policy,
+            task: baseTask,
+            report: report.report,
+            auditVerificationTier: latestAudit?.verification_tier ?? null,
+            artifacts,
+          })
+        : undefined;
+      const impactScopeCoverage = report
+        ? evaluateImpactScopeCoverage({
+            auditPolicy: project.audit_policy,
+            report: report.report,
+            auditVerificationTier: latestAudit?.verification_tier ?? null,
+          })
+        : undefined;
 
       return {
         run,
         report,
         measurement_checks: measurementChecks,
         ...(verificationGate ? { verification_gate: verificationGate } : {}),
+        ...(hostScreenshotCheck ? { host_screenshot_check: hostScreenshotCheck } : {}),
+        ...(impactScopeCoverage ? { impact_scope_coverage: impactScopeCoverage } : {}),
         failure_handoff: handoffByRunId.get(run.id) ?? null,
         audits,
         artifacts,
@@ -3361,7 +3402,13 @@ export class AgentPmService {
     runId: string,
     input: unknown,
     actor: AuthActor,
-  ): { run: AgentRunDTO; task: TaskDTO; report: RunReportDTO } {
+  ): {
+    run: AgentRunDTO;
+    task: TaskDTO;
+    report: RunReportDTO;
+    host_screenshot_check: HostScreenshotCheckResult;
+    impact_scope_coverage: ImpactScopeCoverageCheckResult;
+  } {
     assertRole(actor, ['admin', 'orchestrator', 'worker']);
     assertNoSecrets(input, 'run report');
 
@@ -3440,6 +3487,8 @@ export class AgentPmService {
     const now = nowIso();
     let reportId = '';
     let taskId = '';
+    let hostScreenshotCheck!: HostScreenshotCheckResult;
+    let impactScopeCoverage!: ImpactScopeCoverageCheckResult;
 
     withImmediateTransaction(this.db, () => {
       const runRow = this.requireRunRow(runId);
@@ -3461,6 +3510,51 @@ export class AgentPmService {
         .get(runId);
       if (existing) {
         throw new HttpError(409, 'REPORT_ALREADY_EXISTS', `Run ${runId} already has a report`);
+      }
+
+      const project = toProjectDTO(this.requireProjectRow(projectId));
+      const task = toTaskDTO(this.requireTaskRow(taskId));
+      const artifactRows = this.db
+        .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC')
+        .all(runId) as Row[];
+      const artifacts = artifactRows.map(toArtifactDTO);
+
+      hostScreenshotCheck = evaluateHostScreenshotCheck({
+        auditPolicy: project.audit_policy,
+        task,
+        report: sanitizedData,
+        artifacts,
+      });
+      if (!hostScreenshotCheck.allowed_to_pass) {
+        throw new HttpError(
+          422,
+          'FAKE_HOST_SCREENSHOT_DETECTED',
+          hostScreenshotCheck.blocking_reasons.join(' | '),
+          {
+            host_screenshot_check: hostScreenshotCheck,
+            remediation: hostScreenshotCheck.remediation,
+          },
+        );
+      }
+
+      impactScopeCoverage = evaluateImpactScopeCoverage({
+        auditPolicy: project.audit_policy,
+        report: sanitizedData,
+      });
+      if (
+        verificationTier !== 'verifier-failed' &&
+        verificationTier !== 'verifier-blocked' &&
+        !impactScopeCoverage.allowed_to_pass
+      ) {
+        throw new HttpError(
+          422,
+          'IMPACT_SCOPE_COVERAGE_FAILED',
+          impactScopeCoverage.blocking_reasons.join(' | '),
+          {
+            impact_scope_coverage: impactScopeCoverage,
+            remediation: impactScopeCoverage.remediation,
+          },
+        );
       }
 
       reportId = crypto.randomUUID();
@@ -3535,6 +3629,8 @@ export class AgentPmService {
       run: toRunDTO(submittedRun, Date.parse(now), true),
       task: toTaskDTO(this.requireTaskRow(taskId)),
       report: toReportDTO(reportRow),
+      host_screenshot_check: hostScreenshotCheck,
+      impact_scope_coverage: impactScopeCoverage,
     };
   }
 
@@ -3696,16 +3792,15 @@ export class AgentPmService {
     };
   }
 
-  getRunAuditGate(
+  async getRunAuditGate(
     runId: string,
     actor: AuthActor,
-  ): {
-    run_id: string;
-    task_key: string;
-    verification_gate: VerificationGateResult;
-  } {
+    options: { auditor_conversation_id?: string | null } = {},
+  ): Promise<RunAuditGateResponse> {
     const runRow = this.requireRunRow(runId);
-    assertProjectAccess(actor, String(runRow.project_id));
+    const projectId = String(runRow.project_id);
+    assertProjectAccess(actor, projectId);
+    const project = toProjectDTO(this.requireProjectRow(projectId));
     const task = toTaskDTO(this.requireTaskRow(String(runRow.task_id)));
     const reportRow = this.db
       .prepare('SELECT * FROM run_reports WHERE run_id = ?')
@@ -3715,16 +3810,57 @@ export class AgentPmService {
       .prepare('SELECT * FROM audit_verdicts WHERE run_id = ? ORDER BY created_at DESC LIMIT 1')
       .get(runId) as Row | undefined;
     const latestAudit = latestAuditRow ? toAuditDTO(latestAuditRow) : null;
+    const artifactRows = this.db
+      .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC')
+      .all(runId) as Row[];
+    const artifacts = artifactRows.map(toArtifactDTO);
+    const screenshotArtifactCount = artifacts.filter(
+      (a) => a.kind === 'screenshot' || a.is_image,
+    ).length;
+
     const gate = evaluateVerificationGate({
       task,
       report: report?.report ?? null,
       auditVerificationTier: latestAudit?.verification_tier ?? null,
       measurementChecks: report?.measurement_checks ?? [],
     });
+    const hostScreenshotCheck = evaluateHostScreenshotCheck({
+      auditPolicy: project.audit_policy,
+      task,
+      report: report?.report ?? null,
+      auditVerificationTier: latestAudit?.verification_tier ?? null,
+      artifacts,
+    });
+    const impactScopeCoverage = evaluateImpactScopeCoverage({
+      auditPolicy: project.audit_policy,
+      report: report?.report ?? null,
+      auditVerificationTier: latestAudit?.verification_tier ?? null,
+    });
+
+    const queryAuditorId =
+      options.auditor_conversation_id !== undefined
+        ? options.auditor_conversation_id
+        : (latestAudit?.verdict.auditor_conversation_id ?? null);
+    const auditorVerification = await evaluateAuditorVerification({
+      auditorConversationId: queryAuditorId,
+      runConversationId: String(runRow.conversation_id),
+      auditPolicy: project.audit_policy,
+      effectiveTier: gate.effective_tier,
+      screenshotArtifactCount,
+      auditorEvidenceSummary:
+        options.auditor_conversation_id !== undefined
+          ? null
+          : (latestAudit?.verdict.auditor_evidence_summary ?? null),
+      transcriptLookupConfig: this.transcriptLookupConfig,
+    });
+
     return {
       run_id: runId,
       task_key: task.key,
       verification_gate: gate,
+      auditor_verification: auditorVerification,
+      host_screenshot_check: hostScreenshotCheck,
+      impact_scope_coverage: impactScopeCoverage,
     };
   }
 
@@ -3795,16 +3931,19 @@ export class AgentPmService {
     };
   }
 
-  submitAuditVerdict(
+  async submitAuditVerdict(
     runId: string,
     input: unknown,
     actor: AuthActor,
-  ): {
+  ): Promise<{
     run: AgentRunDTO;
     task: TaskDTO;
     audit: AuditVerdictDTO;
     verification_gate: VerificationGateResult;
-  } {
+    auditor_verification: AuditorVerificationResult;
+    host_screenshot_check: HostScreenshotCheckResult;
+    impact_scope_coverage: ImpactScopeCoverageCheckResult;
+  }> {
     assertRole(
       actor,
       ['admin', 'orchestrator'],
@@ -3813,10 +3952,55 @@ export class AgentPmService {
     const verdict = parseOrThrow(SubmitAuditVerdictSchema, input);
     assertNoSecrets(verdict, 'audit verdict');
 
+    // Pre-transaction read + async streaming transcript inspection so SQLite write locks are never held during file I/O
+    const preRunRow = this.requireRunRow(runId);
+    const preProjectId = String(preRunRow.project_id);
+    assertProjectAccess(actor, preProjectId);
+    const preStatus = String(preRunRow.status);
+    if (preStatus !== 'submitted') {
+      throw new HttpError(
+        409,
+        'RUN_NOT_SUBMITTED',
+        `Cannot audit run ${runId} in status "${preStatus}" (must be "submitted")`,
+      );
+    }
+    const preProject = toProjectDTO(this.requireProjectRow(preProjectId));
+    const preTask = toTaskDTO(this.requireTaskRow(String(preRunRow.task_id)));
+    const preReportRow = this.db
+      .prepare('SELECT * FROM run_reports WHERE run_id = ?')
+      .get(runId) as Row | undefined;
+    const preReport = preReportRow ? toReportDTO(preReportRow) : null;
+    const preArtifactRows = this.db
+      .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC')
+      .all(runId) as Row[];
+    const preArtifacts = preArtifactRows.map(toArtifactDTO);
+    const preScreenshotCount = preArtifacts.filter(
+      (a) => a.kind === 'screenshot' || a.is_image,
+    ).length;
+    const preGate = evaluateVerificationGate({
+      decision: verdict.decision,
+      task: preTask,
+      report: preReport?.report ?? null,
+      auditVerificationTier: verdict.verification_tier ?? null,
+      measurementChecks: preReport?.measurement_checks ?? [],
+    });
+
+    const auditorVerification = await evaluateAuditorVerification({
+      auditorConversationId: verdict.auditor_conversation_id ?? null,
+      runConversationId: String(preRunRow.conversation_id),
+      auditPolicy: preProject.audit_policy,
+      effectiveTier: preGate.effective_tier,
+      screenshotArtifactCount: preScreenshotCount,
+      auditorEvidenceSummary: verdict.auditor_evidence_summary ?? null,
+      transcriptLookupConfig: this.transcriptLookupConfig,
+    });
+
     const now = nowIso();
     let auditId = '';
     let taskId = '';
     let gate!: VerificationGateResult;
+    let hostScreenshotCheck!: HostScreenshotCheckResult;
+    let impactScopeCoverage!: ImpactScopeCoverageCheckResult;
 
     withImmediateTransaction(this.db, () => {
       const runRow = this.requireRunRow(runId);
@@ -3839,6 +4023,10 @@ export class AgentPmService {
         .prepare('SELECT * FROM run_reports WHERE run_id = ?')
         .get(runId) as Row | undefined;
       const report = reportRow ? toReportDTO(reportRow) : null;
+      const artifactRows = this.db
+        .prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at ASC')
+        .all(runId) as Row[];
+      const artifacts = artifactRows.map(toArtifactDTO);
 
       gate = evaluateVerificationGate({
         decision: verdict.decision,
@@ -3847,15 +4035,74 @@ export class AgentPmService {
         auditVerificationTier: verdict.verification_tier ?? null,
         measurementChecks: report?.measurement_checks ?? [],
       });
+      hostScreenshotCheck = evaluateHostScreenshotCheck({
+        auditPolicy: project.audit_policy,
+        task,
+        report: report?.report ?? null,
+        auditVerificationTier: verdict.verification_tier ?? null,
+        artifacts,
+      });
+      impactScopeCoverage = evaluateImpactScopeCoverage({
+        auditPolicy: project.audit_policy,
+        report: report?.report ?? null,
+        auditVerificationTier: verdict.verification_tier ?? null,
+      });
 
-      if (verdict.decision === 'pass' && !gate.allowed_to_pass) {
-        const errorCode =
-          gate.unmet_measurement_checks.length > 0
-            ? 'MEASUREMENT_GATE_FAILED'
-            : 'VERIFICATION_GATE_FAILED';
-        throw new HttpError(422, errorCode, gate.blocking_reasons.join(' | '), {
-          verification_gate: gate,
-        });
+      if (verdict.decision === 'pass') {
+        if (!auditorVerification.allowed_to_pass) {
+          throw new HttpError(
+            422,
+            auditorVerification.error_code ?? 'AUDITOR_VERIFICATION_FAILED',
+            auditorVerification.blocking_reasons.join(' | '),
+            {
+              auditor_verification: auditorVerification,
+              verification_gate: gate,
+              host_screenshot_check: hostScreenshotCheck,
+              impact_scope_coverage: impactScopeCoverage,
+              remediation: auditorVerification.remediation,
+            },
+          );
+        }
+        if (!hostScreenshotCheck.allowed_to_pass) {
+          throw new HttpError(
+            422,
+            'FAKE_HOST_SCREENSHOT_DETECTED',
+            hostScreenshotCheck.blocking_reasons.join(' | '),
+            {
+              host_screenshot_check: hostScreenshotCheck,
+              verification_gate: gate,
+              auditor_verification: auditorVerification,
+              impact_scope_coverage: impactScopeCoverage,
+              remediation: hostScreenshotCheck.remediation,
+            },
+          );
+        }
+        if (!impactScopeCoverage.allowed_to_pass) {
+          throw new HttpError(
+            422,
+            'IMPACT_SCOPE_COVERAGE_FAILED',
+            impactScopeCoverage.blocking_reasons.join(' | '),
+            {
+              impact_scope_coverage: impactScopeCoverage,
+              verification_gate: gate,
+              auditor_verification: auditorVerification,
+              host_screenshot_check: hostScreenshotCheck,
+              remediation: impactScopeCoverage.remediation,
+            },
+          );
+        }
+        if (!gate.allowed_to_pass) {
+          const errorCode =
+            gate.unmet_measurement_checks.length > 0
+              ? 'MEASUREMENT_GATE_FAILED'
+              : 'VERIFICATION_GATE_FAILED';
+          throw new HttpError(422, errorCode, gate.blocking_reasons.join(' | '), {
+            verification_gate: gate,
+            auditor_verification: auditorVerification,
+            host_screenshot_check: hostScreenshotCheck,
+            impact_scope_coverage: impactScopeCoverage,
+          });
+        }
       }
 
       let nextRunStatus: RunStatus;
@@ -3965,6 +4212,12 @@ export class AgentPmService {
           completeness: verdict.completeness.status,
           ...(persistedVerificationTier ? { verification_tier: persistedVerificationTier } : {}),
           ...(gate.warnings.length > 0 ? { verification_gate_warnings: gate.warnings } : {}),
+          auditor_verification: {
+            source: auditorVerification.source,
+            transcript_found: auditorVerification.transcript_found,
+            tool_call_count: auditorVerification.tool_call_count,
+            image_read_count: auditorVerification.image_read_count,
+          },
         },
         created_at: now,
       });
@@ -3982,6 +4235,9 @@ export class AgentPmService {
       task: toTaskDTO(this.requireTaskRow(taskId)),
       audit: toAuditDTO(auditRow),
       verification_gate: gate,
+      auditor_verification: auditorVerification,
+      host_screenshot_check: hostScreenshotCheck,
+      impact_scope_coverage: impactScopeCoverage,
     };
   }
 

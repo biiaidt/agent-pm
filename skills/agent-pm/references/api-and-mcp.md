@@ -23,14 +23,14 @@
 | 8 | `claim_task` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `task_key`, `host`, `agent_name`, `conversation_id`, `branch?`, `workspace_path?`, `model?`, `lease_minutes?` | 返回 `{ task, run }`；原子 CAS 领单加锁并创建研发 Run 租约（满槽位或已被抢占返回 `409`） |
 | 9 | `heartbeat_run` | `agent-pm-worker`（主控代续租用 `orchestrator`） | `admin` / `orchestrator` / `worker` | `run_id`, `phase` (`claimed\|coding\|building\|testing`), `note?`, `extend_minutes?` | 返回 `AgentRunDTO`；刷新阶段并延长研发 Run 租约过期时间 |
 | 10 | `upload_run_artifact` | `agent-pm-worker` / `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `run_id`, `filename`, `kind?` (`build_log\|test_log\|screenshot\|diff_stat\|transcript_excerpt\|other`), `mime_type?`, 以及互斥二选一 `content_text` 或 `content_base64` | 上传研发 Run 证据附件（25MB 上限 `413`、文本/JSON/SVG 敏感信息扫描 `422`、项目作用域校验 `403`），返回 `{ artifact_id, artifact }`，可将 `artifact_id` 或 `filename` 填入 `evidence_refs` |
-| 11 | `submit_run_report` | `agent-pm-worker` | `admin` / `orchestrator` / `worker` | 见第 7 节完整结构 | 返回 `{ task, run, report }`；提交结构化实测报告并流转至 `in_audit`（敏感扫描 `422`） |
-| 12 | `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 8 节完整结构 | 返回 `{ task, run, verdict }`；提交三轴审计结论，`pass` 自动置 `done` + `human_verification="pending"` |
+| 11 | `submit_run_report` | `agent-pm-worker` | `admin` / `orchestrator` / `worker` | 见第 7 节完整结构（含 `impact_scope_coverage`、`verification_notes`） | 返回 `{ task, run, report, host_screenshot_check, impact_scope_coverage }`；提交结构化实测报告并流转至 `in_audit`（敏感扫描、桌面假浏览器宿主 `422 FAKE_HOST_SCREENSHOT_DETECTED`、影响范围未覆测 `422 IMPACT_SCOPE_COVERAGE_FAILED`） |
+| 12 | `submit_audit_verdict` | `agent-pm-orchestrator` | `admin` / `orchestrator` | 见第 8 节完整结构（含 `auditor_conversation_id`、`auditor_evidence_summary?`） | 返回 `{ task, run, audit, verification_gate, auditor_verification, host_screenshot_check, impact_scope_coverage }`；`pass` 强制校验盲审真实工具/读图调用、非自审、宿主来源与影响范围后自动置 `done` + `human_verification="pending"` |
 | 13 | `recover_stale_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `next_task_status` (`ready\|blocked`), `reason` | 返回 `{ task, run }`；回收僵死/异常研发 Run 并释放任务锁 |
 | 14 | `list_submissions` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `project_id?`, `status?`（默认 `pending_review`，传 `all` 查全部）, `submitted_by?`, `search?`, `sort?` (`asc\|desc`), `limit?` (`1..200`), `offset?` | 返回 `{ submissions, total, limit, offset }`，按 Token `project_ids` 严格过滤/校验 |
 | 15 | `get_submission_detail` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id` | 返回单条 `SubmissionDTO`（含不可变 `source_coordinates`、四档查重结果、`repro_gate`/`repro_attempts[]`、`compensation_history[]`、脱敏原因与附件元信息） |
 | 16 | `review_submission` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `submission_id`, `status`, `review_note?`, `linked_task_keys?`, `duplicate_of_task_key?`, `duplicate_of_submission_id?`, `reviewer_name?`, `triage_category?`, `triage_receipt_tag?`, `dedupe_classification?`, `require_repro_gate?`, `repro_gate?`, `candidate_fix_ref?`, `external_owner?`, `verify_fix_result?`, `repro_attempt?` | 返回更新后的 `SubmissionDTO`（遵循 7 态审核状态机、高置信重复拦截、双次复现门禁与敏感扫描 `422`） |
 | 17 | `record_measurement_checks` | `agent-pm-orchestrator` | `admin` / `orchestrator`（`worker` `403`） | `run_id`, `checks?` (`MeasurementCheckDTO[]`), `execute?` (`boolean`), `cwd?` | 写入外部对账结果或触发服务端沙盒复测 `task.measurements_spec`（`execute=true`）对比 `measurements_claims[]`，返回 `{ run_id, task_key, measurement_checks, verification_gate }` |
-| 18 | `get_run_audit_gate` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `run_id` | 返回 `{ run_id, task_key, verification_gate }`：预检五级 `verification_tier`、反伪装检测（如 UI 任务禁用 `type-check-only`）与量化基线漂移阻断项 |
+| 18 | `get_run_audit_gate` | `agent-pm-orchestrator` | `admin` / `orchestrator` / `worker` | `run_id`, `auditor_conversation_id?` | 返回 `{ run_id, task_key, verification_gate, auditor_verification, host_screenshot_check, impact_scope_coverage }`：预检五级 `verification_tier`、量化基线漂移、盲审工具/读图计数、宿主来源检测与修改影响范围覆盖状态 |
 | 19 | `abort_run` | `agent-pm-orchestrator` | `admin` / `orchestrator` | `run_id`, `reason`, `next_task_status?` (`ready\|blocked`), `error_detail?`, `duration_ms?`, `max_duration_ms?`, `exit_code?` | 中止异常运行、原子生成持久化合成失败交接 `failure_handoff`（按 `oom > cap-hit > tool-error > network-drop > no-handoff > unknown` 分类并给出 `suggested_next_steps[]`）并释放任务锁 |
 | 20 | `raise_andon` | `agent-pm-orchestrator` / `agent-pm-worker` | `admin` / `orchestrator` / `worker` | `scope?` (`global\|project`), `project_id?`, `reason`（非空，超 500 字自动截断）, `source_run_id?` | 拉响全局或项目级 Andon 止损绳，立即阻断新 `claim_task` / `claim_next_test_case`（返回 `409 ANDON_ACTIVE`），允许在跑任务收尾 |
 | 21 | `clear_andon` | `agent-pm-orchestrator` | **`admin` / `orchestrator`**（`worker` `403`） | `scope?` (`global\|project`), `project_id?`, `note?` | 幂等解除激活的全局或项目级 Andon 止损绳，恢复新任务与跑测领单 |
@@ -1255,14 +1255,35 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
   },
   "device_test_checklist": [
     "在真机完成首次启动与核心操作流程确认"
-  ]
+  ],
+  "verification_tier": "live-ui-verified",
+  "verification_notes": "已在真实目标宿主完成端到端实测并上传截图",
+  "impact_scope_coverage": {
+    "affected_areas": ["订单支付页", "支付结果回跳"],
+    "related_cases": [
+      {
+        "area": "订单支付页",
+        "entry_point": "/pay/checkout",
+        "state_or_flow": "下单 -> 支付成功态",
+        "test_case": "Playwright 真浏览器端到端实测",
+        "status": "verified",
+        "actual_result": "状态流转与金额展示一致",
+        "evidence_refs": ["pay-live.png"],
+        "risk_level": "high"
+      }
+    ],
+    "verified_items": ["订单支付页", "支付结果回跳"],
+    "uncovered_risks": []
+  }
 }
 ```
 
-> 强约束校验：
+> 强约束校验（含 APM-54 反作弊门禁）：
 > - `summary` 长度至少 10 字符；
 > - `requirement_matrix`、`build_results`、`test_results` 均至少 1 条；
-> - 若 `implementation_diffs` 为空数组，**必须**将 `no_diff_confirmed` 设为 `true`，否则服务端拒绝。
+> - 若 `implementation_diffs` 为空数组，**必须**将 `no_diff_confirmed` 设为 `true`，否则服务端拒绝；
+> - 开启 `project.audit_policy.require_native_host_screenshots`（或任务含 `desktop-ui` 等桌面能力）且未命中独立 Web 仓/路径白名单（`web_pay_page`/`web_home_page`/`RuoYi-Vue`/`word-atlas` web 等）时，宣称 `live-ui-verified` 若命中 `Chrome Headless`/`Vite preview`/`Playwright mock`/`SSR HTML mock`/`mock-browser` 且无真实桌面宿主实证，返 `422 FAKE_HOST_SCREENSHOT_DETECTED`；
+> - `impact_scope_coverage` 含 `failed` 用例、高风险未测/纯 `mock_only` 或声明未关闭的 `uncovered_risks`（在 `live-ui-verified` 或项目开启 `require_impact_scope_coverage` 时）返 `422 IMPACT_SCOPE_COVERAGE_FAILED`（诚实上报 `verifier-failed`/`verifier-blocked` 不受阻塞）。
 
 ---
 
@@ -1288,12 +1309,24 @@ curl -fsS -X POST "${AGENT_PM_URL}/mcp" \
     "notes": "已核对 Worker transcript.jsonl 中的真实命令、退出码及日志。"
   },
   "decision": "pass",
+  "auditor_evidence_summary": {
+    "tool_call_count": 6,
+    "image_read_count": 2,
+    "inspected_artifact_ids": ["<ARTIFACT_ID>"],
+    "transcript_host": "win-auditor-host",
+    "transcript_path_redacted": "%APPDATA%/orca/agy-sessions/.../transcript.jsonl"
+  },
   "summary": "三轴审计通过，自动放行至 done 并进入待真机试测队列。"
 }
 ```
 
-> 强约束校验：
+> 强约束校验（含 APM-54 盲审反作弊硬门禁）：
 > - `decision === "pass"` 时，要求 `authenticity.status === "verified"`，且 `rationality.status !== "fail"`、`completeness.status !== "fail"`；
+> - `decision === "pass"` 时，服务端强制校验：
+>   1. `auditor_conversation_id` 不可为空（`422 AUDITOR_CONVERSATION_ID_REQUIRED`）、不可与 `run.conversation_id` 相同（`422 SELF_AUDIT_FORBIDDEN`）、禁止路径穿越字符（`422 INVALID_AUDITOR_CONVERSATION_ID`）；
+>   2. 本机按 `AGENT_PM_TRANSCRIPT_DIRS` / `AGENT_PM_AGY_DATA_DIR` / `CODEX_HOME` 及标准 Antigravity/Orca/Codex 目录流式只读解析 `transcript.jsonl`：本机可解析时**以真实解析计数为准绝不豁免**，真实查证工具数 `< 1` 返 `422 AUDITOR_ZERO_TOOL_CALLS`，含 `screenshot` 附件或 `live-ui-verified` 的 Run 真实读图数 `< 1` 返 `422 AUDITOR_NO_IMAGE_INSPECTION`；
+>   3. 跨机无法直读本机日志时须传结构化 `auditor_evidence_summary`（同样强校验 `tool_call_count >= 1` 与 UI/截图 `image_read_count >= 1`），默认 `strict` 策略下无本机日志且无摘要返 `422 AUDITOR_TRANSCRIPT_UNVERIFIED`；
+>   4. 项目可通过 `POST /api/projects` / `PATCH /api/projects/:id` 的 `audit_policy` 配置 `require_native_host_screenshots`、`allowed_web_repos`、`allowed_web_paths`、`require_impact_scope_coverage`、`transcript_verification_mode`；
 > - `decision === "reject_fabrication"` 时，要求 `authenticity.status !== "verified"`；
 > - `decision === "retry"` 时，**必须**填写非空 `retry_instructions`。
 

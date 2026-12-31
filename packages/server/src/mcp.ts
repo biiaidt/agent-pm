@@ -5,6 +5,7 @@ import {
   AcceptanceCriterionSchema,
   AndonScopeSchema,
   ArtifactKindSchema,
+  AuditorEvidenceSummarySchema,
   BuildResultSchema,
   ClaimTaskSchema,
   CompensateSubmissionSchema,
@@ -12,6 +13,7 @@ import {
   DedupeCheckInputSchema,
   DedupeClassificationSchema,
   HeartbeatRunSchema,
+  ImpactScopeCoverageSchema,
   ImplementationDiffSchema,
   KNOWLEDGE_ONE_LINER_MAX_CHARS,
   KnowledgeAppliesToSchema,
@@ -521,6 +523,8 @@ export function createMcpServer(
         device_test_checklist: z.array(z.string()).optional(),
         measurements_claims: z.array(MeasurementClaimSchema).optional(),
         verification_tier: VerificationTierSchema.optional(),
+        verification_notes: z.string().max(5000).optional(),
+        impact_scope_coverage: ImpactScopeCoverageSchema.optional(),
       },
     },
     async ({ run_id, ...report }) =>
@@ -549,19 +553,28 @@ export function createMcpServer(
     'get_run_audit_gate',
     {
       description:
-        'Inspect the APM-20 verification_tier and measurement reconciliation audit gate for a run before submitting an audit verdict.',
+        'Inspect the APM-20 verification_tier & measurement reconciliation gate plus APM-54 blind-audit transcript verification, host screenshot source check, and impact_scope_coverage status before submitting an audit verdict.',
       inputSchema: {
         run_id: z.string().min(1),
+        auditor_conversation_id: z.string().max(200).optional(),
       },
     },
-    async ({ run_id }) => runTool(() => service.getRunAuditGate(run_id, actor)),
+    async ({ run_id, auditor_conversation_id }) =>
+      runTool(() =>
+        service.getRunAuditGate(run_id, actor, {
+          ...(auditor_conversation_id !== undefined
+            ? { auditor_conversation_id }
+            : {}),
+        }),
+      ),
   );
 
   // 11. submit_audit_verdict
   server.registerTool(
     'submit_audit_verdict',
     {
-      description: 'Submit a 3-axis orchestrator audit verdict (admin/orchestrator only). decision="pass" auto-transitions task to done with human_verification="pending".',
+      description:
+        'Submit a 3-axis orchestrator audit verdict (admin/orchestrator only). decision="pass" enforces APM-54 anti-cheat gates (non-empty/non-self auditor_conversation_id, local transcript real tool/image inspection counts or cross-host auditor_evidence_summary, native host screenshot & impact scope checks) and auto-transitions task to done with human_verification="pending".',
       inputSchema: {
         run_id: z.string().min(1),
         auditor_conversation_id: z.string().max(200).optional(),
@@ -583,6 +596,7 @@ export function createMcpServer(
         decision: z.enum(['pass', 'retry', 'reject_fabrication', 'block']),
         retry_instructions: z.string().max(5000).optional(),
         verification_tier: VerificationTierSchema.optional(),
+        auditor_evidence_summary: AuditorEvidenceSummarySchema.optional(),
         summary: z.string().min(1).max(5000),
       },
     },

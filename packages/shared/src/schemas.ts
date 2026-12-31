@@ -9,7 +9,16 @@ import {
 } from './measurements.js';
 import type { RedactionReason } from './redaction.js';
 import {
+  AuditorEvidenceSummarySchema,
+  ImpactScopeCoverageSchema,
+  ProjectAuditPolicyInputSchema,
   VerificationTierSchema,
+  type AuditorEvidenceSummary,
+  type AuditorVerificationResult,
+  type HostScreenshotCheckResult,
+  type ImpactScopeCoverage,
+  type ImpactScopeCoverageCheckResult,
+  type ProjectAuditPolicy,
   type VerificationGateResult,
   type VerificationTier,
 } from './verification.js';
@@ -218,6 +227,7 @@ export const CreateProjectSchema = z.object({
   max_concurrency: z.number().int().min(1).max(16).default(1),
   default_lease_minutes: z.number().int().min(5).max(240).default(30),
   max_retries: z.number().int().min(0).max(10).default(2),
+  audit_policy: ProjectAuditPolicyInputSchema.optional(),
 });
 export type CreateProjectInput = z.infer<typeof CreateProjectSchema>;
 
@@ -229,6 +239,7 @@ export const UpdateProjectSchema = z.object({
   max_concurrency: z.number().int().min(1).max(16).optional(),
   default_lease_minutes: z.number().int().min(5).max(240).optional(),
   max_retries: z.number().int().min(0).max(10).optional(),
+  audit_policy: ProjectAuditPolicyInputSchema.optional(),
 });
 export type UpdateProjectInput = z.infer<typeof UpdateProjectSchema>;
 
@@ -436,6 +447,8 @@ export const SubmitRunReportSchema = z
     device_test_checklist: z.array(z.string()).default([]),
     measurements_claims: z.array(MeasurementClaimSchema).default([]),
     verification_tier: VerificationTierSchema.optional(),
+    verification_notes: z.string().max(5000).optional(),
+    impact_scope_coverage: ImpactScopeCoverageSchema.optional(),
   })
   .superRefine((data, ctx) => {
     if (data.implementation_diffs.length === 0 && !data.no_diff_confirmed) {
@@ -471,6 +484,7 @@ export const SubmitAuditVerdictSchema = z
     decision: z.enum(['pass', 'retry', 'reject_fabrication', 'block']),
     retry_instructions: z.string().max(5000).optional(),
     verification_tier: VerificationTierSchema.optional(),
+    auditor_evidence_summary: AuditorEvidenceSummarySchema.optional(),
     summary: z.string().min(1).max(5000),
   })
   .superRefine((data, ctx) => {
@@ -648,6 +662,7 @@ export interface ProjectDTO {
   default_lease_minutes: number;
   max_retries: number;
   next_task_seq: number;
+  audit_policy: ProjectAuditPolicy;
   created_at: string;
   updated_at: string;
 }
@@ -1027,11 +1042,22 @@ export interface ProjectSnapshot {
   pipeline_counts: WorkflowPipelineCountsDTO;
 }
 
+export interface RunAuditGateResponse {
+  run_id: string;
+  task_key: string;
+  verification_gate: VerificationGateResult;
+  auditor_verification: AuditorVerificationResult;
+  host_screenshot_check: HostScreenshotCheckResult;
+  impact_scope_coverage: ImpactScopeCoverageCheckResult;
+}
+
 export interface RunDetailBundle {
   run: AgentRunDTO;
   report: RunReportDTO | null;
   measurement_checks?: MeasurementCheckDTO[];
   verification_gate?: VerificationGateResult;
+  host_screenshot_check?: HostScreenshotCheckResult;
+  impact_scope_coverage?: ImpactScopeCoverageCheckResult;
   failure_handoff: FailureHandoffDTO | null;
   audits: AuditVerdictDTO[];
   artifacts: ArtifactDTO[];

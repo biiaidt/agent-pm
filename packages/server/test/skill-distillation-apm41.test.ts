@@ -226,6 +226,12 @@ async function createClaimAndSubmitReport(
       method: 'POST',
       token: env.orchestratorToken,
       body: {
+        auditor_conversation_id: `conv-auditor-apm41-${runId}`,
+        auditor_evidence_summary: {
+          tool_call_count: 2,
+          image_read_count: 0,
+          transcript_host: 'test-runner',
+        },
         rationality: { status: 'pass', notes: 'Looks good' },
         completeness: { status: 'pass', missing_items: [], notes: 'Complete' },
         authenticity: {

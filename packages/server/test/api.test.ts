@@ -144,6 +144,11 @@ function validReport(conversationId = 'conv-worker-001') {
 function validPassAudit() {
   return {
     auditor_conversation_id: 'conv-auditor-001',
+    auditor_evidence_summary: {
+      tool_call_count: 3,
+      image_read_count: 0,
+      transcript_host: 'test-runner',
+    },
     rationality: { status: 'pass', notes: 'Design is minimal and matches spec.' },
     completeness: { status: 'pass', missing_items: [], notes: 'All AC met.' },
     authenticity: {
